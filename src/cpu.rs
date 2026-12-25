@@ -10,9 +10,10 @@
 //! let s = if let Some(cpu) = Avx2::get() { sum(cpu, a) } else { ... };
 //! ```
 //!
-//! There are targets for these CPUs that forbid SIMD registers, such as those for the kernels of operating systems. They count
-//! as other CPUs here: they get the plain code. Code for SIMD instructions needs these conditions, or it doesn't build there:
-//! `all(target_arch = "x86_64", target_feature = "sse2")` and `all(target_arch = "aarch64", target_feature = "neon")`.
+//! There are targets for these CPUs that forbid SIMD registers, such as those for the kernels of operating systems, and some for
+//! big-endian ARM CPUs, whose vectors have their lanes in another order. They count as other CPUs here: they get the plain code.
+//! So code for SIMD instructions needs these conditions: `all(target_arch = "x86_64", target_feature = "sse2")` and
+//! `all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")`.
 #![allow(dead_code)]
 /// Detection has run.
 const READY: u32 = 1;
@@ -32,7 +33,7 @@ mod features {
     /// AVX-VNNI (VEX-coded VPDPBUSD) and `AVX2`: Alder Lake, Zen 5 and later
     pub const VNNI: u32 = 1 << 6;
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod features {
     pub const CRC32: u32 = 1 << 1;
     pub const PMULL: u32 = 1 << 2;
@@ -42,7 +43,7 @@ mod features {
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 pub(crate) use features::*;
 
@@ -76,18 +77,18 @@ const ALWAYS: u32 = {
         | AVX512 * avx512 as u32
         | VNNI * vnni as u32
 };
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 const ALWAYS: u32 = CRC32 * cfg!(target_feature = "crc") as u32
     | PMULL * cfg!(target_feature = "aes") as u32
     | SHA3 * cfg!(target_feature = "sha3") as u32
     | DOTPROD * cfg!(target_feature = "dotprod") as u32;
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 )))]
 const ALWAYS: u32 = 0;
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(any(miri, target_env = "sgx"))))]
 fn detect() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count as id, _xgetbv};
     #[target_feature(enable = "xsave")]
@@ -106,14 +107,16 @@ fn detect() -> u32 {
     // SAFETY: OSXSAVE says that XGETBV can be used
     let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };
     let ymm = saved & 0x06 == 0x06;
-    let zmm = saved & 0xe6 == 0xe6;
+    // Apple's systems save the registers of AVX-512, but only say so once a thread has used one of them.
+    let zmm = saved & 0xe6 == 0xe6 || ymm && cfg!(target_vendor = "apple");
 
-    let bmi2 = all(b7, &[3, 8]) && all(l1.ecx, &[23]) && lzcnt;
+    // Some CPUs without AVX say that they have BMI, but don't (Intel's erratum SKL052).
+    let bmi2 = all(b7, &[3, 8]) && all(l1.ecx, &[23, 28]) && lzcnt;
     let avx2 = bmi2 && ymm && all(b7, &[5]);
     let pclmul = all(l1.ecx, &[1, 19]);
     let vpclmul = avx2 && pclmul && all(c7, &[10]);
-    // F, DQ, BW, VL; VBMI, VBMI2, VNNI
-    let avx512 = vpclmul && zmm && all(b7, &[16, 17, 30, 31]) && all(c7, &[1, 6, 11]);
+    // F, DQ, BW, VL; VBMI, VBMI2, VNNI; and FMA and F16C, which AVX-512 implies for the compiler
+    let avx512 = vpclmul && zmm && all(b7, &[16, 17, 30, 31]) && all(c7, &[1, 6, 11]) && all(l1.ecx, &[12, 29]);
     let vnni = avx2 && all(a71, &[4]);
     BMI2 * bmi2 as u32
         | AVX2 * avx2 as u32
@@ -122,7 +125,7 @@ fn detect() -> u32 {
         | AVX512 * avx512 as u32
         | VNNI * vnni as u32
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "std", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", feature = "std", not(miri)))]
 fn detect() -> u32 {
     use std::arch::is_aarch64_feature_detected as is;
     CRC32 * is!("crc") as u32
@@ -131,7 +134,13 @@ fn detect() -> u32 {
         | DOTPROD * is!("dotprod") as u32
 }
 /// The same without Rust's standard library: C functions of the operating system know it.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "libc", not(any(feature = "std", miri))))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    feature = "libc",
+    not(any(feature = "std", miri))
+))]
 fn detect() -> u32 {
     const ALL: u32 = CRC32 | PMULL | SHA3 | DOTPROD;
     if ALWAYS & ALL == ALL {
@@ -146,7 +155,24 @@ fn detect() -> u32 {
             unsafe extern "C" {
                 safe fn getauxval(kind: c_ulong) -> c_ulong;
             }
+            #[cfg(target_os = "android")]
+            if is_exynos9810() {
+                return 0;
+            }
             getauxval(16)
+        }
+        /// Only some cores of this one have the features that Android 8 finds.
+        #[cfg(target_os = "android")]
+        fn is_exynos9810() -> bool {
+            use core::ffi::{c_char, c_int};
+            // SAFETY: that's its type in C.
+            unsafe extern "C" {
+                fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+            }
+            let mut value = [0u8; 92]; // PROP_VALUE_MAX
+            // SAFETY: it writes at most as many bytes as that.
+            unsafe { __system_property_get(c"ro.arch".as_ptr(), value.as_mut_ptr().cast()) };
+            value.starts_with(b"exynos9810")
         }
         #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
         fn hwcap() -> c_ulong {
@@ -208,15 +234,24 @@ fn detect() -> u32 {
     )))]
     0
 }
-/// Miri can't run CPUID, but it knows the features that the crate is built with (`-C target-feature`).
-#[cfg(any(miri, all(target_arch = "aarch64", target_feature = "neon", not(any(feature = "std", feature = "libc")))))]
+/// Miri and SGX can't run CPUID. The features that the crate is built with (`-C target-feature`) are known there, too.
+#[cfg(any(
+    miri,
+    all(target_arch = "x86_64", target_feature = "sse2", target_env = "sgx"),
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(any(feature = "std", feature = "libc"))
+    )
+))]
 fn detect() -> u32 {
     0
 }
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 mod found {
     use super::{ALWAYS, READY, detect};
@@ -248,7 +283,7 @@ mod found {
 /// There's nothing to find out about other CPUs, and some of them don't even have atomic numbers.
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 )))]
 mod found {
     /// None of the features that this library knows
@@ -269,14 +304,14 @@ pub(crate) fn has(f: u32) -> bool {
 /// The features at one moment, so that a choice among several versions needs one look at them
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 #[derive(Clone, Copy)]
 pub(crate) struct Features(u32);
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 impl Features {
     #[inline(always)]
@@ -287,15 +322,16 @@ impl Features {
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 macro_rules! cpu_types {
-    ($($(#[$doc:meta])* $name:ident = $flag:expr;)*) => {$(
+    ($($(#[$doc:meta])* $name:ident = $flag:expr, $features:literal;)*) => {$(
         $(#[$doc])*
         #[derive(Clone, Copy)]
         pub(crate) struct $name(());
         #[allow(dead_code)]
         impl $name {
+            pub(crate) const FEATURES: &str = $features;
             #[inline(always)]
             pub(crate) fn get() -> Option<$name> {
                 has($flag).then_some($name(()))
@@ -311,24 +347,24 @@ macro_rules! cpu_types {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 cpu_types! {
     /// Proof that the CPU has the features of [`AVX2`]
-    Avx2 = AVX2;
+    Avx2 = AVX2, "avx2,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`PCLMUL`]
-    Pclmul = PCLMUL;
+    Pclmul = PCLMUL, "pclmulqdq,sse4.1";
     /// Proof that the CPU has the features of [`VPCLMUL`]
-    Vpclmul = VPCLMUL;
+    Vpclmul = VPCLMUL, "avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`AVX512`]
-    Avx512 = AVX512;
+    Avx512 = AVX512, "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`VNNI`]
-    Vnni = VNNI;
+    Vnni = VNNI, "avx2,avxvnni,bmi1,bmi2,lzcnt,popcnt";
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 cpu_types! {
     /// Proof that the CPU has the CRC32 instructions
-    Crc = CRC32;
+    Crc = CRC32, "neon,crc";
     /// Proof that the CPU has PMULL and the CRC32 instructions
-    Pmull = PMULL | CRC32;
+    Pmull = PMULL | CRC32, "neon,aes,crc";
     /// Proof that the CPU has the dot product instructions
-    Dotprod = DOTPROD;
+    Dotprod = DOTPROD, "neon,dotprod";
 }
 
 /// Proof that the CPU has SSE2: all have it that this is built for
@@ -337,6 +373,7 @@ cpu_types! {
 pub(crate) struct Sse2(());
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 impl Sse2 {
+    pub(crate) const FEATURES: &str = "sse2";
     #[inline(always)]
     pub(crate) fn get() -> Sse2 {
         Sse2(())
@@ -344,19 +381,49 @@ impl Sse2 {
 }
 
 /// Proof that the CPU has NEON: all have it that this is built for
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[derive(Clone, Copy)]
 pub(crate) struct Neon(());
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 impl Neon {
+    pub(crate) const FEATURES: &str = "neon";
     #[inline(always)]
     pub(crate) fn get() -> Neon {
         Neon(())
     }
 }
 
+/// Whether each feature in the list `some` is also in the list `all`. They are separated by commas.
+pub(crate) const fn covers(all: &str, some: &str) -> bool {
+    const fn ends(list: &[u8], at: usize) -> bool {
+        at == list.len() || list[at] == b','
+    }
+    let (all, some) = (all.as_bytes(), some.as_bytes());
+    let (mut from, mut at) = (0, 0);
+    while from < some.len() {
+        if at >= all.len() {
+            return false;
+        }
+        let mut len = 0;
+        while !ends(some, from + len) && at + len < all.len() && some[from + len] == all[at + len] {
+            len += 1;
+        }
+        if ends(some, from + len) && ends(all, at + len) {
+            (from, at) = (from + len + 1, 0);
+        } else {
+            // On to the next one in `all`
+            while !ends(all, at) {
+                at += 1;
+            }
+            at += 1;
+        }
+    }
+    true
+}
+const _: () = assert!(covers("a,bc,d", "bc,a,d") && covers("a", "a") && !covers("a,bc", "a,b") && !covers("b", "bc"));
+
 /// Defines a function for the CPUs that a type from this module stands for. The features have to be written out, because
-/// Rust wants a literal there; the types' documentation has them.
+/// Rust wants a literal there, and all of them must be among those of the type.
 #[allow(unused_macros)]
 macro_rules! simd_fn {
     ($cpu:ident = $features:literal; $(#[$m:meta])* $v:vis fn $name:ident $(<$(const $c:ident: $ct:ty),*>)? ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
@@ -364,6 +431,7 @@ macro_rules! simd_fn {
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         $v fn $name $(<$(const $c: $ct),*>)? (_: crate::cpu::$cpu, $($a: $t),*) $(-> $r)? {
+            const { assert!(crate::cpu::covers(crate::cpu::$cpu::FEATURES, $features)) };
             #[target_feature(enable = $features)]
             #[allow(clippy::too_many_arguments)]
             fn inner $(<$(const $c: $ct),*>)? ($($a: $t),*) $(-> $r)? $body
@@ -374,7 +442,14 @@ macro_rules! simd_fn {
     };
 }
 
-#[cfg(all(test, target_arch = "aarch64", target_feature = "neon", any(feature = "std", feature = "libc"), not(miri)))]
+#[cfg(all(
+    test,
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    any(feature = "std", feature = "libc"),
+    not(miri)
+))]
 mod tests {
     use super::*;
     use std::arch::is_aarch64_feature_detected as is;

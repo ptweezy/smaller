@@ -173,7 +173,7 @@ pub(super) struct View<'a> {
     pub(super) all: Option<&'a Tables>,
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
 static REVERSED: [u8; 256] = {
     let mut t = [0; 256];
     let mut i = 0;
@@ -186,9 +186,9 @@ static REVERSED: [u8; 256] = {
 /// The lowest 8 bits of v in reverse order
 #[inline(always)]
 pub(super) fn reverse8(v: usize) -> usize {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return (v as u8).reverse_bits() as usize;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
     return REVERSED[v & 255] as usize;
 }
 

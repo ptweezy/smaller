@@ -1,16 +1,16 @@
 //! The steps that work on several numbers at once: with the instructions that all 64-bit x86 and ARM CPUs have, with
 //! AVX2, and without any
 use super::block::Matches;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 use crate::cpu::Neon;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::cpu::{Avx2, Sse2};
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 use crate::mem::*;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 use core::arch::aarch64::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use core::arch::x86_64::*;
@@ -157,12 +157,12 @@ fn prepare_avx2(m: &Matches, first: usize, count: usize, longest: u32, add: u32,
     special
 }}
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 fn prepare_plain(m: &Matches, first: usize, count: usize, longest: u32, add: u32, to: &mut Batch) -> u64 {
     prepare_neon(Neon::get(), m, first, count, longest, add, to)
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
 fn prepare_neon(m: &Matches, first: usize, count: usize, longest: u32, add: u32, to: &mut Batch) -> u64 {
     let mut special = 0;
@@ -195,7 +195,7 @@ fn prepare_neon(m: &Matches, first: usize, count: usize, longest: u32, add: u32,
 
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 )))]
 #[inline(never)]
 fn prepare_plain(m: &Matches, first: usize, count: usize, longest: u32, add: u32, to: &mut Batch) -> u64 {
@@ -223,11 +223,11 @@ fn prepare_plain(m: &Matches, first: usize, count: usize, longest: u32, add: u32
 pub(super) fn used(counts: &[u32; 32]) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     return used_sse2(Sse2::get(), counts);
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return used_neon(Neon::get(), counts);
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
     )))]
     counts.iter().rev().fold(0, |mask, &count| mask << 1 | (count != 0) as u32)
 }
@@ -244,7 +244,7 @@ fn used_sse2(counts: &[u32; 32]) -> u32 {
     !(sixteen(0) | sixteen(4) << 16)
 }}
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
 fn used_neon(counts: &[u32; 32]) -> u32 {
     let counts = counts.as_chunks::<4>().0;
@@ -330,11 +330,11 @@ fn add_up_neon(counts: &[[u16; 32]; 32]) -> ([u16; 32], [u16; 32]) {
 pub(super) fn equal(a: &[u8; 64], b: &[u8; 64]) -> u64 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     return equal_sse2(Sse2::get(), a, b);
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return equal_neon(Neon::get(), a, b);
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
     )))]
     a.as_chunks().0.iter().zip(b.as_chunks().0).rev().fold(0, |mask, (&a, &b)| {
         let differs = u64::from_le_bytes(a) ^ u64::from_le_bytes(b);
@@ -345,7 +345,7 @@ pub(super) fn equal(a: &[u8; 64], b: &[u8; 64]) -> u64 {
 }
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 )))]
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
@@ -359,7 +359,7 @@ fn equal_sse2(a: &[u8; 64], b: &[u8; 64]) -> u64 {
     same(0) | same(1) << 16 | same(2) << 32 | same(3) << 48
 }}
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
 fn equal_neon(a: &[u8; 64], b: &[u8; 64]) -> u64 {
     let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));

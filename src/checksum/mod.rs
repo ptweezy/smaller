@@ -1,17 +1,17 @@
 //! CRC-32 (gzip) and Adler-32 (zlib)
 use crate::Format;
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod adler_arm;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod adler_x86;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod crc_arm;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod crc_x86;
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 mod keys;
 mod plain;
@@ -21,7 +21,7 @@ mod tests;
 /// The weights 64 down to 1 of the bytes in 64, for Adler-32, the last 32 or 16 of them for vectors of that size
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 static WEIGHTS: [u8; 64] = {
     let mut t = [0; 64];
@@ -53,7 +53,7 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 
 /// Continues the CRC state (the complement of the CRC) with the best code for the CPU.
 fn crc_update(s: u32, data: &[u8]) -> u32 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     {
         use crate::cpu::{Crc, Features, Pmull};
         let f = Features::now();
@@ -84,7 +84,7 @@ fn crc_update(s: u32, data: &[u8]) -> u32 {
 /// Continues an Adler-32. The first `adler` is 1.
 #[allow(unreachable_code)] // The plain code is for all other CPUs.
 pub fn adler32(adler: u32, data: &[u8]) -> u32 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     {
         use crate::cpu::{Dotprod, Neon};
         if let Some(cpu) = Dotprod::get() {

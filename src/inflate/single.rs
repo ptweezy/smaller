@@ -5,7 +5,7 @@ use super::tables::*;
 use crate::common::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::cpu::Avx2;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 use crate::cpu::Neon;
 use core::hint::select_unpredictable;
 
@@ -99,13 +99,13 @@ fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decompress
 
 /// Decodes as long as there is so much input and room for output that nothing has to be checked.
 fn fast(t: View, s: &mut Input, out: &mut Output) -> Stop {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return fast_loops(Neon::get(), t, s, out);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(cpu) = Avx2::get() {
         return fast_avx2(cpu, t, s, out);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
     fast_loops((), t, s, out)
 }
 #[inline(always)]
@@ -156,7 +156,7 @@ trait Cpu: Copy {
     }
 }
 /// Plain code
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
 impl Cpu for () {}
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 impl Cpu for Avx2 {
@@ -184,14 +184,14 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
     // The mask is the only one that doesn't make the compiler do this before it shifts by the same number.
     fn low_bits_avx2(v: u64, n: u32) -> u64 { core::arch::x86_64::_bzhi_u64(v, n & !0xc0) }
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 impl Cpu for Neon {
     #[inline(always)]
     fn copy(self, out: &mut [u8], at: usize, done: usize, offset: usize, len: usize) -> bool {
         copy_patterns(out, at, done, offset, len, |part, by| shuffle_neon(self, part, by))
     }
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
     fn shuffle_neon(part: [u8; 16], by: &[u8; 16]) -> [u8; 16] {
         use crate::mem::{load128, store128};
@@ -205,7 +205,7 @@ simd_fn! { Neon = "neon";
 /// Row n: where to take 16 bytes from so that the first n of them repeat
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 static REPEAT: [[u8; 16]; 17] = {
     let mut t = [[0; 16]; 17];
@@ -220,7 +220,7 @@ static REPEAT: [[u8; 16]; 17] = {
 /// [`Cpu::copy`] for CPUs that can make 16 bytes with any period at once
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 #[inline(always)]
 fn copy_patterns(

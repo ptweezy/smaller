@@ -35,7 +35,7 @@ macro_rules! zeroable {
         const _: fn(&$name) = |s| {
             fn zeroable<T: crate::mem::Zeroable>(_: &T) {}
             let $name { $($f),* } = s; // This doesn't compile if a field is missing in the list.
-            $(zeroable::<$t>($f);)*
+            $(zeroable($f);)* // This takes the real type of the field, whatever the list says.
         };
         // SAFETY: zeros are valid for all fields.
         #[allow(unsafe_code)]
@@ -60,7 +60,7 @@ pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 /// SIMD vectors, which can be loaded from and stored to arrays of the same size at any address
 macro_rules! vectors {
@@ -89,7 +89,7 @@ mod vectors {
     vectors! { "avx": load256 store256 __m256i; }
     vectors! { "avx512f": load512 store512 __m512i; }
 }
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod vectors {
     use super::Plain;
     use core::arch::aarch64::*;
@@ -97,7 +97,7 @@ mod vectors {
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 #[allow(unused_imports)]
 pub(crate) use vectors::*;
