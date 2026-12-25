@@ -509,20 +509,18 @@ impl Large {
         for bits in 1..=LITLEN_BITS {
             double(table, 1 << (bits - 1));
             starts[bits] = num as u32;
-            let mut next = || {
+            for &symbol in code.of_length(bits) {
                 let at = c.reverse8(v) << 8 | c.reverse8(v >> 8);
                 v += 1 << (16 - bits);
-                at
-            };
-            for &literal in code.literals(bits) {
-                let (at, literal) = (next(), literal as u32);
-                table[at & MASK] = (LITERAL | literal << 16) + uses(bits as u32);
-                places[num & 511] = at as u32 | literal << 16;
-                adds[num & 511] = LITERAL - NO_OFFSET + uses(bits as u32) + (literal << 24);
-                num += 1;
-            }
-            for &symbol in code.others(bits) {
-                let (at, e) = (next(), c.other(symbol) + uses(bits as u32));
+                if symbol < EOB as u16 {
+                    let literal = symbol as u32;
+                    table[at & MASK] = (LITERAL | literal << 16) + uses(bits as u32);
+                    places[num & 511] = at as u32 | literal << 16;
+                    adds[num & 511] = LITERAL - NO_OFFSET + uses(bits as u32) + (literal << 24);
+                    num += 1;
+                    continue;
+                }
+                let e = c.other(symbol) + uses(bits as u32);
                 if e & NO_OFFSET != 0 {
                     table[at & MASK] = e & !(15 << 9); // the end of the block
                     continue;

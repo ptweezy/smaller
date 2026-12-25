@@ -54,25 +54,12 @@ pub(super) struct Code<'a> {
 }
 
 impl<'a> Code<'a> {
-    #[inline(always)]
-    fn list(&self, n: usize, from: usize, to: usize) -> &'a [u16] {
-        let (from, to) = (self.places[from][n & 15] as usize, self.places[to][n & 15] as usize);
-        debug_assert!(from <= to && to <= self.codes.lists.len());
-        self.codes.lists.get(from..to).unwrap_or_default()
-    }
     /// Those with n bits
     #[inline(always)]
     pub(super) fn of_length(&self, n: usize) -> &'a [u16] {
-        self.list(n, 0, 2)
-    }
-    /// The two parts of these
-    #[inline(always)]
-    pub(super) fn literals(&self, n: usize) -> &'a [u16] {
-        self.list(n, 0, 1)
-    }
-    #[inline(always)]
-    pub(super) fn others(&self, n: usize) -> &'a [u16] {
-        self.list(n, 1, 2)
+        let (from, to) = (self.places[0][n & 15] as usize, self.places[2][n & 15] as usize);
+        debug_assert!(from <= to && to <= self.codes.lists.len());
+        self.codes.lists.get(from..to).unwrap_or_default()
     }
     /// Where they start, for [`Codes::literal`]
     #[inline(always)]
