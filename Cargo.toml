@@ -1,14 +1,14 @@
 [workspace]
 members = ["capi"]
 default-members = ["."] # Build the C interface on its own (-p zmash-capi): together, both would get the "std" feature.
-exclude = ["bench", "fuzz", "lab"]
+exclude = ["bench"]
 
 [package]
 name = "zmash"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100" # the newest: every version needs less unsafe code than the one before
-description = "Fast DEFLATE, zlib and gzip"
+rust-version = "1.100" # recent on purpose: it can do more without unsafe code
+description = "DEFLATE, zlib and gzip (early work in progress)"
 publish = false
 
 [features]

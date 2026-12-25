@@ -1,5 +1,5 @@
 /*
- * zmash - fast DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952)
+ * zmash - DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952)
  */
 #ifndef ZMASH_H
 #define ZMASH_H

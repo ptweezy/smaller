@@ -6,7 +6,7 @@
 //! - `rest`: the next 32 bits of the input after what the entry uses, so from the offset code on
 //! - `x` (only on ARM, where it costs nothing): the entry of `offset_x`
 //!
-//! Steps that the tables can't resolve are finished by `lanes.rs`. Their records look like this:
+//! Steps that the tables can't resolve are finished by the lanes (whose code isn't here yet). Their records look like this:
 //! - a literal or the end of the block, with a long code: like an entry of the table, but with up to 15 bits used
 //! - a match: on ARM, a normal entry, with `x` = `offset_x(offset, 0, 0)`. Elsewhere, `entry` has `SPECIAL | LONG`, the
 //!   literal in bits 16–23, the bytes of output (including the literal) - 3 in bits 24–31, and in bits 0–5 the bits that

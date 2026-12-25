@@ -1,4 +1,5 @@
-//! Fast DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952).
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: the decoder works but isn't
+//! fast yet, and the compressor only stores the data.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};
@@ -15,6 +16,7 @@
 //!
 //! It is denied everywhere except in the modules that say `#[allow(unsafe_code)]` below, and each block in there says why
 //! it is sound. Those modules are as small as possible, and everything that they offer to the others is safe to call.
+//! `prof` has some, too. It only exists for this repository's own tools, and reads the CPU's clock.
 #![no_std]
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
