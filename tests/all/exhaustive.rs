@@ -4,8 +4,9 @@ use crate::util::harness::all_cases;
 use crate::util::random::{self, Filler, all_symbols, block, literals, start};
 use crate::util::rng::Rng;
 use crate::util::stream::*;
+use crate::util::subject::Decompressor;
 use zmash::DecompressError::{BadData, NoSpace, Truncated};
-use zmash::Format;
+use zmash::{Decompressed, Format};
 
 /// Up to so many bytes of output go through a buffer of the decoder's own (`SMALL_OUTPUT` in src/inflate/mod.rs), and so do
 /// the last bytes of the input (`TAIL_MAX` in src/inflate/input.rs).
@@ -289,6 +290,37 @@ fn header_counts() {
             s.bytes.extend([0, 0]);
             let v = t.check(Format::Raw, &s.bytes, 100);
             assert_eq!(v.result.is_ok(), litlens <= 286 && offsets <= 30 && precodes >= 5, "the test is wrong");
+        }
+    });
+}
+
+/// A first call with up to 256 bytes of input has its buffers on the stack (`TINY` in src/inflate/mod.rs). The header here is
+/// a bit longer than that, and the input ends everywhere in it.
+#[test]
+fn long_header_in_a_first_call() {
+    all_cases(1, |t| {
+        // The code lengths are 8 and 9, and each of them takes 7 bits.
+        let mut pre = vec![0; 19];
+        for (sym, len) in [(0, 1), (16, 2), (17, 3), (18, 4), (1, 5), (2, 6), (8, 7), (9, 7)] {
+            pre[sym] = len;
+        }
+        let (pre, litlen) = (Code::new(pre), Code::new((0..286).map(|sym| if sym < 226 { 8 } else { 9 }).collect()));
+        let mut s = Stream::new();
+        s.begin(true, 2);
+        s.put(286 - 257 | (19 - 4) << 10, 14);
+        for sym in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] {
+            s.put(pre.len[sym] as u32, 3);
+        }
+        litlen.len.iter().for_each(|&len| s.code(&pre, len as usize));
+        s.code(&pre, 0); // There are no offsets.
+        s.end(&Codes::dynamic(litlen, Code::new(vec![])));
+        let size = s.finish().len();
+        assert_eq!(size, 261, "the test is wrong");
+        t.check_valid(Format::Raw, &s.bytes, &[]);
+        for n in 0..=size {
+            let result = Decompressor::new().decompress(Format::Raw, &s.bytes[..n], &mut [0; 10]);
+            let whole = Decompressed { read: size, written: 0 };
+            assert_eq!(result, if n < size { Err(Truncated) } else { Ok(whole) }, "{n} bytes");
         }
     });
 }

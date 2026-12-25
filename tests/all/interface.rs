@@ -165,8 +165,13 @@ fn no_memory() {
         let mut a = [0; 2];
         let n = needs("a tiny stream", || Decompressor::new().decompress(Format::Raw, &TINY, &mut a).ok());
         assert_eq!((n, a[0]), (0, b'a'));
-        // This takes all there is: tables for a block with codes of its own, and buffers for a small output.
-        let s = random::large_block(&mut t.rng, if small() { 500 } else { 1500 });
+        // Only the first call can do without. The second one gets memory for all that follow.
+        let mut d = Decompressor::new();
+        let mut tiny = |n| with_allocations(n, || d.decompress(Format::Raw, &TINY, &mut a).map(|r| r.written));
+        assert_eq!([tiny(0), tiny(0), tiny(1), tiny(0)], [Ok(1), Err(NoMemory), Ok(1), Ok(1)]);
+        // This takes all there is: tables for a block with codes of its own, and buffers for more than 256 bytes.
+        let mut blocks = std::iter::repeat_with(|| random::large_block(&mut t.rng, if small() { 500 } else { 1500 }));
+        let s = blocks.find(|s| s.bytes.len() > 256).unwrap();
         let mut out = vec![0; s.out.len()];
         let mut decompress = |d: &mut Decompressor| {
             let result = d.decompress(Format::Raw, &s.bytes, &mut out);
