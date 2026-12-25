@@ -11,6 +11,7 @@ use core::ptr;
 use zmash_rs::{Compressor, DecompressError, Decompressor, Format};
 
 #[cfg_attr(unix, link(name = "c"))]
+#[cfg_attr(all(windows, target_env = "msvc"), link(name = "msvcrt"))]
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
