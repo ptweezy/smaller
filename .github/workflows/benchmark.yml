@@ -1,0 +1,76 @@
+# Times two versions of the library beside each other and a few other libraries, on several kinds of machines:
+#   gh workflow run benchmark.yml --ref BRANCH -f old=main -f levels=1,6,9
+# Never compare numbers from different jobs, not even for the same kind of machine: each job can get another CPU, and other
+# people's jobs run on the same computer. Within one job, everything takes turns. The job's summary says which CPU it had.
+name: Benchmark
+run-name: Benchmark of ${{ github.ref_name }} beside ${{ inputs.old }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: The version to compare with (branch, tag or commit)
+        default: main
+        required: true
+      levels:
+        description: Levels for compression, such as 1,6,9 (without them, compression isn't timed)
+        default: ''
+      machines:
+        description: JSON list of runner labels. The benchmark doesn't work on Windows.
+        default: '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"]'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(inputs.machines) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - name: Machine
+        run: bench/machine.sh | tee machine.txt
+      - name: Test data and other libraries (from the cache)
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          # the same as in run.yml, which saves it
+          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+      - name: Test data and other libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bench/setup.sh ~/bench-data
+      - name: Compare
+        env:
+          OLD: ${{ inputs.old }}
+          LEVELS: ${{ inputs.levels }}
+          CPU: 1 # some runners only have two
+        run: |
+          old=$(git rev-parse --verify --quiet "$OLD^{commit}" || git rev-parse --verify "origin/$OLD^{commit}")
+          bench/compare.sh "$old" "$LEVELS" | tee tables.txt
+          {
+            echo "### New: \`$(git rev-parse --short HEAD)\`, old: \`$(git rev-parse --short "$old")\`"
+            echo 'Only compare these numbers with each other, never with those of another job.'
+            printf '```\n'; cat machine.txt; echo; sed -n '/^== All tests/,$p' tables.txt; printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: numbers-${{ matrix.machine }}
+          path: |
+            machine.txt
+            tables.txt
+            target/compare/*.tsv

@@ -1,6 +1,6 @@
 # Benchmark
 
-`bench` times every library through the same small interface (`library.h`), in one process and in turns. Before timing starts, all output is checked, by a small decoder of its own (`judge.h`) or by comparing it with the original.
+`bench` times every library through the same small interface (`library.h`), in one process and in turns. Before timing starts, all output is checked, by a small decoder of its own (`judge.h`) or by comparing it with the original. [RESULTS.md](../RESULTS.md) is made from its numbers.
 
 On a new machine:
 
@@ -11,20 +11,30 @@ cd ~/bench-data/libraries/out
 python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 ```
 
-`setup.sh DIR [NAMES]` downloads the test data and the other libraries' sources, and builds them. Without names, it takes zlib, zlib-ng, ISA-L, and libdeflate with and without two open pull requests (#488 and #501). It needs Git, Python 3, CMake, Make, GCC and Clang, and on x86 also NASM.
+`setup.sh DIR [NAMES]` downloads the test data and the other libraries' sources, and builds them. Without names, it takes zlib, zlib-ng, ISA-L, and libdeflate with and without two open pull requests (#488 and #501). It needs Git, Python 3, CMake, Make, GCC and Clang, and on x86 also NASM. The other scripts look for all of this in `~/bench-data`, or in the folder that `BENCH_DATA` names.
 
 | Script | What it does |
 |---|---|
+| `time.sh` | builds variants of this library and times them beside others |
+| `compare.sh OLD [LEVELS]` | times this version beside an older one and a few other libraries, in the most important tests |
+| `run_baseline.sh OUT CORPUS RESULTS [PARTS]` | runs the full set of tests for all other libraries, which takes hours |
+| `run.py MACHINE [TESTS]` | times this library beside the best others of each test |
+| `sizes.py SRC OUT [NAMES]` | measures what each library adds to a program in C or Rust |
+| `size.sh` | fails if the C library has grown past its limit. The tests on GitHub run it |
+| `symbols.py NEW.so [OLD.so]` | says where the bytes of this library are, and what has grown |
+| `memory.c` | measures how much memory a library needs |
+| `unsafe.py FOLDER...` | counts the unsafe code of Rust crates |
+| `results.py` | writes `RESULTS.md` |
+| `quick.py`, `top.py`, `report.py` | print results as tables |
 | `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` |
 | `corpus.py DIR` | makes the test data |
-| `time.sh` | builds variants of this library and times them beside others |
-| `run_baseline.sh OUT CORPUS RESULTS [PARTS]` | runs the full set of tests for all other libraries |
-| `quick.py`, `top.py`, `report.py` | print results as tables |
-| `streams.py` | makes compressed streams from files |
+| `streams.py` | makes compressed streams from files, with nothing but Python |
 | `machine.sh` | says what CPU and compilers a machine has |
-| `size.sh` | fails if the C library has grown past its limit. The tests on GitHub run it |
+| `test.sh` | tests the benchmark itself, above all the judge (`judge.h`) that decides whether output is right |
 
-The top of `bench.c` explains all options. The most important ones:
+## Options of `bench`
+
+The top of `bench.c` explains all of them. The most important ones:
 
 | Option | Meaning |
 |---|---|
@@ -35,9 +45,45 @@ The top of `bench.c` explains all options. The most important ones:
 | `-S lib.so:level` | who makes the streams for decompression |
 | `-s` | piece sizes in bytes, 0 for the whole file |
 | `-r`, `-T`, `-B` | rounds, seconds and bytes per measurement |
+| `-w DIR` | only writes the streams to files |
+| `-n` | makes a new context for every piece, instead of one for all, and counts that, too |
+| `-x 1` | hides from the libraries what an x86 CPU can do beyond SSE2, so that they use their code for old CPUs |
+| `-i` | only says what the libraries can do |
 
 A row of the output can say `FAILED`, for example when QPL meets a match further back than its 4 KB window.
 
+## How RESULTS.md is made
+
+```sh
+bench/setup.sh ~/bench-data                       # with the names of all libraries that should take part
+bench/run_baseline.sh ~/bench-data/libraries/out ~/bench-data/corpus ~/bench-data/results/NAME
+python3 bench/run.py NAME                         # NAME stands for this machine
+python3 bench/results.py
+```
+
+The baseline is needed only once for each machine. From it, `run.py` picks the libraries that are worth beating in each test, and times this one beside them, with the same files and sizes. libdeflate, ISA-L and zlib always take part. All tests together take about an hour, in parts of about a minute, or a third of that with `-q`, which is enough for a first look. It doesn't repeat the parts that are done, so it can be stopped and started again, and `-k` then keeps the last build. `run.py NAME 'd-*'` only runs the tests of decompression, and `run.py -l NAME` lists all tests and who takes part. Behind each part, it says how fast the others were compared with the baseline: if that is far from 1.00, something has disturbed the measurement, and `-f` repeats it. The tests that end with `plain` time the code for old x86 CPUs. They need the other libraries built for all CPUs, by `build_libraries.sh` with the tags `gcc` and `clang`, which is also what `setup.sh` does. Afterwards, `results.py` puts the results of all machines onto one page.
+
+Rules that both follow: a comparison is always between libraries that ran in turns in the same process. The best time counts, because everything that disturbs a run makes it slower. Differences below 3% can come from where the linker happens to put the code, so they are ties.
+
+To add a library, write an adapter for it, with the functions that `library.h` lists, a function `b_NAME` in `build_libraries.sh`, and a line in `setup.sh`. The baseline then has to be measured again before `run.py` can pick it.
+
+## Streams for decoders
+
+Compressed files come from many compressors, and each makes other kinds of blocks. That can make a decoder twice as fast or half as fast. So `run.py` also times streams from zlib, libdeflate, ISA-L, zlib-ng, libslz, 7-Zip and Zopfli at several levels, and some that are valid but unusual: a single block of many megabytes, tiny blocks, only literals, very long codes, and flushes all the time. `adapters/ad_shapes.c` makes those (`setup.sh ~/bench-data shapes` builds it).
+
+`bench` can also write such streams to files, for example to see where the decoder's time goes:
+
+```sh
+./bench -m d -w /tmp/streams -S gcc/zlib.so:6,gcc/shapes.so:2 -- ~/bench-data/corpus/s1/*
+cargo run --release --features prof --example profile -- 20 /tmp/streams/shapes-2/*.raw
+```
+
+`-S` takes such a folder in place of a library, too.
+
 ## On GitHub's machines
 
-The workflow "Run a command" (`.github/workflows/run.yml`) runs any command on them, with a prepared benchmark if needed. Their speed varies from run to run, because other people's jobs run on the same computers. So the only timings worth comparing are those taken in turns within one run, and the results in this repository come from other machines.
+- The workflow "Run a command" (`.github/workflows/run.yml`) runs any command on them, with a prepared benchmark if needed.
+- "Benchmark" (`benchmark.yml`) runs `compare.sh` on several kinds of machines. Each job says which CPU it had.
+- "Test" (`test.yml`) runs for every push and doesn't time anything, but its job "Binary size" says how many bytes each part of the library has, and what has changed.
+
+Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job, and the results in this repository come from other machines.

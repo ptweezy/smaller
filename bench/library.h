@@ -46,4 +46,35 @@ R_EXPORT const library *library_get(void);
 
 #define R_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define R_ALLFMT 7u
+
+#ifdef PROGRAM
+/* For sizes.py, a small program instead of a library for bench. It turns its input into raw DEFLATE data (PROGRAM 1), back
+ * again (2), either of them (3), or leaves it as it is (0). The compiler knows what is in the adapter's table, so the
+ * linker only keeps what the program can use.
+ *   program c LEVEL <data >stream, program d SIZE <stream >data */
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+	/* in every program, so that it isn't counted for those libraries that use it */
+	static void *(*volatile const uses[])(void) = {
+		(void *(*)(void))memcpy, (void *(*)(void))memmove, (void *(*)(void))memset, (void *(*)(void))memcmp,
+		(void *(*)(void))calloc, (void *(*)(void))realloc, (void *(*)(void))aligned_alloc, (void *(*)(void))abort,
+	};
+	size_t max = 1 << 24, room = max + max / 8 + 4096, n, size = 0;
+	uint8_t *in = (uint8_t *)malloc(max), *out = (uint8_t *)malloc(room);
+	if (argc != 3 || !in || !out || !uses[0]) { fprintf(stderr, "usage: %s c|d LEVEL|SIZE\n", argv[0]); return 2; }
+	n = fread(in, 1, max, stdin);
+	long number = atol(argv[2]);
+#if PROGRAM & 1
+	if (*argv[1] == 'c' && library_get()->c_run) size = library_get()->c_run(library_get()->c_new((int)number, R_RAW, n), in, n, out, room);
+#endif
+#if PROGRAM & 2
+	if (*argv[1] == 'd' && library_get()->d_run) size = library_get()->d_run(library_get()->d_new(R_RAW), in, n, out, (size_t)number);
+#endif
+#if !PROGRAM
+	memcpy(out, in, size = n);
+#endif
+	return size == R_FAIL || fwrite(out, 1, size, stdout) != size;
+}
+#endif
 #endif

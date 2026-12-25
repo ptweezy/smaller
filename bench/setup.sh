@@ -48,8 +48,12 @@ get() { # folder, repository, commit
 python3 "$H/corpus.py" "$D/corpus" & corpus=$!
 while read -r name folder url commit; do [[ -n $name && " $names " == *" $name "* ]] && get "$folder" "$url" "$commit" & done <<<"$sources"
 # ISA-L and QPL need an assembler on x86.
-if [ -n "${CI:-}" ] && [ "$(uname -sm)" = "Linux x86_64" ] && ! command -v nasm >/dev/null; then sudo apt-get install -y -q nasm >/dev/null; fi
+if [ -n "${CI:-}" ] && ! command -v nasm >/dev/null; then
+	case $(uname -sm) in
+	"Linux x86_64") sudo apt-get install -y -q nasm >/dev/null;;
+	"Darwin x86_64") brew install -q nasm >/dev/null || echo "There is no nasm, so ISA-L won't take part.";;
+	esac
+fi
 wait $corpus; wait
-export NASM_DIR=${NASM_DIR:-$(dirname "$(command -v nasm || echo /usr/bin/nasm)")}
 [ "$(uname -s)" = Darwin ] && tags=clang || tags="gcc clang"
 for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done

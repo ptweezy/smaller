@@ -2,29 +2,48 @@
 # Builds the benchmark (OUT/bench), and every other library and zmash into one shared object each (OUT/TAG/NAME.so).
 #   build_libraries.sh SRC OUT [TAG] [NAME...]
 # TAG picks compiler and flags: gcc, gccn, clang, clangn ("n" = -march=native).
-# Libraries that can't be built on this machine are reported and skipped.
+#   Tags such as gcc-O2, gcc-O3 and gcc-own are for sizes.py. With these flags for everybody, or with each project's own
+#   ones, they build four small static programs per library (OUT/TAG/NAME.0 to .3, see library.h), and the whole library.
+# Libraries that can't be built on this machine are reported and skipped. ISA-L and QPL need nasm on x86. If it isn't in the
+# PATH, NASM_DIR can be its folder or the program itself.
 set -u
 SRC=$(cd "$1" && pwd); mkdir -p "$2"; OUT=$(cd "$2" && pwd); TAG=${3:-gcc}; shift $(( $# < 3 ? $# : 3 ))
 HERE=$(cd "$(dirname "$0")" && pwd); AD=$HERE/adapters; B=$OUT/obj-$TAG; O=$OUT/$TAG; mkdir -p "$B" "$O"
 OS=$(uname -s); ARCH=$(uname -m); J=${J:-4}
+NASM=$(PATH="${NASM_DIR:-/nonexistent}:$PATH" command -v nasm) || NASM=${NASM_DIR:-}
+[ -f "$NASM" ] && NASM_DIR=$(dirname "$NASM")
 case $TAG in clang*) CC=clang CXX=clang++;; *) CC=gcc CXX=g++;; esac
 NAT=; case $TAG in *n) [ "$TAG" = clang ] || NAT=-march=native;; esac
 [ "$OS" = Darwin ] && { CC=clang; CXX=clang++; [ -n "$NAT" ] && NAT=-mcpu=native; }
-F="-O3 -fPIC $NAT"
+OPT= RUSTOPT=; case $TAG in *-O?) OPT="-${TAG##*-} -ffunction-sections -fdata-sections -DNDEBUG" RUSTOPT=-Copt-level=${TAG##*-O};; esac
+F="${OPT:--O3} -fPIC $NAT"
 if [ "$OS" = Darwin ]; then SO=dylib; LD="-dynamiclib -Wl,-exported_symbol,_library_get"; else SO=so; LD="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections"; fi
-CMK="cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+CMK="cmake -DCMAKE_BUILD_TYPE=$([ -n "$OPT" ] && echo Plain || echo Release) -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 ver() { git -C "$SRC/$1" log -1 --format=%h 2>/dev/null || cat "$SRC/$1/.commit" 2>/dev/null || echo unknown; }
 link() { local n=$1; shift; $CC $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
 linkxx() { local n=$1; shift; $CXX $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
-cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
+cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$OPT $NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$OPT $NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
 z() { local n=$1 inc=$2 lib=$3; shift 3; link "$n" -DRNAME="\"$n\"" "$@" -I"$inc" "$AD/ad_zlib.c" "$lib"; }
+whole() { :; }
+case $TAG in *-*)
+	if [ "$OS" = Darwin ]; then LD="-Wl,-dead_strip" WHOLE="-dynamiclib -Wl,-all_load" END=; else LD="-static -Wl,--gc-sections" WHOLE="-shared -Wl,--whole-archive" END=-Wl,--no-whole-archive; fi
+	programs() { # COMPILER NAME ARG...: what link would be called with
+		local c=$1 n=$2 k a rest=; shift 2
+		for k in 0 1 2 3; do $c $F $LD -DPROGRAM=$k -DNO_CSUM -o "$O/$n.$k" "$@" || return 1; done
+		for a; do case $a in "$AD"/*) ;; *) rest="$rest $a";; esac; done
+		$c $F $WHOLE -o "$O/$n.$SO" $rest $END || echo "no shared library of $n"
+	}
+	link() { programs $CC "$@"; }
+	linkxx() { programs $CXX "$@"; }
+	whole() { cp "$2" "$O/$1.$SO"; } # Rust makes it by itself
+esac
 
 # zmash from this checkout, by way of its C library
-b_zmash() { ( cd "$HERE/.." && RUSTFLAGS="${NAT:+-Ctarget-cpu=native}" CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a"; }
+b_zmash() { ( cd "$HERE/.." && RUSTFLAGS="$RUSTOPT ${NAT:+-Ctarget-cpu=native}" CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a" && whole zmash "$B/zmash/release/libzmash.$SO"; }
 b_libdeflate() { cm ld "$SRC/libdeflate" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate -I"$SRC/libdeflate" "$AD/ad_libdeflate.c" "$B/ld/libdeflate.a"; }
 b_libdeflate488() { cm ld488 "$SRC/libdeflate488" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate488 -DRNAME='"libdeflate+488"' -I"$SRC/libdeflate488" "$AD/ad_libdeflate.c" "$B/ld488/libdeflate.a"; }
 b_libdeflate501() { cm ld501 "$SRC/libdeflate501" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate501 -DRNAME='"libdeflate+501"' -I"$SRC/libdeflate501" "$AD/ad_libdeflate.c" "$B/ld501/libdeflate.a"; }
-b_isal() { rm -rf "$B/isal" && cp -r "$SRC/${1:-isa-l}" "$B/isal" && ( cd "$B/isal" && PATH="${NASM_DIR:-/nonexistent}:$PATH" make -s -f Makefile.unx -j"$J" lib CC=$CC CFLAGS_$CC="-fPIC $NAT" ) >/dev/null 2>"$B/isal.log" && link "${2:-isal}" -DRNAME="\"${2:-isa-l}\"" -DVER="\"$(ver "${1:-isa-l}")\"" -I"$B/isal/include" "$AD/ad_isal.c" "$B"/isal/bin/isa-l.a; }
+b_isal() { rm -rf "$B/isal" && cp -r "$SRC/${1:-isa-l}" "$B/isal" && sed -i.orig "s/ -O2 / ${OPT:--O2} /" "$B/isal/make.inc" && ( cd "$B/isal" && PATH="${NASM_DIR:-/nonexistent}:$PATH" make -s -f Makefile.unx -j"$J" lib CC=$CC CFLAGS_$CC="-fPIC $NAT" ) >/dev/null 2>"$B/isal.log" && link "${2:-isal}" -DRNAME="\"${2:-isa-l}\"" -DVER="\"$(ver "${1:-isa-l}")\"" -I"$B/isal/include" "$AD/ad_isal.c" "$B"/isal/bin/isa-l.a; }
 b_zlibng() { cm zng "$SRC/zlib-ng" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DWITH_GTEST=OFF ${NAT:+-DWITH_NATIVE_INSTRUCTIONS=ON} && z zlib-ng "$B/zng" "$(ls "$B"/zng/libz-ng*.a | head -1)" -DUSE_ZNG -I"$SRC/zlib-ng"; }
 b_zlib() { cm zlib "$SRC/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF && z zlib "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" && z zlib-small "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" -DTUNE_SMALL; }
 b_cloudflare() { XF="-std=gnu11 -w" cm cf "$SRC/cloudflare" -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLES=OFF && z cloudflare "$B/cf" "$(ls "$B"/cf/libz*.a | head -1)" -I"$SRC/cloudflare"; }
@@ -45,14 +64,15 @@ b_ect() { local d=$SRC/ect/src f; mkdir -p "$B/ect"; for f in zopfli/blocksplitt
 b_zultra() { local d=$SRC/zultra/src; link zultra -I"$d" -I"$d/huffman" -I"$d/libdivsufsort/include" -DHAVE_CONFIG_H=1 "$AD/ad_zultra.c" "$d"/*.c "$d"/huffman/*.c "$d"/libdivsufsort/lib/*.c; }
 b_wuffs() { link wuffs -w -I"$SRC/wuffs/release/c" "$AD/ad_wuffs.c"; }
 b_7z() { local d=$SRC/7zip f; mkdir -p "$B/7z"; for f in Alloc CpuArch HuffEnc LzFind LzFindOpt Sort; do $CC $F -w -DZ7_ST -c -o "$B/7z/$f.o" "$d/C/$f.c" || return 1; done; for f in CPP/7zip/Compress/{DeflateEncoder,DeflateDecoder,LzOutWindow,BitlDecoder} CPP/7zip/Common/{InBuffer,OutBuffer,StreamObjects,StreamUtils,CWrappers} CPP/Common/{MyWindows,MyString,MyVector,NewHandler,IntToString,StringConvert,UTFConvert}; do [ -f "$d/$f.cpp" ] || continue; $CXX $F -w -DZ7_ST -DNO_BLAKE2 -fvisibility=hidden -c -o "$B/7z/$(basename $f)_.o" "$d/$f.cpp" || return 1; done; linkxx 7zip -w -DZ7_ST -DVER='"26.06"' -I"$d" "$AD/ad_7z.cpp" "$B"/7z/*.o; }
-b_zlibrs() { local rf="-Cllvm-args=-enable-dfa-jump-thread"; [ -n "$NAT" ] && rf="$rf -Ctarget-cpu=native"; ( cd "$SRC/zlib-rs/libz-rs-sys-cdylib" && RUSTFLAGS="$rf" CARGO_TARGET_DIR="$B/zlibrs" cargo build -q --release ) 2>"$B/zlibrs.log" && z zlib-rs "$SRC/zlib" "$B/zlibrs/release/libz_rs.a" -DVER="\"0.6.10-$(ver zlib-rs)\"" -I"$B/zlib" -lm; }
-b_rust() { mkdir -p "$B/rs/src" && sed "s|@SRC@|$SRC|" "$HERE/libraries-rs/Cargo.toml.in" > "$B/rs/Cargo.toml" && cp "$HERE/libraries-rs/src/lib.rs" "$B/rs/src/" && ( cd "$B/rs" && RUSTFLAGS="${NAT:+-Ctarget-cpu=native}" cargo build -q --release ) 2>"$B/rs.log" && local p n d s; for p in miniz_oxide:RS_MINIZ:miniz_oxide fdeflate:RS_FDEFLATE:fdeflate zune:RS_ZUNE:zune-image crc32fast:RS_CRC32FAST:crc32fast crcfast:RS_CRCFAST:crc-fast; do IFS=: read -r n d s <<<"$p"; link "$n" -D"$d" -DVER="\"$(ver "$s")\"" "$AD/ad_rust.c" "$B/rs/target/release/liblibraries_rs.a" -lm || return 1; done; }
+b_zlibrs() { local rf="-Cllvm-args=-enable-dfa-jump-thread"; [ -n "$NAT" ] && rf="$rf -Ctarget-cpu=native"; rf="$rf $RUSTOPT"; ( cd "$SRC/zlib-rs/libz-rs-sys-cdylib" && RUSTFLAGS="$rf" CARGO_TARGET_DIR="$B/zlibrs" cargo build -q --release ) 2>"$B/zlibrs.log" && z zlib-rs "$SRC/zlib" "$B/zlibrs/release/libz_rs.a" -DVER="\"0.6.10-$(ver zlib-rs)\"" -I"$B/zlib" -lm && whole zlib-rs "$B/zlibrs/release/libz_rs.$SO"; }
+b_rust() { mkdir -p "$B/rs/src" && sed "s|@SRC@|$SRC|" "$HERE/libraries-rs/Cargo.toml.in" > "$B/rs/Cargo.toml" && cp "$HERE/libraries-rs/src/lib.rs" "$B/rs/src/" && ( cd "$B/rs" && RUSTFLAGS="${NAT:+-Ctarget-cpu=native}" cargo build -q --release ) 2>"$B/rs.log" || return 1; local p n d s; for p in miniz_oxide:RS_MINIZ:miniz_oxide fdeflate:RS_FDEFLATE:fdeflate zune:RS_ZUNE:zune-image crc32fast:RS_CRC32FAST:crc32fast crcfast:RS_CRCFAST:crc-fast; do IFS=: read -r n d s <<<"$p"; link "$n" -D"$d" -DVER="\"$(ver "$s")\"" "$AD/ad_rust.c" "$B/rs/target/release/liblibraries_rs.a" -lm || return 1; done; }
 b_go() { [ "$OS" = Linux ] && command -v go >/dev/null || return 1; mkdir -p "$B/go" && sed "s|@SRC@|$SRC|" "$HERE/libraries-go/go.mod.in" > "$B/go/go.mod" && cp "$HERE/libraries-go/main.go" "$B/go/" && ( cd "$B/go" && GOAMD64=${GOAMD64:-v3} GOFLAGS=-mod=mod go build -buildmode=c-shared -o "$O/libkp.so" . ) && $CC $F -fvisibility=hidden -shared -DVER="\"$(ver klauspost)\"" -I"$O" -o "$O/klauspost.so" "$AD/ad_go.c" "$O/libkp.so" -Wl,-rpath,'$ORIGIN'; }
 b_apple() { [ "$OS" = Darwin ] || return 1; link apple "$AD/ad_apple.c" -lcompression; }
+b_shapes() { link shapes -Wall "$AD/ad_shapes.c"; }
 b_applezlib() { [ "$OS" = Darwin ] || return 1; link apple-zlib -DRNAME='"apple-zlib"' "$AD/ad_zlib.c" -lz; }
 
 $CC -std=gnu11 -O2 -Wall -o "$OUT/bench" "$HERE/bench.c" -ldl || exit 1
-ALL="zmash zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib"
+ALL="zmash zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib shapes"
 [ $# -gt 0 ] && ALL="$*"
 for n in $ALL; do
 	{ if b_$n >"$B/$n.out" 2>&1; then echo "ok   $TAG $n"; else echo "FAIL $TAG $n: $(grep -h -m1 -i -E 'error|not found|undefined' "$B/$n.out" "$B/$n.log" "$B/isal.log" 2>/dev/null | head -1 | cut -c1-200)"; fi; } &

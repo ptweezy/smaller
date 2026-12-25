@@ -5,7 +5,7 @@
 #endif
 typedef struct { struct libdeflate_compressor *c; int fmt; } cc;
 typedef struct { struct libdeflate_decompressor *d; int fmt; } dc;
-static void *c_new(int level, int fmt, size_t hint) { cc *c = malloc(sizeof *c); (void)hint; c->c = libdeflate_alloc_compressor(level); c->fmt = fmt; return c; }
+static void *c_new(int level, int fmt, size_t hint) { cc *c = malloc(sizeof *c); (void)hint; c->c = libdeflate_alloc_compressor(level); c->fmt = fmt; if (c->c) return c; free(c); return NULL; }
 static void c_free(void *p) { cc *c = p; libdeflate_free_compressor(c->c); free(c); }
 static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
 	cc *c = p;

@@ -9,16 +9,20 @@ typedef struct { struct inflate_state s; int fmt; } dc;
 static const uint32_t lbs[] = { ISAL_DEF_LVL0_DEFAULT, ISAL_DEF_LVL1_DEFAULT, ISAL_DEF_LVL2_DEFAULT, ISAL_DEF_LVL3_DEFAULT };
 static const int cf[] = { IGZIP_DEFLATE, IGZIP_ZLIB, IGZIP_GZIP };
 static const int df[] = { ISAL_DEFLATE, ISAL_ZLIB, ISAL_GZIP };
+/* Level 10 is level 0 with the static codes of RFC 1951 instead of ISA-L's own. It isn't in the list below: nobody would
+ * choose it for its speed or size, but such streams exist, and decoders have to read them. */
+enum { STATIC = 10 };
 static void *c_new(int level, int fmt, size_t hint) {
 	cc *c = calloc(1, sizeof *c); (void)hint;
-	c->level = level < 0 ? 0 : level; c->fmt = fmt; c->lbs = lbs[c->level];
+	c->level = level < 0 ? 0 : level; c->fmt = fmt; c->lbs = lbs[c->level % STATIC];
 	c->lb = c->lbs ? aligned_alloc(64, (c->lbs + 63) & ~63u) : NULL;
 	return c;
 }
 static void c_free(void *p) { cc *c = p; free(c->lb); free(c); }
 static void setup(cc *c, int stateless) {
 	if (stateless) isal_deflate_stateless_init(&c->s); else isal_deflate_init(&c->s);
-	c->s.level = c->level; c->s.level_buf = c->lb; c->s.level_buf_size = c->lbs; c->s.gzip_flag = cf[c->fmt];
+	if (c->level == STATIC) isal_deflate_set_hufftables(&c->s, NULL, IGZIP_HUFFTABLE_STATIC);
+	c->s.level = c->level % STATIC; c->s.level_buf = c->lb; c->s.level_buf_size = c->lbs; c->s.gzip_flag = cf[c->fmt];
 }
 static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
 	cc *c = p; setup(c, 1);

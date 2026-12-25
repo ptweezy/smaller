@@ -45,12 +45,12 @@ static void *c_new(int level, int fmt, size_t hint) {
 }
 static void c_free(void *p) { Z(deflateEnd)((zs *)p); free(p); }
 static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
-	zs *s = p; Z(deflateReset)(s);
+	zs *s = p; if (s->total_out) Z(deflateReset)(s); /* a new one is ready */
 	s->next_in = (void *)in; s->avail_in = (unsigned)n; s->next_out = out; s->avail_out = (unsigned)cap;
 	return Z(deflate)(s, Z_FINISH) == Z_STREAM_END ? cap - s->avail_out : R_FAIL;
 }
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
-	zs *s = p; size_t ip = 0, op = 0; int r; Z(deflateReset)(s);
+	zs *s = p; size_t ip = 0, op = 0; int r; if (s->total_out) Z(deflateReset)(s);
 	s->avail_in = 0; s->avail_out = 0; s->next_out = out;
 	do {
 		if (!s->avail_in && ip < n) { size_t k = R_MIN(ic, n - ip); s->next_in = (void *)(in + ip); s->avail_in = (unsigned)k; ip += k; }
@@ -62,12 +62,12 @@ static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *o
 static void *d_new(int fmt) { zs *s = calloc(1, sizeof *s); if (Z(inflateInit2)(s, wbits(fmt, 15)) != Z_OK) { free(s); return NULL; } return s; }
 static void d_free(void *p) { Z(inflateEnd)((zs *)p); free(p); }
 static size_t d_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t outlen) {
-	zs *s = p; Z(inflateReset)(s);
+	zs *s = p; if (s->total_in) Z(inflateReset)(s);
 	s->next_in = (void *)in; s->avail_in = (unsigned)n; s->next_out = out; s->avail_out = (unsigned)outlen;
 	return Z(inflate)(s, Z_FINISH) == Z_STREAM_END ? outlen - s->avail_out : R_FAIL;
 }
 static size_t ds_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t outlen, size_t oc) {
-	zs *s = p; size_t ip = 0, op = 0; int r; Z(inflateReset)(s);
+	zs *s = p; size_t ip = 0, op = 0; int r; if (s->total_in) Z(inflateReset)(s);
 	s->avail_in = 0; s->avail_out = 0; s->next_out = out;
 	do {
 		if (!s->avail_in && ip < n) { size_t k = R_MIN(ic, n - ip); s->next_in = (void *)(in + ip); s->avail_in = (unsigned)k; ip += k; }

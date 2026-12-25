@@ -7,7 +7,7 @@ zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing li
 There are three kinds of numbers:
 
 - **Measured**: timed on the machine named, with the output checked by another decoder.
-- **Prototype**: measured too, but with an experiment from `lab/` or with the decoder in C, not with the library. All speeds of zmash in this document are of this kind, because the library itself hasn't been timed yet.
+- **Prototype**: measured too, but with an experiment from `lab/` or with the decoder in C, not with the library. All speeds of zmash in this document are of this kind. Those of the library itself are in [RESULTS.md](../RESULTS.md).
 - **Estimate**: calculated from measured parts. It can be wrong, and several of my earlier estimates were (see [Ideas that lost](#ideas-that-lost)).
 
 ## Where zmash would win
@@ -245,7 +245,7 @@ The last two were timed without reserving the machine, so those speeds are rough
 This is the plan. The [README](../README.md) says what exists today.
 
 - **Language**: Rust, without dependencies and without its standard library. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. A thin layer (`capi/`) makes a C library out of it.
-- **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces. The results table will count it.
+- **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces. [The results](../RESULTS.md) count it, for this library and for others.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part gets a good version in plain code for all of them first, including 32-bit and big-endian ones, then SIMD versions for the instructions that most CPUs have (AVX2, NEON), and AVX-512 last. The best one is chosen at run time.
 - **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. The plan is about 35 KB of code and read-only data. For comparison, built with gcc `-O2` for any x86-64 CPU, miniz has 36 KB (without its functions for zip files), zlib 66 KB (without those for files) and libdeflate 88 KB. ISA-L's DEFLATE part alone has about 200 KB.
 - **API**: one-shot compression and decompression first, like libdeflate, then streaming in both directions. A zlib-compatible layer can come last.
@@ -267,6 +267,6 @@ Each step ends with tests, fuzzing and an updated results table.
 
 If a step doesn't beat the best other library, the results table says so, and the best known method is used instead.
 
-**Checking (planned).** Every compressed output will be decoded by at least two other decoders. The zmash decoder will be compared with zlib and libdeflate on valid, damaged and random streams, under the address and undefined-behaviour sanitizers, for every CPU version of the code. Inputs of 0 to 300 bytes will be tested at every length and alignment.
+**Checking.** Whatever the compressor makes is decoded by at least two other decoders. The decoder has to agree with zlib and with a simple one, for valid, damaged and random streams, in every version of the code for other CPUs, and with buffers that lie right beside memory that can't be accessed. Fuzzers, Miri and other kinds of CPUs come on top. [tests/README.md](../tests/README.md) explains all of it.
 
-**Results table (planned).** It will list every area, size, level and machine with the best other library beside zmash, and mark each as a win (more than 3% faster at the same or smaller size), a tie or a loss.
+**Results.** [RESULTS.md](../RESULTS.md) lists every area, size, level and machine with the best other library beside zmash, and marks each as a win (more than 3% faster at the same or smaller size), a tie or a loss. A script writes it from raw numbers. It also has the binary sizes and the unsafe code. [bench/README.md](../bench/README.md) explains how to make it again.

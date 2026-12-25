@@ -5,7 +5,7 @@
 #   LIBRARY  TAG/NAME, a library that build_libraries.sh has built, e.g. clangn/libdeflate
 # Example: time.sh now "clang/libdeflate clang/isal" -m d -r 25 -S gcc/zlib:6 -- ~/bench-data/corpus/s1/*
 #   (-S and the libraries are relative to $OUT, by default ~/bench-data/libraries/out, which "setup.sh ~/bench-data" makes.)
-# SHOW=file.tsv keeps the raw numbers. BUILD_ONLY=1 stops after building.
+# SHOW=file.tsv keeps the raw numbers. BUILD_ONLY=1 stops after building, and BUILT=1 uses what was built last time.
 set -u
 R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-data/libraries/out}; D=$R/target/time; mkdir -p "$D"
 if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip" PIN=
@@ -17,7 +17,8 @@ PATH=$HOME/.cargo/bin:$PATH
 vs=$1 rv=$2; shift 2; l=
 for v in $vs; do
 	n=${v%%:*} f=; [[ $v == *:* ]] && f=${v#*:}; d=$R; [[ $n == *@* ]] && { d=$(cd "${n#*@}" && pwd) || exit 1; n=${n%%@*}; }
-	if [[ $f == c:* ]]; then
+	if [ -n "${BUILT:-}" ]; then :
+	elif [[ $f == c:* ]]; then
 		IFS=: read -r _ cc cf <<<"$f"
 		locked -s "build $n, ~1 min" $cc -std=gnu11 -O3 -fPIC ${cf//+/ } -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/include" "$R/bench/adapters/ad_zmash.c" "$d"/src/*.c -o "$D/$n.$X" || exit 1
 	else

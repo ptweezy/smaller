@@ -16,11 +16,11 @@ A DEFLATE, zlib and gzip library in Rust.
 
 | Part | State |
 |---|---|
-| Decompression | Works, but isn't fast yet. It passes the tests of the earlier C version, which are being moved to Rust |
+| Decompression | Works, but isn't fast yet |
 | Compression | Level 0 stores the data. Level 1 compresses it, in a first and slow version. There are no higher levels yet |
 | CRC-32 and Adler-32 | Work, but aren't fast yet |
 
-The fast versions are being written. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
+The fast versions are being written. Once they are in, [the results](RESULTS.md) will show how they do beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
 
 ## Using it
 
@@ -35,7 +35,7 @@ assert_eq!(&out, b"hello");
 
 It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. It has no dependencies and works without the standard library. Unsafe code is denied by default, and the few modules that need some are listed in [src/lib.rs](src/lib.rs).
 
-- `cargo test` builds and tests it. Most tests of the decoder are still to come.
+- `cargo test` builds and tests it. [What the tests do](tests/README.md)
 - `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h). That part needs unsafe code for C's pointers.
 - `bench/` compares it with [other libraries](bench/README.md).
 

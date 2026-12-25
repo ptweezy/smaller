@@ -94,6 +94,7 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 	if (fmt == R_ZLIB && ((in[0] << 8 | in[1]) % 31 || (in[0] & 15) != 8 || in[0] >> 4 > 7 || in[1] & 32)) return "bad zlib header";
 	if (fmt == R_GZIP && (in[0] != 31 || in[1] != 139 || in[2] != 8 || in[3])) return "bad or unusual gzip header";
 	const uint8_t *end = in + n - tail;
+	const size_t window = fmt == R_ZLIB ? (size_t)256 << (in[0] >> 4) : 32768;
 	judge_bits b = { .in = in + head, .n = n - head - tail };
 
 	for (int last = 0; !last;) {
@@ -150,7 +151,7 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 			if ((sym = judge_symbol(&b, &code[1])) < 0 || sym > 29) return "bad offset symbol";
 			unsigned extra = sym < 4 ? 0 : (unsigned)sym / 2 - 1;
 			unsigned d = (sym < 4 ? (unsigned)sym : (2u + (sym & 1)) << extra) + 1 + judge_take(&b, extra);
-			if (d > at) return "offset too far back";
+			if (d > at || d > window) return "offset too far back";
 			if (l > size - at || memcmp(want + at, want + at - d, l)) return "wrong match";
 			at += l; s.matches++;
 		}
