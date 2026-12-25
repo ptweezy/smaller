@@ -1,0 +1,45 @@
+# Builds and tests the library on every push to main and for every pull request.
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal -c clippy -c rustfmt && rustup default 1.100
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy -p zmash-capi -- -D warnings
+      - run: cargo test
+      - run: cargo test --release
+      - run: cargo build --release -p zmash-capi
+
+  # CPUs that GitHub has no machines of. "check" compiles without linking, so no other tools are needed.
+  other-targets:
+    name: Other CPUs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGETS: i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv7em-none-eabihf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100 && rustup target add $TARGETS
+      - run: for t in $TARGETS; do echo "== $t"; cargo check --no-default-features --target $t || exit 1; done
