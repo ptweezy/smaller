@@ -1,8 +1,18 @@
 # zmash
 
-A DEFLATE, zlib and gzip library in Rust. The goal is to be faster than every other library, on every CPU and for every size of data, with smaller output, a smaller binary, and as little unsafe code as possible.
+A DEFLATE, zlib and gzip library in Rust.
 
-**This is an early work in progress, and not ready for use.** What works today:
+## Goals
+
+- Better compression ratios than all other libraries
+- Faster than all other libraries
+- Smaller binary than all other libraries
+- Memory-safe
+- As portable as possible, with all solutions applying as widely as possible on all CPUs
+
+## Where it stands
+
+**These are goals, not results. This is an early work in progress, and not ready for use.** What works today:
 
 | Part | State |
 |---|---|
