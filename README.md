@@ -17,8 +17,8 @@ A DEFLATE, zlib and gzip library in Rust.
 | Part | State |
 |---|---|
 | Decompression | Works, one position at a time. Decoding large inputs in several places at once comes next |
-| Compression | Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. There are no higher levels yet |
-| CRC-32 and Adler-32 | Work, with SIMD on x86-64 and with plain code on other CPUs for now |
+| Compression | Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. The real levels exist, and are being made smaller before they go in |
+| CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 
 The fast versions are being written. Once they are in, [the results](RESULTS.md) will show how they do beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
 

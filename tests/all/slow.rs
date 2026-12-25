@@ -12,15 +12,18 @@ use std::cell::RefCell;
 use std::time::Instant;
 use zmash::Format;
 
-/// The shortest time of several runs in nanoseconds
-fn time(t: &Tester, variant: u32, stream: &[u8], output: &mut [u8]) -> f64 {
-    subject::limit_features(variant);
+/// The shortest times of several runs in nanoseconds: of the newest code and of the plain one. They take turns, so that both find
+/// the caches and the clock in the same state.
+fn times(t: &Tester, stream: &[u8], output: &mut [u8]) -> [f64; 2] {
     let mut d = Decompressor::new();
-    let mut best = f64::MAX;
+    let mut best = [f64::MAX; 2];
     for _ in 0..5 {
-        let start = Instant::now();
-        d.decompress(Format::Raw, stream, output).unwrap();
-        best = best.min(start.elapsed().as_nanos() as f64);
+        for (best, variant) in best.iter_mut().zip([t.variants[0], *t.variants.last().unwrap()]) {
+            subject::limit_features(variant);
+            let start = Instant::now();
+            d.decompress(Format::Raw, stream, output).unwrap();
+            *best = best.min(start.elapsed().as_nanos() as f64);
+        }
     }
     subject::limit_features(t.variants[0]);
     best
@@ -87,8 +90,7 @@ fn slowest() {
             return;
         }
         let mut output = vec![0; size];
-        let new = time(t, t.variants[0], &stream, &mut output);
-        let plain = time(t, *t.variants.last().unwrap(), &stream, &mut output);
+        let [new, plain] = times(t, &stream, &mut output);
         let mut zlib = f64::MAX;
         for _ in 0..3 {
             let start = Instant::now();

@@ -12,7 +12,8 @@ lib=${FUZZER_LIB:-$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.fuzzer-
 # Only the library is watched for new ways through the code. The judges and the generators would hide what is new there.
 watched='"-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=4", "-Cllvm-args=-sanitizer-coverage-pc-table"'
 watched+=', "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Cllvm-args=-sanitizer-coverage-trace-compares"'
-RUSTFLAGS="-Zsanitizer=address -Clink-arg=$lib -Clink-arg=-lstdc++" CARGO_TARGET_DIR=build/target \
+# On ARM, libFuzzer needs functions of libgcc's static part.
+RUSTFLAGS="-Zsanitizer=address -Clink-arg=$lib -Clink-arg=-lstdc++ -Clink-arg=-lgcc" CARGO_TARGET_DIR=build/target \
 	cargo +nightly build -q --release --bin "$target" --target "$arch-unknown-linux-gnu" \
 	-Zprofile-rustflags --config "profile.release.package.zmash.rustflags=[$watched]"
 mkdir -p "build/$target/corpus"
@@ -22,4 +23,6 @@ if [ -z "$(ls "build/$target/corpus")" ]; then
 	SEEDS=$PWD/build/$target/corpus cargo test -q --release --manifest-path ../Cargo.toml --test all "seeds::$target" -- --ignored
 fi
 cd "build/$target"
+# There, the search for leaks finds 32 bytes of libFuzzer itself, and stops. On x86, it finds ours.
+[ "$arch" != aarch64 ] || export ASAN_OPTIONS=detect_leaks=0
 ./fuzz -fork="$jobs" -max_total_time="$seconds" -max_len=5000 -timeout=20 -rss_limit_mb=4000 -print_final_stats=1 corpus

@@ -98,12 +98,19 @@ fn around_own_buffers() {
         // A stored block in front makes up for what is missing. That changes a bit what comes behind it, so it takes several
         // steps.
         let (size, format) = (OWN_INPUT - 8 + near, t.rng.pick(&FORMATS));
-        let (seed, max) = (t.rng.next64(), t.rng.range(300, 6000));
+        let (seed, max, mut front) = (t.rng.next64(), t.rng.range(300, 6000), vec![0; 2 * OWN_INPUT]);
+        t.rng.fill(&mut front);
         let mut before = 0;
         for _ in 0..20 {
             let r = &mut Rng::new(seed);
-            let (mut s, c) = start(r, before);
-            Filler::new(r, &c).fill(r, &mut s, 600, max);
+            let c = all_symbols(r);
+            let mut s = Stream::new();
+            s.stored(false, 0, &front[..before]);
+            s.begin(true, if c.fixed { 1 } else { 2 });
+            if !c.fixed {
+                s.header(r, &c);
+            }
+            Filler::new(r, &c).fill(r, &mut s, 300, max);
             s.end(&c);
             s.finish();
             let stream = wrap(format, &s.bytes, &s.out);
@@ -111,7 +118,7 @@ fn around_own_buffers() {
                 t.check_valid(format, &stream, &s.out);
                 break;
             }
-            before = (before + size).saturating_sub(stream.len());
+            before = (before + size).saturating_sub(stream.len()).min(front.len());
         }
     });
 }
