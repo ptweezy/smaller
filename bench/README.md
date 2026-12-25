@@ -22,6 +22,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `quick.py`, `top.py`, `report.py` | print results as tables |
 | `streams.py` | makes compressed streams from files |
 | `machine.sh` | says what CPU and compilers a machine has |
+| `size.sh` | fails if the C library has grown past its limit. The tests on GitHub run it |
 
 The top of `bench.c` explains all options. The most important ones:
 

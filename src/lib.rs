@@ -1,11 +1,11 @@
-//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: the decoder works but isn't
-//! fast yet, and the compressor only stores the data.
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: it isn't fast
+//! yet, and there are only two levels of compression, 0 (stored) and 1.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};
 //!
 //! let data = b"hello hello hello hello";
-//! let packed = Compressor::new(0).unwrap().compress_to_vec(Format::Gzip, data);
+//! let packed = Compressor::new(1).unwrap().compress_to_vec(Format::Gzip, data);
 //! let mut out = [0; 23];
 //! let done = Decompressor::new().decompress(Format::Gzip, &packed, &mut out).unwrap();
 //! assert_eq!((done.read, done.written), (packed.len(), data.len()));

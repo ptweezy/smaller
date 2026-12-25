@@ -29,6 +29,8 @@ jobs:
       - run: cargo test
       - run: cargo test --release
       - run: cargo build --release -p zmash-capi
+      - run: bench/size.sh
+        shell: bash
 
   # CPUs that GitHub has no machines of. "check" compiles without linking, so no other tools are needed.
   other-targets:
