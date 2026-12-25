@@ -101,3 +101,38 @@ mod vectors {
 ))]
 #[allow(unused_imports)]
 pub(crate) use vectors::*;
+
+/// The bits for those of the `n <= 64` bytes from `at` on that lie in a slice of `len` bytes. `at` may lie before the
+/// start of the slice or after its end.
+#[inline(always)]
+pub(crate) fn inside(len: usize, at: isize, n: u32) -> u64 {
+    let n = n.min(64) as isize;
+    let lo = at.saturating_neg().clamp(0, n) as u32;
+    let hi = (len as isize).saturating_sub(at).clamp(0, n) as u32;
+    u64::MAX.checked_shr(64 - hi).unwrap_or(0) & u64::MAX.checked_shl(lo).unwrap_or(0)
+}
+
+/// Loads of the bytes of a slice from any place on, before its start or past its end, with zeros for those outside it
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod windows {
+    use super::inside;
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) fn window512(s: &[u8], at: isize) -> __m512i {
+        let k = inside(s.len(), at, 64);
+        // SAFETY: the load reads only the bytes whose bits are set in `k`, and those lie in `s`.
+        unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_offset(at).cast()) }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    #[inline]
+    pub(crate) fn window128(s: &[u8], at: isize) -> __m128i {
+        let k = inside(s.len(), at, 16) as u16;
+        // SAFETY: as in `window512`
+        unsafe { _mm_maskz_loadu_epi8(k, s.as_ptr().wrapping_offset(at).cast()) }
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) use windows::*;

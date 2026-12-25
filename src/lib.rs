@@ -27,7 +27,6 @@ extern crate std;
 
 #[macro_use]
 mod prof;
-mod checksum;
 mod common;
 #[allow(unsafe_code)] // calls code for the CPU's features after checking for them
 #[macro_use]
@@ -35,6 +34,7 @@ mod cpu;
 #[allow(unsafe_code)] // SIMD loads and stores, zeroed memory
 #[macro_use]
 mod mem;
+mod checksum;
 mod deflate;
 mod inflate;
 

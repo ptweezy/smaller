@@ -29,6 +29,8 @@ mod features {
     pub const VPCLMUL: u32 = 1 << 4;
     /// AVX-512 F, BW, DQ, VL, VBMI, VBMI2, VNNI, and `VPCLMUL`: Ice Lake, Zen 4 and later
     pub const AVX512: u32 = 1 << 5;
+    /// AVX-VNNI (VEX-coded VPDPBUSD) and `AVX2`: Alder Lake, Zen 5 and later
+    pub const VNNI: u32 = 1 << 6;
 }
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod features {
@@ -66,7 +68,13 @@ const ALWAYS: u32 = {
             target_feature = "avx512vbmi2",
             target_feature = "avx512vnni"
         ));
-    BMI2 * bmi2 as u32 | AVX2 * avx2 as u32 | PCLMUL * pclmul as u32 | VPCLMUL * vpclmul as u32 | AVX512 * avx512 as u32
+    let vnni = avx2 && cfg!(target_feature = "avxvnni");
+    BMI2 * bmi2 as u32
+        | AVX2 * avx2 as u32
+        | PCLMUL * pclmul as u32
+        | VPCLMUL * vpclmul as u32
+        | AVX512 * avx512 as u32
+        | VNNI * vnni as u32
 };
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 const ALWAYS: u32 = CRC32 * cfg!(target_feature = "crc") as u32
@@ -92,6 +100,7 @@ fn detect() -> u32 {
 
     let l1 = id(1, 0);
     let (b7, c7) = if max(0) >= 7 { (id(7, 0).ebx, id(7, 0).ecx) } else { (0, 0) };
+    let a71 = if max(0) >= 7 && id(7, 0).eax >= 1 { id(7, 1).eax } else { 0 };
     let lzcnt = max(0x8000_0000) >= 0x8000_0001 && all(id(0x8000_0001, 0).ecx, &[5]);
     // OSXSAVE and AVX; and the operating system has to save the registers.
     // SAFETY: OSXSAVE says that XGETBV can be used
@@ -105,7 +114,13 @@ fn detect() -> u32 {
     let vpclmul = avx2 && pclmul && all(c7, &[10]);
     // F, DQ, BW, VL; VBMI, VBMI2, VNNI
     let avx512 = vpclmul && zmm && all(b7, &[16, 17, 30, 31]) && all(c7, &[1, 6, 11]);
-    BMI2 * bmi2 as u32 | AVX2 * avx2 as u32 | PCLMUL * pclmul as u32 | VPCLMUL * vpclmul as u32 | AVX512 * avx512 as u32
+    let vnni = avx2 && all(a71, &[4]);
+    BMI2 * bmi2 as u32
+        | AVX2 * avx2 as u32
+        | PCLMUL * pclmul as u32
+        | VPCLMUL * vpclmul as u32
+        | AVX512 * avx512 as u32
+        | VNNI * vnni as u32
 }
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "std", not(miri)))]
 fn detect() -> u32 {
@@ -193,6 +208,7 @@ fn detect() -> u32 {
     )))]
     0
 }
+/// Miri can't run CPUID, but it knows the features that the crate is built with (`-C target-feature`).
 #[cfg(any(miri, all(target_arch = "aarch64", target_feature = "neon", not(any(feature = "std", feature = "libc")))))]
 fn detect() -> u32 {
     0
@@ -250,16 +266,44 @@ pub(crate) fn has(f: u32) -> bool {
     ALWAYS & f == f || cpu_features() & f == f
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// The features at one moment, so that a choice among several versions needs one look at them
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct Features(u32);
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+impl Features {
+    #[inline(always)]
+    pub(crate) fn now() -> Features {
+        Features(cpu_features())
+    }
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 macro_rules! cpu_types {
-    ($($(#[$doc:meta])* $name:ident = $flag:ident;)*) => {$(
+    ($($(#[$doc:meta])* $name:ident = $flag:expr;)*) => {$(
         $(#[$doc])*
         #[derive(Clone, Copy)]
         pub(crate) struct $name(());
+        #[allow(dead_code)]
         impl $name {
             #[inline(always)]
             pub(crate) fn get() -> Option<$name> {
                 has($flag).then_some($name(()))
+            }
+            /// The proof, if `f` has the features
+            #[inline(always)]
+            pub(crate) fn of(f: Features) -> Option<$name> {
+                (ALWAYS & $flag == $flag || f.0 & $flag == $flag).then_some($name(()))
             }
         }
     )*};
@@ -268,8 +312,23 @@ macro_rules! cpu_types {
 cpu_types! {
     /// Proof that the CPU has the features of [`AVX2`]
     Avx2 = AVX2;
+    /// Proof that the CPU has the features of [`PCLMUL`]
+    Pclmul = PCLMUL;
+    /// Proof that the CPU has the features of [`VPCLMUL`]
+    Vpclmul = VPCLMUL;
     /// Proof that the CPU has the features of [`AVX512`]
     Avx512 = AVX512;
+    /// Proof that the CPU has the features of [`VNNI`]
+    Vnni = VNNI;
+}
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+cpu_types! {
+    /// Proof that the CPU has the CRC32 instructions
+    Crc = CRC32;
+    /// Proof that the CPU has PMULL and the CRC32 instructions
+    Pmull = PMULL | CRC32;
+    /// Proof that the CPU has the dot product instructions
+    Dotprod = DOTPROD;
 }
 
 /// Defines a function for the CPUs that a type from this module stands for. The features have to be written out, because
