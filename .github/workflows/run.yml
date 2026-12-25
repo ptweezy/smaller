@@ -1,13 +1,13 @@
 # Runs a shell command on GitHub's machines: a benchmark, or a test on a CPU that isn't at hand. For example:
-#   gh workflow run run.yml --ref BRANCH -f on='["ubuntu-24.04-arm", "macos-15"]' -f command='cargo test --release'
+#   gh workflow run run.yml --ref BRANCH -f machines='["ubuntu-24.04-arm", "macos-15"]' -f command='cargo test --release'
 name: Run a command
 run-name: ${{ inputs.title || inputs.command }}
 
 on:
   workflow_dispatch:
     inputs:
-      on:
-        description: Machines, as a JSON list of runner labels
+      machines:
+        description: JSON list of runner labels
         default: '["ubuntu-24.04"]'
         required: true
       command:
@@ -26,13 +26,13 @@ permissions:
 
 jobs:
   run:
-    name: ${{ matrix.on }}
-    runs-on: ${{ matrix.on }}
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        on: ${{ fromJSON(inputs.on) }}
+        machine: ${{ fromJSON(inputs.machines) }}
     defaults:
       run:
         shell: bash
@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/bench-data
-          key: bench-${{ matrix.on }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/library.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/library.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
       - name: Test data and other libraries
         if: inputs.bench && steps.cache.outputs.cache-hit != 'true'
         run: bench/setup.sh ~/bench-data
