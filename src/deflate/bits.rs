@@ -162,16 +162,17 @@ mod tests {
     fn append() {
         let mut spare = [0xaa; size_of::<Window>()];
         let mut random = 1u64;
-        for n in 0..=Tail::MOST {
-            for start in 0..8 {
-                let (mut out, mut want) = (vec![0x55; 9000 + n as usize], Vec::new());
+        let (size, step) = if cfg!(miri) { (900, 5) } else { (9000, 1) };
+        for n in (0..=Tail::MOST).step_by(step) {
+            for start in (0..8).step_by(step) {
+                let (mut out, mut want) = (vec![0x55; size + n as usize], Vec::new());
                 let mut w = BitWriter::new(&mut out);
                 let mut add = |bits: u64, n: u64| want.extend((0..n).map(|i| (bits >> i & 1) as u8));
                 if start != 0 {
                     w.put(0x55 >> (8 - start), start);
                     add(0x55 >> (8 - start), start as u64);
                 }
-                for _ in 0..(9000 * 8) / (100 * n.max(6)) {
+                for _ in 0..(size as u64 * 8) / (100 * n.max(6)) {
                     let mut tail = w.tail(&mut spare);
                     for _ in 0..100 {
                         random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
