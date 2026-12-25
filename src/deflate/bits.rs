@@ -1,5 +1,6 @@
 //! Writes bits to a buffer, the lowest one of each byte first.
 use super::NoSpace;
+use crate::common::no_unrolling;
 
 pub(crate) struct BitWriter<'a> {
     out: &'a mut [u8],
@@ -26,8 +27,8 @@ impl Bits {
 }
 
 /// A piece of the output that is as long as this can be written without checks, because all positions in it are
-/// 16-bit numbers of bits.
-pub(crate) type Window = [u8; 8192 + 8];
+/// 16-bit numbers of bits, and up to 64 bytes are written at once.
+pub(crate) type Window = [u8; 8192 + 64];
 
 /// The end of the output during a batch: it begins in the ninth byte of the window.
 pub(crate) struct Tail<'a> {
@@ -39,9 +40,13 @@ pub(crate) struct Tail<'a> {
     seven: u64,
 }
 
-impl Tail<'_> {
-    /// How many bits can be appended at least
+impl<'a> Tail<'a> {
+    /// How many bits can be appended at least to a new one
     pub(crate) const BITS: usize = (1 << 16) - 15;
+    /// How many can be appended now
+    pub(crate) fn room(&self) -> usize {
+        !self.at as u16 as usize
+    }
     /// How many can be appended at once: a byte of a word may already have 7 others.
     pub(crate) const MOST: u64 = 57;
 
@@ -55,42 +60,54 @@ impl Tail<'_> {
         *self.window[at..].first_chunk_mut().unwrap() = (self.last >> (!self.at & self.seven & 7)).to_le_bytes();
     }
 
+    /// The same end of the output, for a loop that keeps it in registers. [`set`](Self::set) takes over its new state.
+    #[inline(always)]
+    pub(crate) fn copy(&mut self) -> Tail<'_> {
+        Tail { window: self.window, ..*self }
+    }
+    #[inline(always)]
+    pub(crate) fn set(&mut self, state: (u64, u64)) {
+        (self.at, self.last) = state;
+    }
+
     /// What the writer has to know
     #[inline(always)]
     pub(crate) fn state(&self) -> (u64, u64) {
         (self.at, self.last)
     }
 
-    /// Appends codewords one by one.
-    #[cold]
-    #[inline(never)]
-    fn append_each(window: &mut Window, at: u64, last: u64, entries: &[u64]) -> (u64, u64) {
-        let mut tail = Tail { window, at, last, seven: 7 };
-        // The compiler knows that there are 3 or 6, and would write this down 6 times.
-        for &e in core::hint::black_box(entries) {
-            tail.append(e, e);
-        }
-        (tail.at, tail.last)
-    }
-
-    /// Appends the codewords of a few entries of the table, together if they fit in one word.
+    /// Appends the codewords of a few entries of the table, together if they fit in one word. `fit` says that they do.
     #[inline(always)]
-    pub(crate) fn append_all<const N: usize>(&mut self, entries: [u64; N]) {
+    pub(crate) fn append_all<const N: usize>(&mut self, entries: [u64; N], fit: bool) {
         let (mut word, mut bits) = (entries[0], entries[0]);
         for &e in &entries[1..] {
             word = word.wrapping_shr(e as u32) | e;
             bits = bits.wrapping_add(e);
         }
-        if bits as u8 <= Tail::MOST as u8 {
+        if fit || bits as u8 <= Tail::MOST as u8 {
             self.append(word, bits);
         } else {
-            let copy = entries;
-            (self.at, self.last) = Tail::append_each(self.window, self.at, self.last, &copy);
+            // Only the copy has to be in memory, and it isn't made in the usual case.
+            let (state, copy) = (self.state(), entries);
+            (self.at, self.last) = append_each(self.window, state, &copy);
         }
     }
 }
 
+/// Appends the codewords of some entries one after the other, and returns the new state.
+#[cold]
+#[inline(never)]
+fn append_each(window: &mut Window, (at, last): (u64, u64), entries: &[u64]) -> (u64, u64) {
+    let mut tail = Tail { window, at, last, seven: 7 };
+    // The compiler knows that there are always 3, and would write this down as often.
+    for &e in core::hint::black_box(entries) {
+        tail.append(e, e);
+    }
+    tail.state()
+}
+
 impl<'a> BitWriter<'a> {
+    #[cfg(test)]
     pub(crate) fn new(out: &'a mut [u8]) -> BitWriter<'a> {
         BitWriter::after(out, Bits::default())
     }
@@ -115,12 +132,16 @@ impl<'a> BitWriter<'a> {
     #[inline(never)]
     pub(crate) fn put(&mut self, bits: u64, count: u32) {
         debug_assert!((1..=57).contains(&count) && bits >> count == 0);
-        let from = (self.size / 8) as usize;
+        let from = self.size / 8;
         self.last = self.last >> (count & 63) | bits << (count.wrapping_neg() & 63);
         self.size += count as u64;
-        let to = self.size.div_ceil(8) as usize;
-        let bytes = (self.last >> (self.size.wrapping_neg() & 7)).to_le_bytes();
-        self.out[from..to].copy_from_slice(&bytes[8 - (to - from)..]);
+        // All bits from the first byte on that changes
+        let mut now = self.last >> ((8 * from).wrapping_sub(self.size) & 63);
+        for to in &mut self.out[from as usize..self.size.div_ceil(8) as usize] {
+            no_unrolling();
+            *to = now as u8;
+            now >>= 8;
+        }
     }
 
     /// The end of the output, where up to [`Tail::BITS`] bits can be appended, for which there has to be room. At the
@@ -129,6 +150,8 @@ impl<'a> BitWriter<'a> {
     #[inline(never)]
     pub(crate) fn tail<'b>(&'b mut self, spare: &'b mut Window) -> Tail<'b> {
         let (at, last) = (self.size % 8 + 7, self.last);
+        // What is in front of the window's first byte. That's right there already, if it is a part of the output.
+        *spare.first_chunk_mut().unwrap() = (last << (self.size % 8)).to_le_bytes();
         Tail { window: self.window().unwrap_or(spare), at, last, seven: core::hint::black_box(7) }
     }
 
@@ -139,14 +162,19 @@ impl<'a> BitWriter<'a> {
         self.out.get_mut(start as usize..)?.first_chunk_mut()
     }
 
+    /// How many bits have been appended.
+    pub(crate) fn appended(&self, (at, _): (u64, u64)) -> u64 {
+        at as u16 as u64 - (self.size % 8 + 7)
+    }
+
     /// Takes over what has been appended.
     #[inline(never)]
     pub(crate) fn advance(&mut self, (at, last): (u64, u64), spare: &Window) {
         if self.window().is_none() {
             let (from, bytes) = ((self.size / 8) as usize, at as u16 as usize / 8);
-            self.out[from..][..bytes].copy_from_slice(&spare[8..][..bytes]);
+            self.out[from..from + bytes].copy_from_slice(&spare[8..][..bytes]);
         }
-        self.size += at as u16 as u64 - (self.size % 8 + 7);
+        self.size += self.appended((at, last));
         self.last = last;
     }
 
@@ -157,14 +185,12 @@ impl<'a> BitWriter<'a> {
         if missing != 0 {
             self.put(0, missing);
         }
-        let at = (self.size / 8) as usize;
-        self.out[at..][..bytes.len()].copy_from_slice(bytes);
-        self.size += bytes.len() as u64 * 8;
-        let before = &self.out[..at + bytes.len()];
-        let mut last = [0; 8];
-        let n = before.len().min(8);
-        last[8 - n..].copy_from_slice(&before[before.len() - n..]);
-        self.last = u64::from_le_bytes(last);
+        let start = (self.size / 8) as usize;
+        let end = start + bytes.len();
+        self.out[start..end].copy_from_slice(bytes);
+        self.size = end as u64 * 8;
+        // Bits in complete bytes only matter if there are 8 of them.
+        self.last = self.out[..end].last_chunk().map_or(0, |last| u64::from_le_bytes(*last));
     }
 
     pub(crate) fn bits(self) -> Bits {

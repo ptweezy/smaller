@@ -77,6 +77,8 @@ fn usual() {
         assert_eq!(&out, plain);
         // The largest size that a slice can have
         assert!(zmash::compress_bound(format, isize::MAX as usize) > isize::MAX as usize);
+        assert_eq!(zmash::compress_bound(format, usize::MAX), usize::MAX);
+        assert_eq!(StreamCompressor::new(1, format).unwrap().compress_bound(usize::MAX), usize::MAX);
     }
     let r = &mut Rng::new(1);
     for level in MIN_LEVEL..=MAX_LEVEL {
@@ -93,7 +95,8 @@ fn usual() {
         }
     }
     for (a, b) in [(BadData, "invalid"), (Truncated, "too early"), (NoSpace, "too small"), (NoMemory, "memory")] {
-        assert!(a.to_string().contains(b));
+        let error: Box<dyn std::error::Error + Send + Sync> = a.into();
+        assert!(error.to_string().contains(b));
     }
     assert!(CompressError::NoSpace.to_string().contains("too small"));
     assert!(CompressError::NoMemory.to_string().contains("memory"));
@@ -103,10 +106,14 @@ fn usual() {
 #[test]
 fn bound() {
     let mut c = subject::Compressor::new(0).unwrap();
-    for n in [0, 1, 65534, 65535, 65536, 2 * 65535, 2 * 65535 + 1].into_iter().take(if small() { 2 } else { 7 }) {
-        for format in FORMATS {
-            let mut out = vec![0; subject::compress_bound(format, n) + 100];
-            assert_eq!(c.compress(format, &vec![0; n], &mut out), Some(out.len() - 100), "{n} bytes");
+    let sizes: [usize; 7] = [0, 1, 65534, 65535, 65536, 2 * 65535, 2 * 65535 + 1];
+    for n in sizes.into_iter().take(if small() { 2 } else { 7 }) {
+        for (format, around) in FORMATS.into_iter().zip([0, 6, 18]) {
+            // Every stored block can have 65535 bytes, and there is at least one of them.
+            let bound = n + 5 * n.div_ceil(65535).max(1) + around;
+            assert_eq!(subject::compress_bound(format, n), bound, "{format:?}, {n} bytes");
+            let size = c.compress(format, &vec![0; n], &mut vec![0; bound + 100]);
+            assert_eq!(size, Some(bound), "{format:?}, {n} bytes");
         }
     }
 }
@@ -267,6 +274,59 @@ fn no_memory() {
             assert!(done.is_ok() && out == s.out);
             let _ = with_allocations(left, || d.decompress(Format::Raw, &s.bytes[..s.bytes.len() / 2], &mut out));
         }
+    });
+}
+
+/// The features that the library has code for, from bit 1 on: whether the CPU has it, and whether the compiler uses it anyway
+#[cfg(target_arch = "x86_64")]
+fn known_features() -> Vec<[bool; 2]> {
+    macro_rules! all {
+        ($($f:tt)*) => { [$(is_x86_feature_detected!($f))&&*, $(cfg!(target_feature = $f))&&*] };
+    }
+    let and = |a: [bool; 2], b: [bool; 2]| [a[0] && b[0], a[1] && b[1]];
+    let bmi2 = all!("bmi1" "bmi2" "lzcnt" "popcnt");
+    let avx2 = and(bmi2, all!("avx2"));
+    let pclmul = all!("pclmulqdq" "sse4.1");
+    let vpclmul = and(and(avx2, pclmul), all!("vpclmulqdq"));
+    let avx512 = all!("avx512f" "avx512bw" "avx512dq" "avx512vl" "avx512vbmi" "avx512vbmi2" "avx512vnni");
+    vec![bmi2, avx2, pclmul, vpclmul, and(vpclmul, avx512)]
+}
+#[cfg(target_arch = "aarch64")]
+fn known_features() -> Vec<[bool; 2]> {
+    macro_rules! has {
+        ($f:tt $always:literal) => {{
+            let always = cfg!(target_feature = $always);
+            // Without the standard library, it asks the operating system. If there's none, it doesn't look any further.
+            let looks = cfg!(any(feature = "std", feature = "libc"));
+            [always || looks && std::arch::is_aarch64_feature_detected!($f), always]
+        }};
+    }
+    vec![has!("crc" "crc"), has!("pmull" "aes"), has!("sha3" "sha3"), has!("dotprod" "dotprod")]
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn known_features() -> Vec<[bool; 2]> {
+    vec![]
+}
+
+/// If a feature were overlooked, or couldn't be taken away, all other tests would pass without running some of the code.
+#[test]
+fn cpu_features() {
+    all_cases(1, |_| {
+        let known = known_features();
+        let bits = |i: usize| known.iter().rev().fold(0, |bits, f| bits << 1 | f[i] as u32) << 1;
+        let left = |mask: u32| {
+            subject::limit_features(mask);
+            subject::features() & ((2 << known.len()) - 2)
+        };
+        let all = left(!0);
+        assert_eq!(all, bits(0), "the library finds {all:#x} instead of {:#x}", bits(0));
+        let always = if subject::is_crate() { bits(1) } else { left(0) };
+        if subject::shows_limits() {
+            for mask in (0..=known.len()).flat_map(|k| [1 << k, !(1 << k)]) {
+                assert_eq!(left(mask), all & mask | always, "limited to {mask:#x}");
+            }
+        }
+        subject::limit_features(!0);
     });
 }
 

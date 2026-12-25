@@ -138,7 +138,8 @@ fn pieces() {
     });
 }
 
-/// The same data gives the same stream, on every kind of computer. These numbers have to be the same everywhere.
+/// The same data gives the same stream on every computer with the same kind of match finders. They depend on the CPU: those for
+/// AVX2 and for NEON have the same output from level 4 on, and there are others for the rest.
 #[test]
 fn fingerprints() {
     let mut numbers = Vec::new();

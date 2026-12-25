@@ -16,14 +16,15 @@ far, and it has to be able to start behind a full one.
 | Files | |
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
-| `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, the edges of the window |
-| `all/big.rs` | more than 4 GB, in little memory |
+| `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, sets of CPU features |
+| `all/big.rs` | streams and data of more than 4 GB, in little memory; with 32 bits, more than 2^32 bits |
 | `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
 | `all/flushes.rs` | compression in pieces: small inputs that are cut everywhere, large ones, messages, preset dictionaries |
 | `all/checksum.rs` | all lengths, alignments and starting values |
 | `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
 | `all/plain.rs` | a bit of everything for Miri |
-| `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams that take long |
+| `all/itself.rs` | whether crashes, hangs and writes to the wrong places are noticed |
+| `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams and data that take long, and for features of the CPU that gain nothing |
 | `capi.c`, `capi.sh`, `capi.bat` (Windows) | the C interface, used from C |
 | `portable.c` | random data and streams with a simple decoder in C, for systems without Rust, or without an operating system |
 | `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
@@ -50,7 +51,8 @@ Environment variables:
 
 ## Tests of the tests
 
-`tests/coverage.py` lists the lines of the library, or parts of them, that no test reaches.
+`tests/coverage.py` lists the lines of the library, or parts of them, that no test reaches, and with `--conditions` also the
+conditions that never changed.
 
 `tests/mutants.py` puts one small mistake at a time into the library, such as `<` instead of `<=`, and shows those that no
 test finds. Many of these make no difference: a loop that is left a bit earlier for one that does the same more slowly, or a
@@ -62,13 +64,16 @@ On Apple's CPUs, the compiler may use everything that an M1 has, so there is onl
 `cargo test --release --config "build.rustflags=['-Ctarget-cpu=generic']"` tests those for other ARM CPUs, too. With
 `RUSTFLAGS` instead, the compiler settings in `.cargo/config.toml` would be missing.
 
-`cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer: the
-compressor's output doesn't depend on the CPU.
+`cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer with
+the same kind of match finders: those for AVX2, for NEON, or for all other CPUs. The levels from 4 on make the same output with
+AVX2 and NEON.
 
 `tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. With 4 cores, it takes about
-15 minutes for x86-64, where the code for simple CPUs and the code for AVX2 run one after the other, and 3 for each of the
-others. `tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
+20 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 3 to 4 for each of the others.
+`tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
 
-Miri knows neither assembly nor all of AVX-512, so of the code for that, only the loads run in it. Valgrind finds decisions
-that depend on memory without a value there, too: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q
---error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test --release --test all -- --skip small_stack --skip big::`
+Miri knows no assembly, and not all of AVX-512, so the loop that decodes in ten places at once and CRC-32 with AVX-512 don't
+run in it. Valgrind finds decisions that depend on memory without a value in assembly, too, but it doesn't know AVX-512 either.
+What checks that CRC-32 are the tests with memory around the input that can't be read. For Valgrind:
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q --error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test
+--release --test all -- --skip small_stack --skip big::`

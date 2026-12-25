@@ -48,11 +48,15 @@ typedef enum {
 typedef struct zmash_compressor zmash_compressor;
 
 #define ZMASH_MIN_LEVEL 0
-#define ZMASH_MAX_LEVEL 1
+#define ZMASH_MAX_LEVEL 8
 
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is small
  * and costs next to nothing. It gets its memory when it first needs it, and
- * keeps it for the next buffers. */
+ * keeps it for the next buffers: up to 0.9 MB at levels 1 to 3, 1.4 MB from
+ * level 4 on, and 0.3 MB more if there are small inputs as well as large ones.
+ *
+ * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Levels 4 to 8
+ * make smaller output, which is the same on every CPU with AVX2 or NEON. */
 ZMASH_API zmash_compressor *zmash_compressor_new(int level);
 ZMASH_API void zmash_compressor_free(zmash_compressor *c);
 
@@ -141,7 +145,8 @@ ZMASH_API size_t zmash_stream_compress_bound(const zmash_stream_compressor *c, s
 typedef struct zmash_decompressor zmash_decompressor;
 
 /* Returns NULL if memory runs out. A new one is small and costs next to nothing.
- * It gets about 60 KB when it first needs them. */
+ * It gets 16 KB when it first needs them, and for larger blocks up to 260 KB
+ * more, or 430 KB on 64-bit ARM. */
 ZMASH_API zmash_decompressor *zmash_decompressor_new(void);
 ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
 

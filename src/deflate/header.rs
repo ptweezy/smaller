@@ -3,7 +3,7 @@ use super::bits::{BitWriter, Window};
 use super::codes::Code;
 use super::table::{Table, add_extra};
 use super::tables::*;
-use super::tokens::{ENTRY, HEAD, NOTHING, OFFSETS};
+use super::tokens::{ENTRY, HEAD, LENGTHS, NOTHING, OFFSETS};
 use super::write::write;
 use crate::common::*;
 
@@ -42,7 +42,9 @@ impl Header {
                 let [start, end] = [start, end].map(|symbol| symbol as usize - (symbol as usize > NOTHING) as usize);
                 if next != len || start != at {
                     self.put(len as u32, n, &mut counts);
-                    self.put(0, start - at, &mut counts);
+                    if start != at {
+                        self.put_many(0, start - at, &mut counts);
+                    }
                     (len, n) = (next, 0);
                 }
                 n += end - start;
@@ -54,17 +56,17 @@ impl Header {
         self.put_many(len as u32, n, &mut counts);
 
         let mut bits = self.code.make(&counts, 0..1, !0, MAX_PRE_CODELEN as u32, 0);
-        self.precode_lens = 0;
+        (self.precode_lens, self.sent[2]) = (0, 4);
         for &[start, end, len, _] in self.code.parts() {
             for symbol in start..end {
                 no_unrolling();
-                self.precode_lens |= (len as u64) << (3 * PRECODE_PLACE[symbol as usize % 32]);
+                let place = PRECODE_PLACE[symbol as usize % 32] as usize;
+                self.precode_lens |= (len as u64) << (3 * place);
+                self.sent[2] = self.sent[2].max(place + 1);
             }
         }
-        let precodes = (64 - self.precode_lens.leading_zeros() as usize).div_ceil(3).max(4);
-        self.sent[2] = precodes;
         bits += (2 * counts[16] + 3 * counts[17] + 7 * counts[18]) as u64;
-        bits + 5 + 5 + 4 + 3 * precodes as u64
+        bits + 5 + 5 + 4 + 3 * self.sent[2] as u64
     }
 
     /// Adds tokens for `n` codewords of the same length, or for unused symbols if that is 0.
@@ -94,7 +96,7 @@ impl Header {
             };
             // Two that are left over cost more than another symbol, which takes three.
             let k = left.min(most) - (left == most + 2) as usize;
-            let extra = ((k - least) as u32) << (ENTRY as u8 - EXTRA[PRECODE + symbol as usize]);
+            let extra = ((k - least) as u32) << (ENTRY as u8 - EXTRA[PRECODE - LENGTHS + symbol as usize]);
             self.tokens[self.count % ROOM] = (symbol << ENTRY | extra).to_le_bytes();
             self.count += 1;
             counts[symbol as usize] += 1;
@@ -109,11 +111,11 @@ impl Header {
         out.put(((litlens - 257) | (offsets - 1) << 5 | (precodes - 4) << 10) as u64, 14);
         out.put(self.precode_lens, 3 * precodes as u32);
         self.code.write_entries(table);
-        add_extra(&mut table[15..NUM_PRECODE], &EXTRA[PRECODE + 15..]);
+        add_extra(&mut table[15..NUM_PRECODE], &EXTRA[PRECODE - LENGTHS + 15..]);
         *self.tokens[self.count % ROOM..].first_chunk_mut().unwrap() = [((NOTHING as u32) << ENTRY).to_le_bytes(); 2];
         let end = HEAD + (self.count - HEAD).next_multiple_of(3);
         self.tokens[0] = ((end - HEAD) as u32).to_le_bytes();
-        write(table, &self.tokens, end, &[], out, spare);
+        write(table, &self.tokens[..end], &[], 0, out, spare);
     }
 }
 

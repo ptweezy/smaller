@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Write};
 /// use std::{fs::File, io::Write};
 /// use zmash::{CompressWriter, Format};
 ///
-/// let mut packed = CompressWriter::new(1, Format::Gzip, File::create("text.gz")?).unwrap();
+/// let mut packed = CompressWriter::new(6, Format::Gzip, File::create("text.gz")?).unwrap();
 /// writeln!(packed, "This is a test.")?;
 /// packed.finish()?.sync_all()?;
 /// # std::io::Result::Ok(())

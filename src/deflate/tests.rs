@@ -2,11 +2,11 @@
 //!
 //! Miri is about a thousand times slower, so each level only gets a few small cases there. A new test with many cases or
 //! large inputs needs `cfg!(miri)`, too.
-use super::block::{HISTORY, Matches, STORED_MAX, Scratch, Segment, Stream};
+use super::block::{BLOCK_MAX, HISTORY, Matches, STORED_MAX, Scratch, Segment, Stream};
 use super::*;
-use crate::Decompressor;
 use crate::cpu::limit_cpu_features;
 use crate::mem::zeroed;
+use crate::{Decompressor, Status};
 use std::format;
 
 /// Runs `f` with all that the CPU can do, and as if it were the simplest one of its kind. In Miri, both are the same.
@@ -18,9 +18,9 @@ fn simd_and_plain(mut f: impl FnMut()) {
     limit_cpu_features(!0);
 }
 
-/// All levels, and those that are only for measurements
+/// All levels, also without the finder for small inputs, and with the plain versions of the others
 fn levels() -> impl Iterator<Item = u32> {
-    (0..100).filter(|&level| Compressor::new(level).is_some())
+    (0..300).filter(|&level| Compressor::new(level).is_some())
 }
 
 /// Runs this for all levels, side by side.
@@ -69,23 +69,27 @@ impl Random {
     }
 }
 
-/// An input, and its matches with where each block ends
+/// An input, and its matches with where each piece ends
 pub(super) struct Case {
     pub(super) input: Vec<u8>,
     best: bool,
-    blocks: Vec<(usize, Vec<[usize; 3]>)>,
+    quick: bool,
+    /// Whether each piece is a block. Otherwise, the encoder may join them, the more the higher the price of a block is.
+    blocks: bool,
+    price: u32,
+    pieces: Vec<(usize, Vec<[usize; 3]>)>,
 }
 
 pub(super) fn random_case(seed: u64) -> Case {
     let mut r = Random::new(seed);
-    let (mut input, mut blocks) = (Vec::new(), Vec::new());
+    let (mut input, mut pieces) = (Vec::new(), Vec::new());
     let size = r.input_size(200_000);
-    let (longest_run, longest_match, block_size) = (r.size(3000) + 1, r.size(2000) + 3, r.input_size(150_000) + 1);
+    let (longest_run, longest_match, piece_size) = (r.size(3000) + 1, r.size(2000) + 3, r.input_size(150_000) + 1);
     let (alphabet, first, skew) = (r.size(255) + 1, r.below(256), r.below(4));
     let few_offsets = r.below(3) == 0;
     while input.len() < size {
         let (from, mut matches) = (input.len(), Vec::new());
-        while input.len() < size && input.len() - from < block_size {
+        while input.len() < size && input.len() - from < piece_size {
             for _ in 0..r.size(longest_run) {
                 let mut b = r.below(alphabet);
                 for _ in 0..skew {
@@ -101,26 +105,28 @@ pub(super) fn random_case(seed: u64) -> Case {
                 matches.push([at, at + len, offset]);
             }
         }
-        blocks.push((input.len(), matches));
+        pieces.push((input.len(), matches));
     }
-    Case { input, best: r.below(2) == 0, blocks }
+    let [best, quick, blocks] = [0; 3].map(|_| r.below(2) == 0);
+    Case { input, best, quick, blocks, price: [0, 500, 1 << 20][r.below(3)], pieces }
 }
 
 impl Case {
     fn encode(&self, scratch: &mut Scratch, out: &mut [u8]) -> Result<usize, NoSpace> {
-        let (mut stream, mut from) = (Stream::go_on(Segment::whole(&self.input), BitWriter::new(out), scratch), 0usize);
-        stream.best = self.best;
-        for (end, matches) in &self.blocks {
+        let (mut stream, mut from) = (Stream::new(&self.input, out, scratch), 0usize);
+        (stream.best, stream.quick, stream.price) = (self.best, self.quick, self.price);
+        for (end, matches) in &self.pieces {
             let base = from.saturating_sub(4096);
             let list = |f: fn(&[usize; 3], usize) -> usize| {
                 let entries = matches.iter().map(|m| f(m, base) as u32);
                 entries.chain([0x5555_5555; Matches::SLACK]).collect::<Vec<u32>>()
             };
             let (start, end_, offset) = (list(|m, base| m[0] - base), list(|m, base| m[1] - base), list(|m, _| m[2]));
-            stream.block(*end, &Matches { base, count: matches.len(), start: &start, end: &end_, offset: &offset })?;
+            let matches = Matches { base, count: matches.len(), start: &start, end: &end_, offset: &offset };
+            if self.blocks { stream.block(*end, &matches) } else { stream.add(*end, &matches) }?;
             from = *end;
         }
-        Ok(stream.out.bits().bytes())
+        Ok(stream.finish())
     }
 }
 
@@ -152,6 +158,9 @@ pub(super) fn mixed_input(seed: u64) -> Vec<u8> {
                 }
             }
         }
+    }
+    if cfg!(miri) {
+        input.truncate(size); // The last piece can be much larger than the rest.
     }
     input
 }
@@ -209,13 +218,53 @@ fn full_lists() {
                 (0..len).for_each(|_| input.push(input[input.len() - offset]));
                 matches.push([at, at + len, offset]);
             }
-            let case = Case { blocks: vec![(input.len(), matches)], input, best: false };
-            let mut out = vec![0; compress_bound(Format::Raw, case.input.len())];
-            simd_and_plain(|| {
-                let size = case.encode(&mut scratch, &mut out).unwrap();
-                check(&out[..size], &case.input, &format!("{literals} literals, matches of {len}"));
-            });
+            // As one piece, and as many that may become one block
+            for size in [1500, 70] {
+                let pieces = matches.chunks(size).map(|part| (part.last().unwrap()[1], part.to_vec())).collect();
+                let input = input.clone();
+                let case = Case { input, best: false, quick: false, blocks: false, price: 1 << 20, pieces };
+                let mut out = vec![0; compress_bound(Format::Raw, case.input.len())];
+                simd_and_plain(|| {
+                    let size = case.encode(&mut scratch, &mut out).unwrap();
+                    check(&out[..size], &case.input, &format!("{literals} literals, matches of {len}"));
+                });
+            }
         }
+    }
+}
+
+/// Matches that are as long as a piece may be, behind lists of tokens that are more or less full
+#[test]
+fn longest_matches() {
+    if cfg!(miri) {
+        return;
+    }
+    let mut scratch = zeroed::<Scratch>().unwrap();
+    for groups in [0, 5000, 9000, 10_900, 11_000, 15_000, 20_000] {
+        // Each of them takes three words: two literals and a match.
+        let (mut input, mut matches) = (vec![7u8], Vec::new());
+        for i in 0..groups {
+            input.extend([i as u8, (i >> 3) as u8]);
+            let at = input.len();
+            (0..3).for_each(|_| input.push(input[input.len() - 2]));
+            matches.push([at, at + 3, 2]);
+        }
+        let mut pieces = vec![(input.len(), matches)];
+        for len in [BLOCK_MAX, 3 * MAX_MATCH + 1, BLOCK_MAX - 1] {
+            let at = input.len();
+            input.resize(at + len, input[at - 1]);
+            pieces.push((input.len(), vec![[at, at + len, 1]]));
+        }
+        let mut case = Case { input, best: false, quick: true, blocks: false, price: 0, pieces };
+        let mut out = vec![0; compress_bound(Format::Raw, case.input.len())];
+        simd_and_plain(|| {
+            for price in [0, 1 << 20] {
+                case.price = price;
+                let size = case.encode(&mut scratch, &mut out).unwrap();
+                check(&out[..size], &case.input, &format!("{groups} groups, price {price}"));
+                assert!(size < 2 * BLOCK_MAX / 1000 + 5 * groups, "{groups} groups, price {price}: {size} bytes");
+            }
+        });
     }
 }
 
@@ -232,11 +281,12 @@ fn never_larger_than_stored() {
                 let input: Vec<u8> =
                     (0..size).map(|i| r.below(if i / block % 2 == 0 { 256 } else { range }) as u8).collect();
                 let mut out = vec![0; compress_bound(Format::Raw, size)];
-                let mut stream = Stream::go_on(Segment::whole(&input), BitWriter::new(&mut out), &mut scratch);
+                let mut stream = Stream::new(&input, &mut out, &mut scratch);
+                stream.quick = range == 250;
                 for end in (block..size).step_by(block).chain([size]) {
                     stream.block(end, &Matches::NONE).unwrap();
                 }
-                let n = stream.out.bits().bytes();
+                let n = stream.finish();
                 check(&out[..n], &input, &format!("size {size}, blocks of {block}, {range} values"));
             }
         }
@@ -393,6 +443,32 @@ fn segments() {
     });
 }
 
+/// Matches with what was before the segment are found as well as others.
+#[test]
+fn history() {
+    for_all_levels(|level, mut c| {
+        // The simple match finder leaves out much of what isn't a match, so it's a matter of luck when it finds the next one.
+        if matches!(level, 0 | 1 | 20) {
+            return;
+        }
+        let mut r = Random::new(level as u64);
+        let mut input: Vec<u8> = (0..20_000).map(|_| r.next() as u8).collect();
+        (0..180_000).for_each(|_| input.push(input[input.len() - 20_000]));
+        let whole = c.compress_to_vec(Format::Raw, &input).len();
+        let mut bad = false;
+        // The simple match finder forgets what is inside of long matches.
+        let sizes: &[usize] = if matches!(level, 1 | 20) { &[] } else { &[1000, 10_000, 65_536, 100_000] };
+        for &size in sizes {
+            let ends: Vec<usize> = (1..).map(|i| input.len().min(i * size)).take(200_000usize.div_ceil(size)).collect();
+            let packed = in_segments(&mut c, &input, &ends, &[], &mut r);
+            check(&packed, &input, &format!("level {level}, segments of {size}"));
+            std::println!("level {level}, segments of {size}: {} bytes, not {whole}", packed.len());
+            bad |= packed.len() > whole + ends.len() * 30;
+        }
+        assert!(!bad, "level {level}");
+    });
+}
+
 /// Matches that are cut by the end of a segment, and go on for a few bytes in the next one
 #[test]
 fn cut_matches() {
@@ -404,6 +480,49 @@ fn cut_matches() {
             input.extend((0..300).map(|_| r.next() as u8));
             let packed = in_segments(&mut c, &input, &[1200, input.len()], &[], &mut r);
             check(&packed, &input, &format!("level {level}, {rest} bytes of the match in the second segment"));
+        }
+    });
+}
+
+/// Streams of short and long messages with all kinds of flushes, some with a dictionary, one after the other with the same
+/// compressor. A new one has the same output.
+#[test]
+fn streams() {
+    for_all_levels(|level, _| {
+        let mut used = StreamCompressor::new(level, Format::Raw).unwrap();
+        for seed in seeds(level) {
+            let input = if seed % 2 == 0 { random_case(seed / 2).input } else { mixed_input(seed) };
+            let (mut r, what) = (Random::new(seed), format!("level {level}, seed {seed}"));
+            let mut at = if r.below(2) == 0 { 0 } else { r.size(input.len().clamp(1, STORED_MAX)).min(input.len()) };
+            // For the decoder, the dictionary is a stored block in front.
+            let mut packed = vec![0];
+            packed.extend([at as u16, !(at as u16)].iter().flat_map(|n| n.to_le_bytes()));
+            packed.extend(&input[..at]);
+            let mut new = StreamCompressor::new(level, Format::Raw).unwrap();
+            for c in [&mut used, &mut new] {
+                c.reset_with_dictionary(Format::Raw, &input[..at]);
+            }
+            let longest = r.size(60_000) + 1; // Messages of a stream have about the same size.
+            while !used.is_done() {
+                let to = input.len().min(at + r.size(longest));
+                let flush = match r.below(8) {
+                    _ if to == input.len() => Flush::Finish,
+                    0 => Flush::None,
+                    1 => Flush::Full,
+                    _ => Flush::Sync,
+                };
+                let [a, b] = [&mut used, &mut new].map(|c| {
+                    let mut out = vec![0xa5; c.compress_bound(to - at)];
+                    let p = c.compress(&input[at..to], &mut out, flush).unwrap();
+                    assert_eq!((p.read, p.status == Status::Done), (to - at, flush == Flush::Finish), "{what}");
+                    out.truncate(p.written);
+                    out
+                });
+                assert!(a == b, "{what}: a new compressor has another output");
+                packed.extend(a);
+                at = to;
+            }
+            check(&packed, &input, &what);
         }
     });
 }

@@ -8,6 +8,9 @@ mistakes go into copies of it, never into TREE. The tests are those of this chec
 library through the C interface, and for mistakes in that, capi.sh runs, too. If they all pass, the library's own unit
 tests have a try. Tests that fail without a mistake, with as many of them side by side as later, are left out. --only picks
 files, --where picks lines. Mistakes that don't compile, or that give the same machine code, don't count.
+
+EXACT=1 also finds mistakes that only change the size of the output a bit, if UPDATE=1 has been used with this library before.
+RUSTFLAGS=-Ctarget-cpu=generic also finds those on a Mac that are in code for ARM CPUs older than any Mac's.
 """
 import argparse, hashlib, os, pathlib, queue, random, re, shutil, subprocess, sys, tempfile, threading, time
 
@@ -33,6 +36,7 @@ SWAPS = {
 NAMES = {
     "BadData": "Truncated", "Truncated": "BadData", "NoSpace": "BadData", "min": "max", "max": "min",
     "wrapping_add": "wrapping_sub", "wrapping_sub": "wrapping_add", "true": "false", "false": "true",
+    "saturating_sub": "wrapping_sub", "saturating_add": "wrapping_add",
     "ZMASH_BAD_DATA": "ZMASH_TRUNCATED", "ZMASH_TRUNCATED": "ZMASH_BAD_DATA", "ZMASH_NO_SPACE": "ZMASH_OK",
     "any": "all", "all": "any", "MIN": "MAX", "MAX": "MIN", "break": "continue", "continue": "break",
 }
@@ -58,6 +62,16 @@ def mask(text):
     """Blanks out comments, strings and attributes, so that only code is left at the same positions."""
     pattern = r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|#!?\[[^\n]*\]|^\s*#(?:include|pragma|error)[^\n]*'
     return re.sub(pattern, lambda m: re.sub(r"[^\n]", " ", m[0]), text, flags=re.S | re.M)
+
+
+def end_of(code, start, stops=()):
+    """Where the expression that starts there ends: at a parenthesis that closes, or at one of `stops`"""
+    depth = 0
+    for m in re.compile(r"&&|\|\||[][(){};,]").finditer(code, start):
+        if depth == 0 and (m[0] in stops or m[0] in ")]}"):
+            return m.start()
+        depth += (m[0] in "([{") - (m[0] in ")]}")
+    return len(code)
 
 
 def in_assembly(line, start):
@@ -102,6 +116,15 @@ def candidates(path):
                 a, b = pair if pair[0] in m[0] else pair[::-1]
                 if a in m[0]:
                     found.append((start + m.start(), start + m.end(), m[0].replace(a, b, 1)))
+        # A limit that is missing, or a part of a condition
+        for m in re.finditer(r"\.(?:min|max|clamp)\((?!\))", line):
+            found.append((start + m.start(), end_of(code, start + m.end()) + 1, ""))
+        for m in re.finditer(r" (?:&&|\|\|) ", line):
+            found.append((start + m.start(), end_of(code, start + m.end(), ("&&", "||", "{", ";", ",")), " "))
+        for m in re.finditer(r"\b(?:if|while|return) (?!let\b)| = |^\s*(?!let\b|if\b|while\b|return\b|\W)", line):
+            first = start + m.end(), end_of(code, start + m.end(), ("&&", "||", "{", ";", ","))
+            if code.startswith(("&& ", "|| "), first[1]) and first[1] < start + len(line):
+                found.append((first[0], first[1] + 3, ""))
         condition = r"\bif (?!let\b)([^{]*?)(?= \{)" if path.suffix == ".rs" else r"\bif \((.*)\)(?=\s*(?:\{|\w|$))"
         for m in re.finditer(condition, line):
             whole = text[start + m.start(1) : start + m.end(1)]
@@ -145,7 +168,8 @@ class Copy:
                 f.write(RUST)
             for name in ("capi.c", "portable.c", "capi.sh"):
                 shutil.copy(HERE / "tests" / name, folder / "tests")
-        self.env = {"CARGO_TARGET_DIR": str(self.folder / "target"), "RUSTFLAGS": "-Awarnings"}
+        flags = os.environ.get("RUSTFLAGS", "") + " -Awarnings"
+        self.env = {"CARGO_TARGET_DIR": str(self.folder / "target"), "RUSTFLAGS": flags.strip()}
 
     def build(self):
         """Returns the library's path, or None if it doesn't compile"""
@@ -179,6 +203,7 @@ def main():
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 1) // 4), help="how many mistakes at a time")
     p.add_argument("--only", default="", help="only files whose path matches this")
     p.add_argument("--where", default="", help="only lines that match this")
+    p.add_argument("--missing", action="store_true", help="only what is missing: statements, limits, parts of conditions")
     p.add_argument("--minutes", type=float, default=1e9, help="starts no more tests after this time")
     p.add_argument("--skip", action="append", default=[], help="tests to leave out, such as `big::`, which take long")
     p.add_argument("--list", action="store_true", help="only shows some of the mistakes")
@@ -194,9 +219,11 @@ def main():
         text = path.read_text()
         for start, end, new in candidates(path):
             line = text[text.rfind("\n", 0, start) + 1 : text.find("\n", start)]
+            if a.missing and new.strip(' "') and not text.startswith("saturating", start):
+                continue
             if re.search(a.only, name) and re.search(a.where, line):
                 pool.append((name, start, end, new))
-    # Every line gets the same chance, however much can go wrong in it.
+    # One mistake in every line comes first, then another one in those that have more.
     r = random.Random(a.seed)
     by_line = {}
     for m in pool:
@@ -206,10 +233,14 @@ def main():
     r.shuffle(lines)
     todo = queue.Queue()
     for line in lines:
-        todo.put(r.choice(by_line[line]))
+        r.shuffle(by_line[line])
+    for turn in range(max(map(len, by_line.values()), default=0)):
+        for line in lines:
+            if turn < len(by_line[line]):
+                todo.put(by_line[line][turn])
     print(f"{len(pool)} possible mistakes in {len(lines)} lines", flush=True)
     if a.list:
-        for name, *mistake in [todo.get() for _ in lines][: a.count]:
+        for name, *mistake in [todo.get() for _ in pool][: a.count]:
             print(describe(name, (tree / name).read_text(), *mistake))
         return
 

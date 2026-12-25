@@ -1,11 +1,11 @@
-//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: there are only two levels of
-//! compression, 0 (stored) and 1, and a simple match finder still stands in for the real one.
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: decompression in pieces and the
+//! levels with the smallest output are still missing, and the interface may change.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};
 //!
 //! let data = b"hello hello hello hello";
-//! let packed = Compressor::new(1).unwrap().compress_to_vec(Format::Gzip, data);
+//! let packed = Compressor::new(6).unwrap().compress_to_vec(Format::Gzip, data);
 //! let mut out = [0; 23];
 //! let done = Decompressor::new().decompress(Format::Gzip, &packed, &mut out).unwrap();
 //! assert_eq!((done.read, done.written), (packed.len(), data.len()));
@@ -14,6 +14,17 @@
 //!
 //! [`Compressor`] wants all of the input at once, and a buffer for all of the output. [`StreamCompressor`] takes both in pieces,
 //! and `CompressWriter` does that for everything that is written to it.
+//!
+//! # Levels
+//!
+//! | Level | What it does |
+//! |---|---|
+//! | 0 | Stores the data as it is |
+//! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each looks at more positions than the one before |
+//! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
+//!
+//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does
+//! what CPUs without these instructions make at any level. Every level uses faster code for small inputs.
 //!
 //! # Unsafe code
 //!

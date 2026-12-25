@@ -1,9 +1,9 @@
 //! Huffman codes: how long each codeword is, and then the codewords
-use super::simd;
+use super::simd::{VECTORS, used};
 use super::table::Table;
 use super::tokens::ENTRIES;
 use crate::common::*;
-use core::hint::select_unpredictable;
+use core::hint::{black_box, select_unpredictable};
 use core::ops::Range;
 
 /// More than the symbols that a code can have, and a power of two, so that indices can't be too large. The lists have
@@ -49,13 +49,6 @@ type Run = [u16; 8];
 
 /// Shares are put into classes: 16 steps for each power of two.
 const STEPS: usize = 16;
-/// Whether the compiler makes vectors out of a loop that works with floats. It doesn't for 32-bit ARM, whose vectors don't
-/// follow the standard for floats in every detail.
-const VECTORS: bool = cfg!(any(
-    target_feature = "sse2",
-    target_feature = "simd128",
-    all(target_feature = "neon", not(target_arch = "arm"))
-));
 /// What [`log`] returns for 1
 const ONE: u16 = 127 * STEPS as u16;
 
@@ -90,10 +83,14 @@ fn fill_holes(before: u64, used: u64, after: u64) -> u64 {
 }
 
 impl Code {
-    /// Makes a code with codewords of at most `limit` bits, which is hardly longer than the shortest one but takes a
-    /// fraction of the time, because it needs no tree and sorts nothing. Returns the size of all codewords together.
-    /// The symbols are those of the given groups of 64, and in the last group only those that have a bit in `last`.
-    /// There have to be 8 more counts.
+    /// Makes a code with codewords of at most `limit` bits, and returns the size of all of them together. The symbols are
+    /// those of the given groups of 64, and in the last group only those that have a bit in `last`. There have to be 8
+    /// more counts.
+    ///
+    /// It isn't quite the shortest code, but takes a fraction of the time, because it needs no tree and sorts nothing.
+    /// For 32 files of all kinds, all codewords together are 0.03% longer than with the shortest codes, whether the blocks
+    /// have 1 KB or 64. For one block in four, it's more than 0.05%, and for one in ten more than 0.1%. If only a few
+    /// symbols matter, bad luck can cost far more: a sixth for the counts 1088, 2175, 512, 256, 1 and 256.
     ///
     /// A codeword of n bits takes 2^-n of the code space, and the best share for a symbol would be its share of the
     /// counts. So each gets the largest power of two that isn't larger than its count. What is left of the space then
@@ -125,7 +122,7 @@ impl Code {
         // All runs, the last one of each list, and the space that each step takes. There is a list for each step, and in front
         // of them one for runs that get more than their share anyway, such as unused symbols.
         let (mut latest, mut needs) = ([0; 2 * STEPS], [0; STEPS]);
-        let (mut run, mut at) = (0, 0);
+        let (mut run, mut at, mut all) = (0, 0, 0);
         while at < used {
             let start = at % ROOM;
             let mut n = self.near[start] as usize;
@@ -140,6 +137,7 @@ impl Code {
             let class = log(mean, 1, 0).saturating_sub(ONE + 4 * STEPS as u16);
             let step = class as usize % STEPS;
             needs[step] += (n as u32) << (class >> 4);
+            all += (n as u32) << (class >> 4);
             let list = step + (mean >= 16) as usize;
             run += 1;
             let halves = [sum as u16, (sum >> 16) as u16];
@@ -150,7 +148,6 @@ impl Code {
         self.run_count = run;
 
         // The space gets rounded up to a power of two. What is left is less than what one bit less for all would take.
-        let all = needs.iter().sum::<u32>();
         let longest = 32 - (all - 1).leading_zeros();
         let (mut left, mut step) = ((1 << longest) - all, STEPS - 1);
         while needs[step % STEPS] <= left {
@@ -196,19 +193,18 @@ impl Code {
     /// Makes a list of all symbols that are used, or that are between such ones if `holes` is set. Returns how many.
     #[inline(always)]
     fn collect(&mut self, counts: &[u32], groups: Range<usize>, last: u64, holes: bool) -> usize {
-        let mut used = [0; 8];
+        let mut all = [0; 8];
         let (mut n, mut end) = (0, usize::MAX);
+        // The compiler knows that there are never more than 6 groups, and would write down the first loop as often.
+        let counts = black_box(counts);
         for group in groups.clone() {
-            no_unrolling();
-            let counts: &[u32; 64] = counts[64 * group..].first_chunk().unwrap();
-            let halves = counts.as_chunks().0;
-            used[(group + 1) % 8] = simd::used(&halves[0]) as u64 | (simd::used(&halves[1]) as u64) << 32;
+            all[(group + 1) % 8] = used(counts[64 * group..].first_chunk().unwrap());
         }
-        used[groups.end % 8] &= last;
+        all[groups.end % 8] &= last;
         for group in groups.clone() {
-            let mut rest = used[(group + 1) % 8];
+            let mut rest = all[(group + 1) % 8];
             if holes {
-                rest = fill_holes(used[group % 8], rest, used[(group + 2) % 8]);
+                rest = fill_holes(all[group % 8], rest, all[(group + 2) % 8]);
                 if group + 1 == groups.end {
                     rest &= last;
                 }
@@ -219,20 +215,19 @@ impl Code {
                 // This removes the lowest bits that are set without a gap.
                 rest &= rest.wrapping_add(1 << start);
                 let first = 64 * group + start as usize;
-                let mut gap = if first == end { 0 } else { 255u64 };
-                end = first + len;
                 for i in (0..len).step_by(8) {
                     no_unrolling();
                     let at = (n + i) % ROOM;
                     let from: &[u32; 8] = counts[first + i..].first_chunk().unwrap();
                     *self.counts[at..].first_chunk_mut().unwrap() = *from;
-                    *self.gaps[at..].first_chunk_mut().unwrap() = gap.to_le_bytes();
+                    *self.gaps[at..].first_chunk_mut().unwrap() = [0; 8];
                     let to: &mut [u16; 8] = self.symbols[at..].first_chunk_mut().unwrap();
                     for k in 0..8 {
                         to[k] = (first + i + k) as u16;
                     }
-                    gap = 0;
                 }
+                self.gaps[n % ROOM] = if first == end { 0 } else { 255 };
+                end = first + len;
                 n += len;
             }
         }
@@ -371,7 +366,8 @@ impl Code {
                 part += !same as usize;
                 first = select_unpredictable(same, first, symbol);
                 (end, before) = (symbol + now, len);
-                self.parts[part % ROOM] = [first, end, len, len];
+                let [to @ .., _] = &mut self.parts[part % ROOM];
+                *to = [first, end, len];
                 if likely(end == last) {
                     break;
                 }
@@ -393,6 +389,16 @@ impl Code {
     /// The lengths of all codewords. All other symbols are unused.
     pub(crate) fn parts(&self) -> &[Part] {
         &self.parts[1..][..self.part_count % ROOM]
+    }
+
+    /// The length of each codeword from this symbol on, and 0 for unused symbols
+    #[inline(never)]
+    #[allow(dead_code)] // for the high levels
+    pub(crate) fn lengths(&self, first: usize, lens: &mut [u8]) {
+        lens.fill(0);
+        for &[start, end, len, _] in self.parts() {
+            lens[start as usize - first..end as usize - first].fill(len as u8);
+        }
     }
 
     /// Writes the entries of all symbols, and some more after them, to the table.
@@ -578,7 +584,7 @@ mod tests {
         assert_eq!(words[..4], [0b01 << 62, 0, 0b011 << 61, 0b111 << 61]);
     }
 
-    /// The good code is complete and hardly longer than the best one, whatever the counts are like.
+    /// The good code is complete, and on average it's hardly longer than the best one.
     #[test]
     fn good_codes() {
         let (mut seed, mut all, mut best) = (1u64, 0, 0);

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Shows the code of the library that no test reaches.
 
-coverage.py [--toolchain T] [--llvm SUFFIX] [ARGUMENT of the test program...]
+coverage.py [--toolchain T] [--llvm SUFFIX] [--conditions] [ARGUMENT of the test program...]
 
 It needs llvm-profdata and llvm-cov. They have to be at least as new as the compiler's LLVM, so another Rust may be needed:
 --toolchain 1.98.1 uses that one, --llvm=-21 the programs whose names end like that. The arguments choose tests, for example
-`compress::`. Code that needs other CPU features than this computer has is never reached.
+`compress::`. Code that needs other CPU features than this computer has is never reached. --conditions also shows which
+conditions have never been true, or never false. That is an unstable option of the compiler.
 """
 import argparse, json, os, pathlib, re, shutil, subprocess, sys
 
@@ -35,10 +36,20 @@ def not_reached(segments, lines):
     return parts
 
 
+def one_sided(branches):
+    """Conditions that always had the same value: position -> that value"""
+    counts = {}
+    for *place, true, false in (b[:6] for b in branches):
+        old = counts.get(tuple(place), (0, 0))
+        counts[tuple(place)] = old[0] + true, old[1] + false
+    return {place: true > 0 for place, (true, false) in counts.items() if (true > 0) != (false > 0)}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--toolchain", default="")
     p.add_argument("--llvm", default="", help="the end of the names of LLVM's programs")
+    p.add_argument("--conditions", action="store_true")
     a, arguments = p.parse_known_args()
     tool = lambda name: shutil.which(name + a.llvm) or sys.exit(f"there is no {name}{a.llvm}")
     profdata, cov = tool("llvm-profdata"), tool("llvm-cov")
@@ -47,6 +58,8 @@ def main():
     env = {"RUSTFLAGS": "-Cinstrument-coverage", "CARGO_TARGET_DIR": str(FOLDER),
            # The processes of a test add their numbers to one of a few files.
            "LLVM_PROFILE_FILE": str(FOLDER / "profiles/%8m.profraw")}
+    if a.conditions:
+        env |= {"RUSTFLAGS": env["RUSTFLAGS"] + " -Zcoverage-options=branch", "RUSTC_BOOTSTRAP": "1"}
     cargo = ["cargo", *([f"+{a.toolchain}"] if a.toolchain else []), "test", "-q", "--release", "--ignore-rust-version"]
     text = run([*cargo, "--lib", "--test", "all", "--no-run", "--message-format=json"], env, stdout=subprocess.PIPE)
     programs = re.findall(r'"executable":"([^"]+)"', text)  # the unit tests, and those in tests/
@@ -66,6 +79,9 @@ def main():
         for n, (first, last) in sorted(not_reached(file["segments"], code).items()):
             text, part = code[n - 1].strip(), code[n - 1][first:last].strip()
             print(f"{n:5}  {text}" + (f"   <- {part}" if 2 * len(part) < len(text) else ""))
+        for (n, first, end, last), value in sorted(one_sided(file.get("branches", [])).items()):
+            text = code[n - 1][first - 1 : last - 1 if n == end else None]
+            print(f"{n:5}  always {str(value).lower()}: {text}")
 
 
 main()

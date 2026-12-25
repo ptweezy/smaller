@@ -78,6 +78,8 @@ fn headers() {
         c.compress(Format::Gzip, plain, &mut out).unwrap();
         // No name and no time, so that the same input always gives the same file
         assert_eq!(out[..8], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0], "level {level}");
+        // How hard it has tried: 2 is slowest, 4 is fastest, 0 says nothing. And an unknown system.
+        assert!([0, 2, 4].contains(&out[8]) && out[9] == 255, "level {level}: {:?}", &out[8..10]);
     });
 }
 
@@ -139,6 +141,63 @@ fn around_limits() {
 }
 
 #[test]
+fn long_runs() {
+    // The same few bytes for megabytes, so thousands of equal matches, beside data that keeps their codes from being short
+    let levels = subject::levels().count() as u64;
+    random_cases(6 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        let mut plain = Vec::new();
+        for _ in 0..t.rng.range(1, 2) {
+            let size = t.rng.skewed(100_000);
+            plain.extend(data::any(&mut t.rng, size));
+            let (from, period) = (plain.len(), t.rng.pick(&[1, 1, 2, 3, 7, 40, 258, 300, 32768]));
+            plain.resize(from + period, 0);
+            t.rng.fill(&mut plain[from..]);
+            let end = from + t.rng.range(1 << 20, 6 << 20);
+            while plain.len() < end {
+                let n = plain.len() - from;
+                plain.extend_from_within(from..from + n.min(end - plain.len()));
+            }
+        }
+        plain.extend(data::any(&mut t.rng, 1000));
+        let format = t.rng.pick(&FORMATS);
+        check(t, format, level, &plain, 2);
+    });
+}
+
+#[test]
+fn only_just() {
+    // Noise in which some bytes are the same, just as many as it takes to make the output smaller. A block that ends there is
+    // nearly as large as if it were stored. If all blocks are like that, their sum still has to stay below the bound.
+    const SIZES: [usize; 8] = [10_000, 16384, 20_000, 32768, 40_000, 50_000, 65535, 100_000];
+    let levels = subject::levels().count() as u64;
+    random_cases(SIZES.len() as u64 * levels, |t| {
+        let (level, size) = ((t.case % levels) as u32, SIZES[(t.case / levels) as usize % SIZES.len()]);
+        let (mut c, mut plain) = (Compressor::new(level).unwrap(), Vec::new());
+        let mut out = vec![0; subject::compress_bound(Format::Raw, 400_000)];
+        for _ in 0..(250_000 / size).min(5) {
+            let mut places: Vec<usize> = (plain.len()..plain.len() + size).collect();
+            plain.extend(data::make(&mut t.rng, 1, size));
+            t.rng.shuffle(&mut places);
+            let with = |n: usize| {
+                let mut v = plain.clone();
+                places[..n].iter().for_each(|&i| v[i] = 77);
+                v
+            };
+            let mut size_with = |n: usize| c.compress(Format::Raw, &with(n), &mut out).unwrap();
+            let (noise, mut too_few, mut enough) = (size_with(0), 0, size / 8);
+            while enough - too_few > 1 {
+                let n = (too_few + enough) / 2;
+                *if size_with(n) < noise { &mut enough } else { &mut too_few } = n;
+            }
+            plain = with(enough);
+        }
+        let format = t.rng.pick(&FORMATS);
+        check(t, format, level, &plain, 3);
+    });
+}
+
+#[test]
 fn code_limits() {
     // Data whose best codes are longer than what DEFLATE allows
     let levels = subject::levels().count() as u64;
@@ -172,42 +231,71 @@ fn sizes_of(samples: &[Vec<u8>]) -> Vec<usize> {
     subject::levels().map(size).collect()
 }
 
+/// The CPU features with which each kind of match finders works, as far as this computer can run it: those for AVX2, for NEON,
+/// and the ones without vectors. The levels from 4 on have the same output with AVX2 and NEON.
+fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
+    const AVX2: u32 = 1 << 2;
+    let (all, none) = (t.variants[0], t.variants[t.variants.len() - 1]);
+    if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
+        return vec![("neon", all)];
+    }
+    let mut finders = vec![];
+    if cfg!(target_arch = "x86_64") && all & AVX2 != 0 {
+        finders.push(("avx2", all));
+    }
+    if !cfg!(target_arch = "x86_64") || none & AVX2 == 0 {
+        finders.push(("plain", none));
+    }
+    finders
+}
+
 /// A mistake in a match finder doesn't make the output wrong, only larger. That shows if it is compared with what the same
 /// level made before.
 #[test]
 fn sizes_before() {
-    // Two lines for each level, with large inputs and with small ones: a size for each kind of data
+    // For each kind of finders, two lines for each level, with large inputs and with small ones: a size for each kind of data
     const FILE: &str = include_str!("sizes.txt");
+    const SETS: [(&str, bool); 2] = [("large", false), ("small", true)];
+    let make = |finder: u32, kind: usize, small: bool| {
+        subject::limit_features(finder);
+        let sizes = sizes_of(&samples(kind, small));
+        subject::limit_features(!0);
+        sizes
+    };
     if std::env::var_os("UPDATE").is_some() {
-        let all = [("large", false), ("small", true)].map(|(name, small)| {
-            (name, (0..data::NUM_FIXED).map(|kind| sizes_of(&samples(kind, small))).collect::<Vec<_>>())
-        });
-        let mut text = String::new();
-        for level in 0..subject::levels().count() {
-            for (name, sizes) in &all {
-                let sizes: String = sizes.iter().map(|s| format!(" {}", s[level])).collect();
-                text += &format!("{level} {name}:{sizes}\n");
+        // Lines for finders that don't work on this computer stay.
+        let mut lines: Vec<String> = FILE.lines().map(String::from).collect();
+        for (name, features) in finders(&Tester::new("sizes")) {
+            lines.retain(|l| !l.starts_with(name));
+            let all =
+                SETS.map(|(_, small)| (0..data::NUM_FIXED).map(|kind| make(features, kind, small)).collect::<Vec<_>>());
+            for level in 0..subject::levels().count() {
+                for ((set, _), sizes) in SETS.iter().zip(&all) {
+                    let sizes: String = sizes.iter().map(|s| format!(" {}", s[level])).collect();
+                    lines.push(format!("{name} {level} {set}:{sizes}"));
+                }
             }
         }
-        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/all/sizes.txt"), text).unwrap();
+        lines.sort();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/all/sizes.txt");
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
         return;
     }
-    let before: Vec<Vec<usize>> = FILE
-        .lines()
-        .map(|l| l.split_once(':').unwrap().1.split_whitespace().map(|n| n.parse().unwrap()).collect())
-        .collect();
     let exact = std::env::var_os("EXACT").is_some();
     all_cases(2 * data::NUM_FIXED as u64, |t| {
-        let (kind, small) = (t.case as usize / 2, t.case as usize % 2);
-        for (level, now) in sizes_of(&samples(kind, small == 1)).into_iter().enumerate() {
-            let before = before.get(2 * level + small).and_then(|sizes| sizes.get(kind));
-            let fine = match before {
-                Some(&before) if exact => now == before,
-                Some(before) => now <= before + before / 200 + 10,
-                None => !exact,
-            };
-            let again = "If that is how it should be: UPDATE=1 cargo test --release sizes_before";
-            assert!(fine, "level {level} makes {now} bytes, and sizes.txt says {before:?}. {again}");
+        let (kind, (set, small)) = (t.case as usize / 2, SETS[t.case as usize % 2]);
+        for (name, features) in finders(t) {
+            for (level, now) in make(features, kind, small).into_iter().enumerate() {
+                let line = FILE.lines().find_map(|l| l.strip_prefix(&format!("{name} {level} {set}:")));
+                let before = line.and_then(|l| l.split_whitespace().nth(kind)).map(|n| n.parse().unwrap());
+                let fine = match before {
+                    Some(before) if exact => now == before,
+                    Some(before) => now <= before + before / 200 + 10,
+                    None => !exact,
+                };
+                let again = "If that is how it should be: UPDATE=1 cargo test --release sizes_before";
+                assert!(fine, "{name}: level {level} makes {now} bytes, and sizes.txt says {before:?}. {again}");
+            }
         }
     });
 }
@@ -232,7 +320,8 @@ fn sizes() {
             println!("{name}, {}: {:?}", r.name, r.levels.iter().map(all).collect::<Vec<usize>>());
         }
         // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
-        // each of them has levels that make the output up to 9% larger than the level below.
+        // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
+        // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large).
         let top = sizes.len() - 1;
         for level in 1..=top {
             let limit = if level == top && top > 3 { by_zlib[1] * 21 / 20 } else { by_zlib[0] * 13 / 10 } + 100;

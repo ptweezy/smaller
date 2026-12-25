@@ -36,7 +36,7 @@ pub enum Flush {
 /// use zmash::{Flush, Format, StreamCompressor};
 ///
 /// fn pack(mut from: impl Read, mut to: impl Write) -> Result<()> {
-///     let mut c = StreamCompressor::new(1, Format::Gzip).expect("a level that exists");
+///     let mut c = StreamCompressor::new(6, Format::Gzip).expect("a level that exists");
 ///     let mut buffer = [0; 16384];
 ///     loop {
 ///         let n = from.read(&mut buffer)?;
@@ -64,7 +64,7 @@ pub enum Flush {
 /// ```
 /// use zmash::{Flush, Format, Status, StreamCompressor};
 ///
-/// let mut c = StreamCompressor::new(1, Format::Raw).unwrap();
+/// let mut c = StreamCompressor::new(6, Format::Raw).unwrap();
 /// let mut sizes = Vec::new();
 /// for message in ["A message to all who read this", "Another message to all who read this"] {
 ///     let mut packed = vec![0; c.compress_bound(message.len())];
@@ -81,16 +81,14 @@ pub struct StreamCompressor {
     compressor: Compressor,
     waiting: Waiting,
     /// Room for output that the caller has no room for
-    out: Option<Box<[u8; room(SEGMENT)]>>,
+    out: Box<[u8]>,
     place: Place,
 }
 
 /// The input that waits, and what matches in it can go back to
-#[derive(Default)]
 struct Waiting {
-    /// Both parts, and then [`PADDING`] bytes or more. Short streams don't need the large one of these.
-    small: Option<Box<[u8; 1 << 14]>>,
-    large: Option<Box<[u8; HISTORY + SEGMENT + PADDING]>>,
+    /// Both parts, and then [`PADDING`] bytes or more. It grows once, because short streams don't need all of it.
+    data: Box<[u8]>,
     /// Where the part starts that waits, and where it ends
     from: usize,
     end: usize,
@@ -120,22 +118,24 @@ pub(super) struct Place {
     bits: Bits,
 }
 
-/// The most input that is compressed together
-const SEGMENT: usize = 1 << 16;
+/// The most that waits, and is then compressed together. A block can't go on in the next segment, which makes the output 0.05%
+/// larger at most levels. With 64 KB, it would be up to 0.15%.
+const SEGMENT: usize = 1 << 17;
 /// So many zeros are behind the input, for match finders that read more than what is there.
 const PADDING: usize = 2240;
 
 /// The most that comes out of so many bytes, with everything that can be around them. A segment takes up to 10 more if it is
 /// stored.
 const fn room(len: usize) -> usize {
-    len + len / (SEGMENT / 16) + 64
+    len.saturating_add(len / (1 << 12) + 64)
 }
 
 impl StreamCompressor {
     /// Returns `None` if there is no such level. This doesn't allocate anything yet.
     pub fn new(level: u32, format: Format) -> Option<StreamCompressor> {
         let compressor = Compressor::new(level)?;
-        Some(StreamCompressor { compressor, waiting: Waiting::default(), out: None, place: Place::new(format) })
+        let waiting = Waiting { data: Box::default(), from: 0, end: 0, used: 0, base: 0 };
+        Some(StreamCompressor { compressor, waiting, out: Box::default(), place: Place::new(format) })
     }
 
     /// Forgets the current stream, and gets ready for the start of the next one.
@@ -149,16 +149,14 @@ impl StreamCompressor {
     pub fn reset_with_dictionary(&mut self, format: Format, dictionary: &[u8]) {
         let StreamCompressor { compressor, waiting, place, .. } = self;
         *place = Place::new(format);
+        compressor.forget();
         waiting.forget();
         if format != Format::Gzip && !dictionary.is_empty() {
             place.dictionary = Some(adler32(1, dictionary));
-            let end = &dictionary[dictionary.len().saturating_sub(WINDOW_SIZE)..];
-            let known = waiting.append(end).is_ok() && {
-                let segment = Segment { known: true, ..waiting.segment(false) };
-                compressor.segment(segment, BitWriter::new(&mut [])).is_ok()
-            };
+            if waiting.append(&dictionary[dictionary.len().saturating_sub(WINDOW_SIZE)..]).is_err() {
+                place.flushed = None; // The next call says so.
+            }
             waiting.from = waiting.end;
-            place.flushed = known.then_some(Flush::None); // If this has failed, the next call says so.
         }
     }
 
@@ -207,7 +205,7 @@ impl StreamCompressor {
 
     /// The end of `out` from here on
     fn written(&self, at: usize) -> &[u8] {
-        self.out.as_ref().map_or(&[], |out| &out[at..self.place.to])
+        &self.out[at..self.place.to]
     }
     /// The output that hasn't been handed out
     pub(super) fn pending(&self) -> &[u8] {
@@ -222,7 +220,7 @@ impl StreamCompressor {
     /// With this much room, a single call of [`compress`](Self::compress) reads `len` bytes and writes everything, with any
     /// `flush`.
     pub fn compress_bound(&self, len: usize) -> usize {
-        self.place.to - self.place.at + room(self.waiting.end - self.waiting.from + len)
+        room(len.saturating_add(self.waiting.end - self.waiting.from)).saturating_add(self.place.to - self.place.at)
     }
 
     /// Reads up to a segment, and compresses it if it is complete, or if `flush` asks for that. Everything from before has to
@@ -245,8 +243,12 @@ impl StreamCompressor {
             }
             waiting.segment(flush == Flush::Finish)
         };
-        let direct = output.len() >= room(segment.input.len() - segment.from);
-        let to = if direct { output } else { get(out).ok_or(NoMemory)? };
+        let room = room(segment.input.len() - segment.from);
+        let direct = output.len() >= room;
+        if !direct && out.len() < room {
+            *out = zeroed_bytes(room.next_multiple_of(1 << 14)).ok_or(NoMemory)?;
+        }
+        let to = if direct { output } else { out };
         let n = place.segment(compressor, segment, flush, to)?;
         waiting.from = waiting.end;
         if flush == Flush::Full {
@@ -264,30 +266,14 @@ impl Waiting {
         (self.from, self.end, self.base) = (0, 0, 0);
     }
 
-    fn data(&mut self) -> &mut [u8] {
-        match (&mut self.large, &mut self.small) {
-            (Some(data), _) => &mut data[..],
-            (_, Some(data)) => &mut data[..],
-            _ => &mut [],
-        }
-    }
-
     /// Adds these bytes, for which there has to be room in the segment.
     fn append(&mut self, new: &[u8]) -> Result<(), CompressError> {
-        let need = self.end + new.len() + PADDING;
-        if self.large.is_none() {
-            let small = get(&mut self.small).ok_or(NoMemory)?;
-            if need > small.len() {
-                let mut large = zeroed::<[u8; _]>().ok_or(NoMemory)?;
-                *large.first_chunk_mut().unwrap() = *small;
-                self.large = Some(large);
-            }
-        }
-        if self.from >= 2 * HISTORY || self.from > HISTORY && need > HISTORY + SEGMENT + PADDING {
+        let need = new.len() + PADDING;
+        if self.from >= 2 * HISTORY || self.from > HISTORY && self.end + need > self.data.len() {
             // What is still needed moves to the front. So it doesn't depend on the caller's pieces how long a segment gets, and
             // a stream of short messages only uses two thirds of the memory.
             let (start, end) = (self.from - HISTORY, self.end);
-            self.data().copy_within(start..end, 0);
+            self.data.copy_within(start..end, 0);
             self.used = self.used.max(end);
             (self.from, self.end) = (HISTORY, end - start);
             self.base += start;
@@ -296,7 +282,12 @@ impl Waiting {
             }
         }
         let end = self.end;
-        self.data()[end..][..new.len()].copy_from_slice(new);
+        if end + need > self.data.len() {
+            let size = if end + need <= 1 << 14 { 1 << 14 } else { HISTORY + SEGMENT + PADDING };
+            let old = replace(&mut self.data, zeroed_bytes(size).ok_or(NoMemory)?);
+            self.data[..end].copy_from_slice(&old[..end]);
+        }
+        self.data[end..][..new.len()].copy_from_slice(new);
         self.end += new.len();
         Ok(())
     }
@@ -305,11 +296,10 @@ impl Waiting {
     fn segment(&mut self, last: bool) -> Segment<'_> {
         let Waiting { from, end, base, .. } = *self;
         let used = replace(&mut self.used, end);
-        let data = self.data();
         if used > end {
-            data[end..used].fill(0);
+            self.data[end..used].fill(0);
         }
-        Segment { input: &data[..end], padded: data, from, base, last, known: false }
+        Segment { input: &self.data[..end], padded: &self.data, from, base, last, known: false }
     }
 }
 

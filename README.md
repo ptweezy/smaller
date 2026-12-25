@@ -17,17 +17,18 @@ A DEFLATE, zlib and gzip library in Rust.
 | Part | State |
 |---|---|
 | Decompression | Works for whole buffers. On 64-bit ARM and on x86-64 CPUs with AVX2, blocks of more than a few KB are decoded in ten places at once. Streams that arrive in pieces come next |
-| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. The real levels exist, and are being made smaller before they go in |
+| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 8. Level 0 stores the data, 1 to 3 are the fast ones, and 4 to 8 look at every position for smaller output. Levels for the smallest output come next |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
+| Binary size | **Not reached yet.** The library has 99 KB of code and tables on x86-64 and 70 KB on 64-bit ARM. The limit is 72 KB and 60 KB, which is a little less than the libdeflate that comes with Ubuntu 26.04. So all parts are being made smaller now |
 
-The fast versions are being written. Once they are in, [the results](RESULTS.md) will show how they do beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
+[The results](RESULTS.md) will show how it does beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas and what experiments have shown so far, with first measurements of each part. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
 
 ## Using it
 
 ```rust
 use zmash::{Compressor, Decompressor, Format};
 
-let compressed = Compressor::new(1).unwrap().compress_to_vec(Format::Gzip, b"hello");
+let compressed = Compressor::new(6).unwrap().compress_to_vec(Format::Gzip, b"hello");
 let mut out = [0; 5];
 Decompressor::new().decompress(Format::Gzip, &compressed, &mut out).unwrap();
 assert_eq!(&out, b"hello");
@@ -40,7 +41,7 @@ use std::{fs::File, io};
 use zmash::{CompressWriter, Format};
 
 fn pack(from: &str, to: &str) -> io::Result<()> {
-    let mut packed = CompressWriter::new(1, Format::Gzip, File::create(to)?).unwrap();
+    let mut packed = CompressWriter::new(6, Format::Gzip, File::create(to)?).unwrap();
     io::copy(&mut File::open(from)?, &mut packed)?;
     packed.finish()?;
     Ok(())
@@ -55,7 +56,7 @@ It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or
 - `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h). That part needs unsafe code for C's pointers.
 - `bench/` compares it with [other libraries](bench/README.md).
 
-A project that has zmash as a dependency doesn't get the compiler settings in [.cargo/config.toml](.cargo/config.toml). zmash works the same without them, but its code is about 10% larger. You can copy the `rustflags` line into the `.cargo/config.toml` of your project, but there, it applies to all of your crates, and a future compiler may not accept these options any more.
+A project that has zmash as a dependency doesn't get the compiler settings in [.cargo/config.toml](.cargo/config.toml). zmash works the same without them, but its code is about 10% larger. You can copy its `[build]` section into the `.cargo/config.toml` of your project, but there, it applies to all of your crates, and a future compiler may not accept these options any more.
 
 ## Licence
 

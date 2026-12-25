@@ -1,7 +1,8 @@
 //! More than 4 GB, where sizes and positions don't fit in 32 bits any more. Nearly all of it is the same megabyte of memory.
+//! On 32-bit computers, it is only half a GB, which has more bits than that.
 //!
 //! Tests start in the order of their names. These take long, so they have one that makes them start among the first.
-#![cfg(all(target_pointer_width = "64", unix, not(miri)))]
+#![cfg(all(unix, not(miri)))]
 use crate::util::check::Tester;
 use crate::util::harness::all_cases;
 use crate::util::memory::Guarded;
@@ -15,6 +16,9 @@ use zmash::{Decompressed, Flush, Format};
 /// Pages can be as large as this.
 const PAGE: usize = 1 << 16;
 const MEGABYTE: usize = 1 << 20;
+const IS_64_BIT: bool = usize::BITS == 64;
+/// Streams are larger than this.
+const LARGE: u64 = if IS_64_BIT { 1 << 32 } else { 1 << 29 };
 
 /// A part of a stream. The sizes on both sides are multiples of PAGE.
 struct Unit {
@@ -33,15 +37,17 @@ impl Unit {
         if !c.fixed {
             s.header(r, &c);
         }
+        // With 32 bits, the output may not be much larger than the input.
+        let max = if IS_64_BIT { 200_000 } else { 50_000 };
         for _ in 0..4 {
-            Filler::new(r, &c).fill(r, &mut s, 20_000, 200_000);
+            Filler::new(r, &c).fill(r, &mut s, 20_000, max);
         }
         // Each stored block has 5 bytes of header, and the rest of what is missing goes into them.
         let blocks = loop {
             let m = Match::new(r.range(3, 258), 1 + r.below(1000));
             s.matched(&c, m);
             let input = (s.pos() + c.litlen.len[EOB] as u64 + 3).div_ceil(8) as usize - 1;
-            let missing = (s.out.len() + PAGE * PAGE - input) % PAGE;
+            let missing = (s.out.len() + input.next_multiple_of(PAGE) - input) % PAGE;
             if missing.is_multiple_of(5) && (20..200).contains(&(missing / 5)) {
                 break missing / 5;
             }
@@ -77,11 +83,11 @@ fn sums(t: &Tester, first: &[u8], unit: &[u8], n: usize) -> (u32, u32) {
     // What the unit does to a CRC is linear.
     let of_0 = t.sums((0, 0), unit);
     let of_bits: Vec<u32> = (0..32).map(|i| t.sums((1 << i, 0), unit).0 ^ of_0.0).collect();
-    let (mut a, mut b) = (adler as usize & 0xffff, adler as usize >> 16);
+    let (mut a, mut b) = (adler as u64 & 0xffff, adler as u64 >> 16);
     for _ in 0..n {
         crc = (0..32).filter(|i| crc >> i & 1 != 0).fold(of_0.0, |c, i| c ^ of_bits[i]);
-        b = (b + unit.len() * a + (of_0.1 >> 16) as usize) % 65521;
-        a = (a + (of_0.1 & 0xffff) as usize) % 65521;
+        b = (b + unit.len() as u64 * a + (of_0.1 >> 16) as u64) % 65521;
+        a = (a + (of_0.1 & 0xffff) as u64) % 65521;
     }
     (crc, (b << 16 | a) as u32)
 }
@@ -146,14 +152,14 @@ fn many_blocks() {
         // The same once more, but its last block is the last one.
         let mut end = Unit { input: unit.input.clone(), output: unit.output.clone(), last: unit.last };
         end.input[end.last] |= 1;
-        let n = (1 << 32) / unit.input.len() + 9;
+        let n = LARGE as usize / unit.input.len() + 9;
         Repeated { start, unit, n, end }.check(t, format, variant);
     });
 }
 
 #[test]
 fn one_block() {
-    // More than 2^32 bits of input and bytes of output in the same block
+    // More than 2^32 bits of input in the same block, and as many bytes of output if it can have them
     all_cases(1, |t| {
         let r = &mut t.rng;
         let mut s = Stream::new();
@@ -166,7 +172,7 @@ fn one_block() {
         let (mut input, mut output) = (0, 0);
         for size in [100_000, 1_000_000] {
             while s.out.len() < output + size {
-                literals_below_144(r, &mut s, &c, 3);
+                literals_below_144(r, &mut s, &c, if IS_64_BIT { 3 } else { 30 });
                 // Offsets stay in the same part, so that nothing depends on what is in front of it.
                 let (len, offset) = (3 + r.skewed(100), 1 + r.skewed((s.out.len() - output).min(32768)));
                 s.matched(&c, Match::new(len, offset));
@@ -179,8 +185,29 @@ fn one_block() {
         s.end(&c);
         s.finish();
         let end = Unit { input: s.bytes[input..].to_vec(), output: vec![], last: 0 };
-        let n = ((1 << 32) / unit.output.len()).max((1 << 29) / unit.input.len()) + 9;
+        let n = (LARGE as usize / unit.output.len()).max((1 << 29) / unit.input.len()) + 9;
         Repeated { start, unit, n, end }.check(t, Format::Raw, t.variants[0]);
+    });
+}
+
+#[test]
+fn checksums() {
+    // Everything in a single call. Each process has one variant of the code.
+    const MOST: usize = 12;
+    all_cases(MOST as u64, |t| {
+        assert!(t.variants.len() <= MOST);
+        let Some(&variant) = t.variants.get(t.case as usize) else { return };
+        let mut unit = vec![0; MEGABYTE];
+        t.rng.fill(&mut unit);
+        let n = LARGE as usize / MEGABYTE + 3;
+        let file = temporary_file(&unit);
+        // SAFETY: nobody writes to it.
+        let mut input = unsafe { Guarded::with_file(n * MEGABYTE, Some(&file), MEGABYTE, 0..n * MEGABYTE) };
+        let input = input.bytes();
+        subject::limit_features(variant);
+        let found = (subject::crc32(0, input), subject::adler32(1, input));
+        subject::limit_features(!0);
+        assert_eq!(found, sums(t, &[], &unit, n), "features {variant:#x}");
     });
 }
 
@@ -234,7 +261,7 @@ fn compressible(r: &mut Rng) -> Vec<u8> {
 
 fn compress_with(t: &mut Tester, level: u32) {
     let unit = compressible(&mut t.rng);
-    let n = 4096 + 3;
+    let n = LARGE as usize / MEGABYTE + 3;
     let size = n * MEGABYTE;
     let file = temporary_file(&unit);
     // SAFETY: nobody writes to it.
@@ -247,7 +274,7 @@ fn compress_with(t: &mut Tester, level: u32) {
     let large = bound.next_multiple_of(MEGABYTE);
     let file = temporary_file(&unit);
     let repeated = if level == 0 { MEGABYTE..large - 2 * MEGABYTE } else { 0..0 };
-    // SAFETY: a compressor writes the output from start to end, and doesn't read it.
+    // SAFETY: a compressor writes the output from start to end, and only reads the last few bytes of what it has written.
     let mut output = unsafe { Guarded::with_file(large, Some(&file), MEGABYTE, repeated) };
     let packed = c.compress(Format::Gzip, input.bytes(), &mut output.bytes()[..bound]).expect("the bound is too small");
     assert!(packed <= bound, "level {level}: {packed} bytes, but the bound is {bound}");

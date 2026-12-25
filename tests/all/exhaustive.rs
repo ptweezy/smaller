@@ -1,10 +1,13 @@
-//! Tests that go through all cases of something: copies, the edges of the window, stored blocks, headers
+//! Tests that go through all cases of something: copies, the edges of the window, stored blocks, headers, CPU features
 use crate::util::check::{FORMATS, Tester};
 use crate::util::harness::all_cases;
+use crate::util::memory::{Buffer, Place};
 use crate::util::random::{self, Filler, all_symbols, block, literals, start};
 use crate::util::rng::Rng;
 use crate::util::stream::*;
 use crate::util::subject::Decompressor;
+use crate::util::{data, subject};
+use crate::{checksum, compress};
 use zmash::DecompressError::{BadData, NoSpace, Truncated};
 use zmash::{Decompressed, Format};
 
@@ -322,6 +325,44 @@ fn long_header_in_a_first_call() {
             let whole = Decompressed { read: size, written: 0 };
             assert_eq!(result, if n < size { Err(Truncated) } else { Ok(whole) }, "{n} bytes");
         }
+    });
+}
+
+#[test]
+fn sets_of_features() {
+    // The other tests take away one feature after the other, but a virtual machine can hide any of them.
+    const MOST: u32 = 7;
+    all_cases(1 << MOST, |t| {
+        let all = t.variants[0];
+        let bits: Vec<u32> = (0..32).filter(|bit| all >> bit & 1 != 0).collect();
+        assert!(bits.len() <= MOST as usize);
+        if t.case >> bits.len() != 0 {
+            return;
+        }
+        let set = bits.iter().enumerate().map(|(i, bit)| (t.case as u32 >> i & 1) << bit).sum();
+        let usual = std::mem::replace(&mut t.variants, vec![set]);
+        let mut b = Buffer::new(70_000);
+        for n in (0..300).chain([500, 1000, 2000, 5552, 10_000, 70_000]) {
+            let (crc, adler) = checksum::starts(t);
+            let (mut data, place) = (vec![255; n], Place::Middle(t.rng.below(64)));
+            if t.rng.one_in(2) {
+                t.rng.fill(&mut data);
+            }
+            checksum::check(t, &mut b, crc, adler, &data, &[place]);
+        }
+        for i in 0..20 {
+            let make = if i < 5 { random::large_block } else { random::valid };
+            let mut s = make(&mut t.rng, 50_000);
+            t.check_stream(&mut s);
+        }
+        for level in subject::levels() {
+            for kind in 0..data::NUM_KINDS {
+                let (n, format) = (t.rng.skewed(50_000), t.rng.pick(&FORMATS));
+                let plain = data::make(&mut t.rng, kind, n);
+                compress::check(t, format, level, &plain, 1);
+            }
+        }
+        t.variants = usual;
     });
 }
 
