@@ -4,8 +4,9 @@
 #   DIR/libraries/src  the sources of other libraries, at the versions that the results are from
 #   DIR/libraries/out  what build_libraries.sh makes of them with gcc and clang, and the benchmark itself
 # NAMEs are those of build_libraries.sh. By default, only the fastest ones are built, which takes a minute or two.
+# If something can't be downloaded or built, it does the rest, says at the end what is missing, and fails.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2; }
 mkdir -p "$1/corpus" "$1/libraries/src" "$1/libraries/out"; D=$(cd "$1" && pwd); shift; H=$(cd "$(dirname "$0")" && pwd); S=$D/libraries/src O=$D/libraries/out
 names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng slz}
 
@@ -38,22 +39,34 @@ rust           simd-adler32   https://github.com/mcountryman/simd-adler32       
 rust           crc32fast      https://github.com/srijs/rust-crc32fast            3daff451e52e0375686349a10948ab83cfb35212
 rust           crc-fast       https://github.com/awesomized/crc-fast-rust        3a853cc7daf2cd47cc4466f198680cabdfb0b5fa
 '
-get() { # folder, repository, commit
-	[ "$(git -C "$S/$1" rev-parse HEAD 2>/dev/null)" = "$3" ] && return
-	rm -rf "${S:?}/$1"; git init -q "$S/$1"
-	git -C "$S/$1" fetch -q --depth 1 "$2" "$3" && git -C "$S/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
-	if [ -f "$S/$1/.gitmodules" ]; then git -C "$S/$1" remote add origin "$2"; git -C "$S/$1" submodule -q update --init --recursive --depth 1; fi
+get() { # folder, repository, commit. Afterwards, the folder is complete, or it isn't there.
+	local d=${S:?}/${1:?} try
+	[ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$3" ] && return
+	for try in 1 2 3; do
+		[ $try = 1 ] || sleep 5
+		rm -rf "$d"; git init -q "$d"
+		git -C "$d" fetch -q --depth 1 "$2" "$3" && git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD || continue
+		[ -f "$d/.gitmodules" ] || return 0
+		git -C "$d" remote add origin "$2" && git -C "$d" submodule -q update --init --recursive --depth 1 && return
+	done
+	rm -rf "$d"; return 1
 }
 
-python3 "$H/corpus.py" "$D/corpus" & corpus=$!
-while read -r name folder url commit; do [[ -n $name && " $names " == *" $name "* ]] && get "$folder" "$url" "$commit" & done <<<"$sources"
-# ISA-L and QPL need an assembler on x86.
+python3 "$H/corpus.py" "$D/corpus" & downloads="$!:corpus.py"
+while read -r name folder url commit; do
+	if [[ -n $name && " $names " == *" $name "* ]]; then get "$folder" "$url" "$commit" & downloads="$downloads $!:$folder"; fi
+done <<<"$sources"
+# ISA-L and QPL need an assembler on x86. It can't always be installed on Intel Macs, so ISA-L may be missing there.
+may_fail=
 if [ -n "${CI:-}" ] && ! command -v nasm >/dev/null; then
 	case $(uname -sm) in
 	"Linux x86_64") sudo apt-get install -y -q nasm >/dev/null;;
-	"Darwin x86_64") brew install -q nasm >/dev/null || echo "There is no nasm, so ISA-L won't take part.";;
+	"Darwin x86_64") brew install -q nasm >/dev/null || { echo "There is no nasm, so ISA-L won't take part."; may_fail=isal:; };;
 	esac
 fi
-wait $corpus; wait
+missing=
+for d in $downloads; do wait "${d%%:*}" || missing="$missing, ${d#*:}"; done
 [ "$(uname -s)" = Darwin ] && tags=clang || tags="gcc clang"
-for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done
+for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done | tee "$O/built"
+while read -r what tag name _; do [ "$what" != FAIL ] || [ "$name" = "$may_fail" ] || missing="$missing, $tag/${name%:}"; done <"$O/built"
+[ -z "$missing" ] || { echo "setup.sh: not everything could be downloaded and built: ${missing#, }" >&2; exit 1; }
