@@ -2,19 +2,49 @@
 use crate::Format;
 use crate::checksum::{checksum, crc32};
 use crate::common::*;
-use crate::mem::{Zeroable, zeroed};
+use crate::mem::get;
 use DecompressError::{BadData, NoMemory, NoSpace, Truncated};
 use alloc::boxed::Box;
 use core::mem::replace;
-use header::PreTable;
 use input::{Input, TAIL_MAX, TAIL_PAD};
+use lanes::{Lanes, Parallel};
 use single::Output;
-use tables::{Scratch, Tables, View};
+use tables::{LARGE, Large, STATIC, Small, StaticTables, View};
+
+/// `lanes_fn! { fn name(...) { ... } }` defines a function for the CPUs that the lanes work on. In front of its parameters, it
+/// has another one: `cpu` of the loop.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! lanes_fn {
+    ($($f:tt)*) => { simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt"; $($f)* } };
+}
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+macro_rules! lanes_fn {
+    ($($f:tt)*) => { simd_fn! { Neon = "neon"; $($f)* } };
+}
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+)))]
+macro_rules! lanes_fn {
+    ($(#[$m:meta])* $v:vis fn $name:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
+        $(#[$m])*
+        $v fn $name(_: crate::inflate::lanes_plain::AnyCpu, $($a: $t),*) $(-> $r)? $body
+    };
+}
 
 mod header;
 mod input;
+mod lanes;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+mod lanes_plain;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[allow(unsafe_code)] // the loop in assembly
+mod lanes_x86;
 mod replay;
+mod scan;
 mod single;
+mod step_bits;
+mod store;
 mod tables;
 
 /// Why decompression failed
@@ -53,22 +83,24 @@ pub struct Decompressed {
 
 /// Decompresses any number of buffers.
 ///
-/// It gets its memory, about 60 KB, when it first needs it, and keeps it for the next buffers. A new one costs nothing.
+/// It gets its memory when it first needs it, and keeps it for the next buffers, so a new one costs nothing. That is about 20 KB,
+/// and for blocks of more than a few KB up to 250 KB more. Without those, it works, too, just not as fast.
 #[derive(Default)]
 pub struct Decompressor {
-    /// For blocks with codes of their own
-    state: Option<Box<State>>,
+    memory: Memory,
     buffers: Option<Box<Buffers>>,
     /// This isn't the first call.
     used: bool,
 }
-zeroable! {
-    #[repr(C, align(64))]
-    struct State {
-        tables: Tables,
-        pre: PreTable,
-        scratch: Scratch,
-    }
+/// For blocks with codes of their own
+#[derive(Default)]
+struct Memory {
+    small: Option<Box<Small>>,
+    /// For blocks of more than a few KB
+    large: Option<Box<Large>>,
+    lanes: Option<Box<Lanes>>,
+    /// See [`Once::get`](crate::mem::Once::get).
+    static_tables: Option<Box<StaticTables>>,
 }
 zeroable! {
     struct Buffers {
@@ -83,18 +115,14 @@ const SMALL_OUTPUT: usize = 2048;
 /// Up to this size, the first call has its buffers on the stack, because it could be the only one.
 const TINY: usize = 256;
 
-/// The memory that is there already, or else new memory
-fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Result<&mut T, DecompressError> {
-    if memory.is_none() {
-        *memory = zeroed();
-    }
-    memory.as_deref_mut().ok_or(NoMemory)
-}
-
 impl Decompressor {
     /// This doesn't allocate anything yet.
     pub const fn new() -> Decompressor {
-        Decompressor { state: None, buffers: None, used: false }
+        Decompressor {
+            memory: Memory { small: None, large: None, lanes: None, static_tables: None },
+            buffers: None,
+            used: false,
+        }
     }
 
     /// Decompresses one stream (for gzip: one member) from the start of `input`. What is in `output` behind the bytes that
@@ -142,13 +170,14 @@ impl Decompressor {
             (a, b) = ([0; TINY + TAIL_PAD], [0; TINY + single::ROOM]);
             (&mut a, &mut b)
         } else {
-            let buffers = get(&mut self.buffers)?;
+            let buffers = get(&mut self.buffers).ok_or(NoMemory)?;
             (&mut buffers.tail, &mut buffers.small)
         };
         let mut s = Input::new(input, tail);
+        s.enter_tail();
         let is_small = max <= SMALL_OUTPUT;
         let mut o = Output { data: if is_small { &mut *small } else { &mut *out }, at: 0, max };
-        blocks(&mut self.state, &mut s, &mut o)?;
+        blocks(&mut self.memory, &mut s, &mut o)?;
         let at = o.at;
         if is_small {
             out[..at].copy_from_slice(&small[..at]);
@@ -197,8 +226,9 @@ fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
 }
 
 /// Decodes all blocks.
-fn blocks(state: &mut Option<Box<State>>, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
-    let mut size = usize::MAX; // of the last dynamic block
+fn blocks(memory: &mut Memory, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+    let Memory { small, large, lanes, static_tables } = memory;
+    let mut parallel = Parallel::new(lanes);
     loop {
         s.prepare_header();
         if s.pos + 3 > s.end {
@@ -208,21 +238,27 @@ fn blocks(state: &mut Option<Box<State>>, s: &mut Input, out: &mut Output) -> Re
         s.pos += 3;
         match b >> 1 & 3 {
             BLOCK_STORED => stored(s, out)?,
-            BLOCK_STATIC => prof!(single, single::decode(View::Static, s, out))?,
+            BLOCK_STATIC => {
+                let t = STATIC.get(static_tables).ok_or(NoMemory)?;
+                prof!(single, single::decode(View::Static(t), s, out))?
+            }
             BLOCK_DYNAMIC => {
-                let State { tables, pre, scratch } = get(state)?;
-                let ok = prof!(header, tables.codes.read(pre, s.data, &mut s.pos));
+                let t = get(small).ok_or(NoMemory)?;
+                // The table can have this space, because the other one that it belongs to comes later.
+                let space = t.litlen.first_chunk_mut().unwrap();
+                let ok = prof!(header, t.codes.read(space, s.data, &mut s.pos));
                 if s.pos > s.end {
                     return Err(Truncated);
                 }
                 if !ok {
                     return Err(BadData);
                 }
-                // This one is probably no larger. The input may go on behind the stream, but there is no more output.
-                prof!(tables, tables.build(scratch, size.min(s.bytes_left()).min(out.max - out.at)));
-                let start = s.used();
-                prof!(single, single::decode(tables.view(), s, out))?;
-                size = s.used() - start;
+                // This one is probably no larger than the last ones. The input may go on behind the stream, but there is no more
+                // output.
+                let expected = (parallel.expected() / 8).min(s.bytes_left().min(out.max - out.at) as u64);
+                let large = if expected >= LARGE as u64 { get(large) } else { None };
+                let mut t = prof!(tables, t.build(large));
+                parallel.decode(&mut t, b & 1 != 0, s, out)?;
             }
             _ => return Err(BadData),
         }

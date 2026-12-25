@@ -16,7 +16,7 @@ A DEFLATE, zlib and gzip library in Rust.
 
 | Part | State |
 |---|---|
-| Decompression | Works for whole buffers, one position at a time. Decoding large inputs in several places at once comes next, and streams that arrive in pieces |
+| Decompression | Works for whole buffers. On 64-bit ARM and on x86-64 CPUs with AVX2, blocks of more than a few KB are decoded in ten places at once. Streams that arrive in pieces come next |
 | Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. The real levels exist, and are being made smaller before they go in |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 

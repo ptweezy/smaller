@@ -1,5 +1,6 @@
 //! The few things around memory that Rust only offers as unsafe functions, in a form that is safe to use:
-//! SIMD loads and stores that take arrays instead of pointers, and large structures of zeros on the heap.
+//! SIMD loads and stores that take arrays instead of pointers, large structures of zeros on the heap, and tables that are
+//! made once for the whole program.
 #![allow(dead_code)]
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
@@ -75,6 +76,90 @@ pub(crate) fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Option<&mut T> {
     }
     memory.as_deref_mut()
 }
+
+/// Something that never changes, and that `make` makes out of zeros
+pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
+    fn make(&mut self);
+}
+
+/// A value of one's own, if there is memory for it
+fn make<T: Constant>(own: &mut Option<Box<T>>) -> Option<&T> {
+    if own.is_none() {
+        let mut value = zeroed::<T>()?;
+        value.make();
+        *own = Some(value);
+    }
+    own.as_deref()
+}
+
+#[cfg(target_has_atomic = "8")]
+mod once {
+    use super::*;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU8, Ordering::*};
+
+    /// A [`Constant`] that is made when somebody first needs it, once for the whole program. As zeros, it takes no room in the
+    /// library's file.
+    pub(crate) struct Once<T> {
+        pub(super) state: AtomicU8,
+        value: UnsafeCell<T>,
+    }
+    /// Nobody has needed it yet.
+    const NEW: u8 = 0;
+    /// Somebody is making it, or has panicked while doing that.
+    pub(super) const BUSY: u8 = 1;
+    pub(super) const READY: u8 = 2;
+
+    // SAFETY: only one thread ever writes to `value`, the one that has changed `state` from `NEW` to `BUSY`. Nobody reads it
+    // before that one has finished and has set `READY`, and nothing changes after that.
+    unsafe impl<T: Constant> Sync for Once<T> {}
+
+    impl<T: Constant> Once<T> {
+        pub(crate) const fn new() -> Once<T> {
+            // SAFETY: T allows zeros.
+            Once { state: AtomicU8::new(NEW), value: UnsafeCell::new(unsafe { core::mem::zeroed() }) }
+        }
+
+        /// If another thread is making it at this moment, then this doesn't wait for that, because the thread could be
+        /// suspended. Instead, `own` gets a value of its own. `None` if there is no memory for it.
+        #[inline(always)]
+        pub(crate) fn get<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
+            self.ready().or_else(|| self.first(own))
+        }
+        #[inline(always)]
+        fn ready(&'static self) -> Option<&'static T> {
+            // SAFETY: nobody writes to it after `READY`, and `Acquire` makes everything visible that was written before.
+            (self.state.load(Acquire) == READY).then(|| unsafe { &*self.value.get() })
+        }
+        #[cold]
+        #[inline(never)]
+        fn first<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
+            if self.state.compare_exchange(NEW, BUSY, Relaxed, Relaxed).is_ok() {
+                // SAFETY: only one thread ever gets here, only once, and the others don't look at it before `READY`.
+                unsafe { &mut *self.value.get() }.make();
+                self.state.store(READY, Release);
+                return self.ready();
+            }
+            make(own)
+        }
+    }
+}
+/// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own.
+#[cfg(not(target_has_atomic = "8"))]
+mod once {
+    use super::*;
+
+    pub(crate) struct Once<T>(core::marker::PhantomData<T>);
+    impl<T: Constant> Once<T> {
+        pub(crate) const fn new() -> Once<T> {
+            Once(core::marker::PhantomData)
+        }
+        pub(crate) fn get<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
+            make(own)
+        }
+    }
+}
+pub(crate) use once::Once;
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
@@ -185,3 +270,48 @@ mod windows {
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) use windows::*;
+
+#[cfg(all(test, target_has_atomic = "8"))]
+mod tests {
+    use super::once::*;
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering::*};
+
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    zeroable! { struct Squares { squares: [u64; 100], } }
+    impl Constant for Squares {
+        fn make(&mut self) {
+            MADE.fetch_add(1, Relaxed);
+            for (n, square) in self.squares.iter_mut().enumerate() {
+                assert_eq!(*square, 0);
+                *square = (n * n) as u64;
+            }
+        }
+    }
+    static SQUARES: Once<Squares> = Once::new();
+
+    /// Many threads want it at once. Each gets the right values, whoever makes them.
+    #[test]
+    fn once() {
+        let is_right = |t: &Squares| t.squares.iter().enumerate().all(|(n, &square)| square == (n * n) as u64);
+        let made_its_own = |_| {
+            let mut own = None;
+            assert!((0..3).all(|_| SQUARES.get(&mut own).is_some_and(is_right)));
+            own.is_some() as u32
+        };
+        let owns = std::thread::scope(|s| {
+            let threads: alloc::vec::Vec<_> = (0..8).map(|i| s.spawn(move || made_its_own(i))).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
+        });
+        assert_eq!(MADE.load(Relaxed), owns + 1);
+
+        // Somebody is making it, but doesn't get any further.
+        SQUARES.state.store(BUSY, Release);
+        let mut own = None;
+        assert!(SQUARES.get(&mut own).is_some_and(is_right));
+        assert!(own.is_some());
+        assert_eq!(MADE.load(Relaxed), owns + 2);
+        SQUARES.state.store(READY, Release);
+        assert_eq!(made_its_own(0), 0);
+    }
+}

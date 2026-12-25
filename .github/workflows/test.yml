@@ -47,13 +47,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      TARGETS: i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv7em-none-eabihf x86_64-unknown-none aarch64-unknown-none-softfloat
+      TARGETS: i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv6m-none-eabi thumbv7em-none-eabihf x86_64-unknown-linux-gnux32 x86_64-unknown-none aarch64-unknown-none-softfloat
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100 && rustup target add $TARGETS
-      - run: for t in $TARGETS; do echo "== $t"; cargo check --no-default-features --target $t || exit 1; done
+      # Some mistakes only show in a build, not with "cargo check".
+      - run: for t in $TARGETS; do echo "== $t"; cargo build --lib --no-default-features --target $t || exit 1; done
 
   # All tests as a 32-bit program
   bits32:

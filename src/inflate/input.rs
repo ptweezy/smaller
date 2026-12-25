@@ -24,9 +24,7 @@ impl<'a> Input<'a> {
     /// `tail` is the space for the copy, with room for [`TAIL_PAD`] zeros. If the input is larger, that has to be at least
     /// [`HEADER_MAX`] + 8 bytes, because a header is only read from the input itself if it can't end behind it.
     pub(super) fn new(data: &'a [u8], tail: &'a mut [u8]) -> Input<'a> {
-        let mut s = Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) };
-        s.enter_tail();
-        s
+        Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) }
     }
 
     /// The bytes from the next bit's on
