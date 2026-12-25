@@ -33,17 +33,25 @@ impl Header {
     pub(crate) fn make(&mut self, litlen: &Code, offset: &Code) -> u64 {
         let mut counts = [0; 64 + 8];
         self.count = HEAD;
+        // The run of equal lengths that isn't written yet. It can go on from one code to the other.
+        let (mut len, mut n) = (0, 0);
         for (i, (code, first)) in [(litlen, 0), (offset, OFFSETS)].into_iter().enumerate() {
             let mut at = first;
-            for &[start, end, len, _] in code.parts() {
+            for &[start, end, next, _] in code.parts() {
                 // The column that no offset has isn't sent.
                 let [start, end] = [start, end].map(|symbol| symbol as usize - (symbol as usize > NOTHING) as usize);
-                self.put(0, start - at, &mut counts);
-                self.put(len as u32, end - start, &mut counts);
+                if next != len || start != at {
+                    self.put(len as u32, n, &mut counts);
+                    self.put(0, start - at, &mut counts);
+                    (len, n) = (next, 0);
+                }
+                n += end - start;
                 at = end;
             }
             self.sent[i] = at - first;
         }
+        // This can do all that `put` does, which would be written out here once more.
+        self.put_many(len as u32, n, &mut counts);
 
         let mut bits = self.code.make(&counts, 0..1, !0, MAX_PRE_CODELEN as u32, 0);
         self.precode_lens = 0;
@@ -106,5 +114,28 @@ impl Header {
         let end = HEAD + (self.count - HEAD).next_multiple_of(3);
         self.tokens[0] = ((end - HEAD) as u32).to_le_bytes();
         write(table, &self.tokens, end, &[], out, spare);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codewords of the same length are sent with as few symbols as possible, also where the second code begins and beside
+    /// the column that isn't sent.
+    #[test]
+    fn few_symbols() {
+        // `most` is how many one symbol can stand for.
+        let least = |n: usize, most| if n < 3 { n } else { n.div_ceil(most) };
+        let mut header = crate::mem::zeroed::<Header>().unwrap();
+        let [mut litlen, mut offset] = [0; 2].map(|_| crate::mem::zeroed::<Code>().unwrap());
+        for n in (1..256).step_by(if cfg!(miri) { 50 } else { 1 }) {
+            let more = n % 28;
+            litlen.set(&[[0, n as u16, 8, 0], [256, 257, 8, 0]]);
+            offset.set(&[[288, 290, 8, 0], [291, 292 + more as u16, 8, 0]]);
+            header.make(&litlen, &offset);
+            let want = 1 + least(n - 1, 6) + least(256 - n, 138) + 1 + least(3 + more, 6);
+            assert_eq!(header.count - HEAD, want, "{n} codewords, and {more} more offsets");
+        }
     }
 }
