@@ -34,5 +34,5 @@ p_d()      { run d-whole 2 -m d -r 9 -S "$Z6,$L12,$G/isal.$X:1,$G/libdeflate.$X:
 p_dsmall() { for s in 64 256 1024 4096 16384 65536; do run d-$s 1 -m d -r 9 -s $s -B 524288 -S "$Z6,$L12" -R "$DF" -- $S1; done; }
 p_stream() { run cs-64k 2 -m cs -r 3 -k 65536,65536 $FASTL -V "$VER" -R "$CF" -- $S1; run ds-64k 1 -m ds -r 7 -k 65536,65536 -S "$Z6" -R "$DF" -- $S1; run ds-4k 1 -m ds -r 7 -k 4096,4096 -S "$Z6" -R "$DF" -- $S1; }
 p_sums()   { run k 1 -m k -r 9 -s 1,8,16,31,64,100,256,1000,4096,65536,0 -B 262144 -R "$(have $G/{zlib,libdeflate,isal,zlib-ng,zlib-rs,cloudflare,chromium,aocl,dougallj,libslz,miniz,wuffs,crc32fast,crcfast,apple-zlib})" -- "$CO/s1/mozilla"; }
-p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -L libslz=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
+p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
 for p in ${*:-small mid whole d dsmall stream sums kinds full max}; do p_$p; done
