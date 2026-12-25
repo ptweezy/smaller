@@ -43,7 +43,8 @@ static unsigned judge_take(judge_bits *b, unsigned n)
 	b->buf >>= n; b->have -= n;
 	return v;
 }
-static int judge_ran_out(const judge_bits *b) { return b->at * 8 - b->have > b->n * 8; }
+static size_t judge_place(const judge_bits *b) { return b->at * 8 - b->have; } /* how many bits have been taken */
+static int judge_ran_out(const judge_bits *b) { return judge_place(b) > b->n * 8; }
 
 /* A code as a table for its longest codeword: symbol * 16 + length. 0 means that no codeword starts like this. */
 typedef struct { uint16_t t[1 << 15]; unsigned bits; } judge_code;
@@ -79,9 +80,11 @@ static int judge_symbol(judge_bits *b, const judge_code *c)
 /* What a stream consists of */
 typedef struct { size_t stored, fixed, dynamic, literals, matches; } judge_stats;
 
-/* Whether `in` is a complete and valid stream for exactly these `size` bytes, with nothing behind it.
- * Returns NULL if so, or what is wrong. */
-static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *want, size_t size, judge_stats *stats)
+/* Whether `in` is a complete and valid stream for exactly these `size` bytes, with nothing behind it. If they are messages of
+ * `message` bytes (0 if not), there also has to be a flush behind each: a compressor has to give away all of a message before
+ * it knows the next one. So nothing may depend on both, neither a match nor a stored block nor a byte of the stream.
+ * Returns NULL if everything is right, or what is wrong. */
+static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *want, size_t size, size_t message, judge_stats *stats)
 {
 	static const uint16_t len_base[] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
 	static const uint8_t len_extra[] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
@@ -89,6 +92,10 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 	static judge_code fixed[2], own[2], pre; /* 0 for literals and lengths, 1 for offsets */
 	judge_stats s = { 0 };
 	size_t head = fmt == R_RAW ? 0 : fmt == R_ZLIB ? 2 : 10, tail = fmt == R_RAW ? 0 : fmt == R_ZLIB ? 4 : 8, at = 0;
+	size_t needed = 0; /* how many bits of the stream it takes to know everything up to `at` */
+#define JUDGE_MESSAGES(OUTPUT) /* before so many bytes come out */ \
+	if (message && at && at % message == 0 && place < (needed + 7) / 8 * 8) return "no flush behind a message"; \
+	if (message && at % message + (OUTPUT) > message) return "a message isn't complete without the next one"
 
 	if (n < head + tail) return "too short";
 	if (fmt == R_ZLIB && ((in[0] << 8 | in[1]) % 31 || (in[0] & 15) != 8 || in[0] >> 4 > 7 || in[1] & 32)) return "bad zlib header";
@@ -99,6 +106,7 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 
 	for (int last = 0; !last;) {
 		uint8_t len[320] = { 0 };
+		size_t place = judge_place(&b); /* where the next thing begins: this block, or later a symbol in it */
 		judge_refill(&b);
 		last = (int)judge_take(&b, 1);
 		unsigned type = judge_take(&b, 2);
@@ -110,6 +118,7 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 			b.at -= b.have / 8; b.have = 0; b.buf = 0;
 			if (b.at > b.n || k > b.n - b.at) return "ends too early";
 			if (k > size - at || memcmp(b.in + b.at, want + at, k)) return "wrong stored bytes";
+			if (k) { JUDGE_MESSAGES(k); needed = judge_place(&b) + k * 8; }
 			b.at += k; at += k; s.stored++;
 			continue;
 		}
@@ -141,19 +150,23 @@ static const char *judge(int fmt, const uint8_t *in, size_t n, const uint8_t *wa
 			judge_refill(&b);
 			int sym = judge_symbol(&b, &code[0]);
 			if (sym < 0 || sym > 285) return "bad symbol";
+			if (sym == 256) break;
 			if (sym < 256) {
 				if (at == size || want[at] != sym) return "wrong literal";
+				JUDGE_MESSAGES(1);
 				at++; s.literals++;
+				needed = place = judge_place(&b);
 				continue;
 			}
-			if (sym == 256) break;
 			unsigned l = len_base[sym - 257] + judge_take(&b, len_extra[sym - 257]);
 			if ((sym = judge_symbol(&b, &code[1])) < 0 || sym > 29) return "bad offset symbol";
 			unsigned extra = sym < 4 ? 0 : (unsigned)sym / 2 - 1;
 			unsigned d = (sym < 4 ? (unsigned)sym : (2u + (sym & 1)) << extra) + 1 + judge_take(&b, extra);
 			if (d > at || d > window) return "offset too far back";
 			if (l > size - at || memcmp(want + at, want + at - d, l)) return "wrong match";
+			JUDGE_MESSAGES(l);
 			at += l; s.matches++;
+			needed = place = judge_place(&b);
 		}
 		if (judge_ran_out(&b)) return "ends too early";
 	}

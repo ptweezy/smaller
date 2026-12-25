@@ -3,17 +3,8 @@
 #ifndef RNAME
 #define RNAME "zmash"
 #endif
-#ifdef NO_STREAMS /* an older version */
-typedef struct { zmash_compressor *c; int fmt; } cc;
-#else
 typedef struct { zmash_compressor *c; zmash_stream_compressor *s; int fmt, level; } cc;
-#endif
 typedef struct { zmash_decompressor *d; int fmt; } dc;
-#ifdef NO_STREAMS
-#define cs_run 0
-static void *c_new(int level, int fmt, size_t hint) { cc *c = malloc(sizeof *c); (void)hint; c->c = zmash_compressor_new(level); c->fmt = fmt; if (c->c) return c; free(c); return NULL; }
-static void c_free(void *p) { cc *c = p; zmash_compressor_free(c->c); free(c); }
-#else
 static void *c_new(int level, int fmt, size_t hint) { cc *c = calloc(1, sizeof *c); (void)hint; c->c = zmash_compressor_new(level); c->fmt = fmt; c->level = level; if (c->c) return c; free(c); return NULL; }
 static void c_free(void *p) { cc *c = p; zmash_compressor_free(c->c); zmash_stream_compressor_free(c->s); free(c); }
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
@@ -34,7 +25,6 @@ static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *o
 	} while (s != ZMASH_DONE);
 	return op;
 }
-#endif
 static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t cap) { cc *c = p; return zmash_compress(c->c, (zmash_format)c->fmt, in, n, out, cap); }
 static size_t c_once(int level, int fmt, const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
 	zmash_compressor *c = zmash_compressor_new(level); size_t r = c ? zmash_compress(c, (zmash_format)fmt, in, n, out, cap) : R_FAIL;

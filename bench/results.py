@@ -57,6 +57,10 @@ TESTS = {  # what they are called, and what one has to know about them
     "c-max-1024": ("the smallest output, pieces of 1 KB", "From all over the files of 1 MB."),
     "c-new": ("1 KB with a new compressor each time", "What it takes to make its context and to free it counts, too."),
     "cs-64k": ("in pieces of 64 KB", f"{PIECES} 64 KB."),
+    "cs-1k": (
+        "messages of 1 KB",
+        "The files of 1 MB, sent in parts of 1 KB. Behind each part is a flush, so that whoever gets it can use it at once.",
+    ),
     "c-stored": (
         "level 0",
         "It only stores the data, without compressing it. With small pieces, a call takes a few nanoseconds, and then it "
@@ -79,7 +83,7 @@ AREAS = {  # the rows of the summary: what they are called, and which tests they
     "Compression, 1 MB and more": ["c-whole", "c-full", "c-kinds"],
     "Compression, 64 bytes to 64 KB": [*(f"c-{s}" for s in run.SMALL), "c-new"],
     "Compression to the smallest output": ["c-max", "c-max-kinds", "c-max-1024"],
-    "Compression in pieces": ["cs-64k"],
+    "Compression in pieces": ["cs-64k", "cs-1k"],
     "Level 0, which only stores": ["c-stored"],
     "CRC-32 and Adler-32": ["k-0", "k-1"],
     "All of these on old x86 CPUs": ["d-plain", "c-plain", "kplain-0", "kplain-1"],
@@ -103,7 +107,7 @@ NOTHING, UNKNOWN = "not there yet", "not measured"
 INTRO = {
     "Decompression": "MB/s are 1,000,000 bytes of output per second.",
     "Compression": "MB/s are 1,000,000 bytes of input per second. In brackets is the level of the other library: always its "
-    "fastest one whose output is as small or smaller.",
+    "fastest one whose output isn't larger.",
     "Checksums": "MB/s are 1,000,000 bytes per second, for pieces of different sizes from all over a file of 1 MiB.",
     "Binary size": "What a library adds to a program, in KB of 1,000 bytes. A small static C program that only decompresses, only "
     "compresses, or does both gets larger by this much. What it can't reach is left out, but not the versions of the code for "
@@ -380,11 +384,11 @@ def small_sizes(data, us, rows):
 
 
 def decompression(data, us):
-    """How many times as fast as zlib they decompress pieces of all sizes, for each machine"""
+    """How many times as fast as zlib they decompress streams of zlib -6, from small to large ones, for each machine"""
     sizes = {f"d-{s}": s for s in run.SMALL} | {"d-whole": 1 << 20}
     panels = {}
     for name, size in sizes.items():
-        for m, row in compare(data.get(name, {}), us, lambda c: "all").get("all", {}).items():
+        for m, row in compare(data.get(name, {}), us, lambda c: c[2]).get("zlib-6", {}).items():
             if "zlib" in row.against:
                 lines = panels.setdefault(MACHINES[m], {who: [] for who in (us, *MAIN, BEST)})
                 times_zlib = row.against["zlib"][0]
@@ -412,7 +416,7 @@ def compression(data, us):
 
 
 PICTURES = (
-    ("Decompression", decompression, "How many times as fast as zlib each library is with the files of 1 MB and with pieces of them."),
+    ("Decompression", decompression, "How many times as fast as zlib each library decompresses what zlib -6 makes of the files of 1 MB, and of pieces of them."),
     ("Compression", compression, "All levels with the files of 1 MB: the farther up and to the right, the better."),
 )
 

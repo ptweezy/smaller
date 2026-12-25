@@ -195,7 +195,7 @@ static const char *wrong(const run *r, const piece *p, size_t size, uint64_t res
 		for (int i = 0; i < GUARD; i++) if (out[size + i] != 0xAA) return "it writes behind the end of the output";
 		return NULL;
 	}
-	const char *why = judge(fmt, out, result, p->data, size, NULL);
+	const char *why = judge(fmt, out, result, p->data, size, out_piece ? 0 : in_piece, NULL);
 	for (int i = 0; i < nchecks && !why; i++) {
 		if (!check[i].ctx) continue;
 		memset(back, 0x55, size);
@@ -353,7 +353,7 @@ static uint8_t *make_streams(const maker *m, piece *p, size_t np, size_t size)
 	}
 	for (size_t i = 0; i < np; i++) {
 		size_t k = m->folder ? cap : m->lib->c_run(ctx, p[i].data, size, streams + at, cap - at);
-		const char *why = k == R_FAIL ? "it reports an error" : judge(fmt, streams + at, k, p[i].data, size, NULL);
+		const char *why = k == R_FAIL ? "it reports an error" : judge(fmt, streams + at, k, p[i].data, size, 0, NULL);
 		if (why) {
 			fprintf(stderr, "bench: can't use the stream of %s %d, %s, size %zu, piece %zu: %s\n", m->name, m->level, file_name, size, i, why);
 			exit(1);
@@ -418,6 +418,7 @@ int main(int argc, char **argv)
 	if (strcmp(mode, "c") && strcmp(mode, "cs") && strcmp(mode, "d") && strcmp(mode, "ds") && strcmp(mode, "k")) die("no such mode:", mode);
 	compressing = *mode == 'c'; streaming = mode[1] == 's'; sums = *mode == 'k';
 	if (!out_piece && !compressing) die("only a compressor has flushes: -k", NULL);
+	if (write_to && *mode != 'd') die("the streams that -w writes are made for -m d", NULL);
 #ifdef __APPLE__
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* the fast cores */
 #endif
@@ -454,6 +455,7 @@ int main(int argc, char **argv)
 		uint8_t *data = read_file(argv[f], &file_size);
 		file_name = strrchr(argv[f], '/') ? strrchr(argv[f], '/') + 1 : argv[f];
 		out_cap = file_size + file_size / 4 + 65536;
+		if (!out_piece) out_cap += file_size / in_piece * 256; /* for each message, isa-l 0 has a header of 109 bytes */
 		out = get(out_cap); back = get(file_size);
 
 		for (int s = 0; s < nsizes; s++) {

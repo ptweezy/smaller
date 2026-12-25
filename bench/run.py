@@ -26,7 +26,7 @@ Behind that come the sizes or kinds of the inputs. In "new", every call gets a n
 in "plain", x86 CPUs pretend to have nothing newer than SSE2. That only works on some of them, and needs libraries built
 for all CPUs (build_libraries.sh with gcc and clang). "sizes" and "memory" are about the libraries themselves (sizes.py, memory.c).
 """
-import csv, fnmatch, getopt, os, re, shutil, subprocess, sys
+import csv, fnmatch, getopt, glob, os, re, shutil, subprocess, sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -100,6 +100,7 @@ def tests():
     t["c-max-1024"] = Test(f"-m c -s 1024 -B 32768 {check}", like="c-max")
     t["c-new"] = Test(f"-m c -n -s 1024 -B 524288 {check}", seconds=30, like="c-1024")
     t["cs-64k"] = Test(f"-m cs -k 65536,65536 {check}", parts=3)
+    t["cs-1k"] = Test(f"-m cs -k 1024,0 {check}", parts=3, like="cs-64k")
     t["c-stored"] = Test("-m c -s 64,4096,0 -B 1048576", seconds=5, rounds=50)
     t["d-plain"] = Test("-m d -s 64,1024,65536,0 -B 262144 -S zlib:6", seconds=20, like="d-1024", everybody=True, plain=True)
     t["c-plain"] = Test(f"-m c -s 65536 -B 262144 {check}", parts=2, like="c-65536", plain=True)
@@ -295,6 +296,8 @@ def time_them(machine, host, baseline, to, who, job):
     names = [f"{name}.{part}" for name, _, part in job]
     script = "; ".join(command(machine, name, test, part, who[name]) for name, test, part in job)
     what = f"{' '.join(names)}, ~{4 if 'sizes.1' in names else 1} min"
+    for path in [] if host else [p for n in names for p in glob.glob(f"{ROOT}/target/run/{n}.*")]:
+        os.remove(path)  # or the messages of an earlier run look like the reason if this one never starts
     ok, there = run(host, what, script, shared=job[0][0] in UNTIMED, fetch=[f"target/run/{n}.*" for n in names])
     for n in names:
         err = f"{there}/target/run/{n}.err"

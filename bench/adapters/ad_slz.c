@@ -11,13 +11,14 @@ static size_t c_once(int level, int fmt, const uint8_t *in, size_t n, uint8_t *o
 }
 static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t cap) { cc *c = p; return c_once(c->level, c->fmt, in, n, out, cap); }
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
-	cc *c = p; struct slz_stream s; size_t r = 0, i; (void)cap;
+	cc *c = p; struct slz_stream s; size_t r = 0, i;
 	slz_init(&s, c->level, fm[c->fmt]);
 	/* Messages: small ones have an encoder of their own, which looks back up to 2 KB into a ring */
 	uint8_t ring[oc ? 1 : slz_ring_size + 63]; size_t to_line = -(uintptr_t)ring & 63;
 	if (!oc && ic <= 2048) { s.ring = memset(ring + to_line, 0, (size_t)slz_ring_size); slz_set_content_type(&s, SLZ_CT_EVENT); }
 	for (i = 0; i < n; i += ic) {
-		size_t k = R_MIN(ic, n - i); r += (size_t)slz_encode(&s, out + r, in + i, (long)k, !oc || i + k < n);
+		size_t k = R_MIN(ic, n - i); if (cap - r < k + SLZ_MAX_OVERHEAD(k) + 32) return R_FAIL;
+		r += (size_t)slz_encode(&s, out + r, in + i, (long)k, !oc || i + k < n);
 		if (!oc) r += (size_t)slz_flush(&s, out + r);
 	}
 	return r + (size_t)slz_finish(&s, out + r);

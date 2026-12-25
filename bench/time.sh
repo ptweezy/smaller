@@ -18,16 +18,17 @@ PATH=$HOME/.cargo/bin:$PATH
 vs=$1 rv=$2; shift 2; l=
 for v in $vs; do
 	n=${v%%:*} f=; [[ $v == *:* ]] && f=${v#*:}; d=$R; [[ $n == *@* ]] && { d=$(cd "${n#*@}" && pwd) || exit 1; n=${n%%@*}; }
+	# Its own adapter knows what a version can do. It gets this benchmark's header, though.
+	own=$D/$n.own/adapters; mkdir -p "$own"; cp "$R/bench/library.h" "$own/.."; cp "$d/bench/adapters/ad_zmash.c" "$own/" || exit 1
 	if [ -n "${BUILT:-}" ]; then :
 	elif [[ $f == c:* ]]; then
 		IFS=: read -r _ cc cf <<<"$f"
-		locked -s "build $n, ~1 min" $cc -std=gnu11 -O3 -fPIC ${cf//+/ } -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/include" "$R/bench/adapters/ad_zmash.c" "$d"/src/*.c -o "$D/$n.$X" || exit 1
+		locked -s "build $n, ~1 min" $cc -std=gnu11 -O3 -fPIC ${cf//+/ } -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/include" "$own/ad_zmash.c" "$d"/src/*.c -o "$D/$n.$X" || exit 1
 	else
 		( cd "$d" && # Cargo takes a project's settings from where it is started
 			if [ -n "${RUSTFLAGS+set}" ]; then export RUSTFLAGS="$RUSTFLAGS ${f//+/ }" f=; fi; f=${f//+/"','"}
 			CARGO_TARGET_DIR="$D/$n" locked -s "build $n, ~1 min" cargo build -q --release -p zmash-capi --config "build.rustflags=[${f:+'$f'}]" ) || exit 1
-		f=; grep -q zmash_stream_compressor "$d/capi/include/zmash.h" || f=-DNO_STREAMS # an older version
-		cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME="\"$n\"" $f -I"$d/capi/include" "$R/bench/adapters/ad_zmash.c" "$D/$n/release/libzmash.a" -o "$D/$n.$X" || exit 1
+		cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/capi/include" "$own/ad_zmash.c" "$D/$n/release/libzmash.a" -o "$D/$n.$X" || exit 1
 	fi
 	l=$l,$D/$n.$X
 done
