@@ -50,7 +50,8 @@ b_isal() { rm -rf "$B/isal" && cp -r "$SRC/${1:-isa-l}" "$B/isal" && sed -i.orig
 b_zlibng() { cm zng "$SRC/zlib-ng" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DWITH_GTEST=OFF ${NAT:+-DWITH_NATIVE_INSTRUCTIONS=ON} && z zlib-ng "$B/zng" "$(ls "$B"/zng/libz-ng*.a | head -1)" -DUSE_ZNG -I"$SRC/zlib-ng"; }
 b_zlib() { cm zlib "$SRC/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF && z zlib "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" && z zlib-small "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" -DTUNE_SMALL; }
 b_cloudflare() { XF="-std=gnu11 -w" cm cf "$SRC/cloudflare" -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLES=OFF && z cloudflare "$B/cf" "$(ls "$B"/cf/libz*.a | head -1)" -I"$SRC/cloudflare"; }
-b_chromium() { local a=; [ "$ARCH" = x86_64 ] && grep -q avx512f /proc/cpuinfo && a=-DENABLE_SIMD_AVX512=ON; cm cr "$SRC/chromium" -DZLIB_BUILD_SHARED=OFF -DBUILD_SHARED_LIBS=OFF -DZLIB_BUILD_TESTING=OFF -DENABLE_SIMD_OPTIMIZATIONS=ON $a; [ -f "$B/cr/libz.a" ] && z chromium "$B/cr" "$(ls "$B"/cr/libz*.a | head -1)" -I"$SRC/chromium"; }
+# Its CMake file makes something for Windows from win32/zlib.def, which isn't in the repository.
+b_chromium() { local a="-DZLIB_DEF_WRITTEN=ON"; mkdir -p "$B/cr"; : >"$B/cr/zlib.def.cmakein"; [ "$ARCH" = x86_64 ] && grep -q avx512f /proc/cpuinfo && a="$a -DENABLE_SIMD_AVX512=ON"; cm cr "$SRC/chromium" -DZLIB_BUILD_SHARED=OFF -DBUILD_SHARED_LIBS=OFF -DZLIB_BUILD_TESTING=OFF -DENABLE_SIMD_OPTIMIZATIONS=ON $a; [ -f "$B/cr/libz.a" ] && z chromium "$B/cr" "$(ls "$B"/cr/libz*.a | head -1)" -I"$SRC/chromium"; }
 b_dougallj() {
 	local d=$SRC/dougallj
 	# its CMake file sets an -march that lacks dotprod on current Macs, so compile it directly there
