@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# setup.sh DIR [NAME...] - prepares benchmarks on a machine that has nothing yet:
+#   DIR/corpus      the test data (see corpus.py)
+#   DIR/libraries/src  the sources of other libraries, at the versions that the results are from
+#   DIR/libraries/out  what build_libraries.sh makes of them with gcc and clang, and the benchmark itself
+# NAMEs are those of build_libraries.sh. By default, only the fastest ones are built, which takes a minute or two.
+set -euo pipefail
+[ $# -ge 1 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 2; }
+mkdir -p "$1/corpus" "$1/libraries/src" "$1/libraries/out"; D=$(cd "$1" && pwd); shift; H=$(cd "$(dirname "$0")" && pwd); S=$D/libraries/src O=$D/libraries/out
+names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng}
+
+# name, folders, repository, commit
+sources='
+zlib           zlib           https://github.com/madler/zlib                     99623ef7097352da7993ba614161fd6a311e046e
+libdeflate     libdeflate     https://github.com/ebiggers/libdeflate             01c8a30f8263d01ba628f8a095a4e18b7895d5b9
+libdeflate488  libdeflate488  https://github.com/ebiggers/libdeflate             837f4660e8568fba8ee213b67627d23daa557962
+libdeflate501  libdeflate501  https://github.com/ebiggers/libdeflate             c1e6052572c0601e51510c8d6f24158055b84a0e
+isal           isa-l          https://github.com/intel/isa-l                     0ffa80654c81af2b03e9713b044a48ce6db292df
+zlibng         zlib-ng        https://github.com/zlib-ng/zlib-ng                 36f1c6299900b4268d95c62cd764e68f1d1b7810
+zlibrs         zlib-rs        https://github.com/trifectatechfoundation/zlib-rs  ead6f425b038de4a274cc51efafa9a968c5cc6cd
+cloudflare     cloudflare     https://github.com/cloudflare/zlib                 3944b7d59cf50aa144d8bba69809edea072161d4
+chromium       chromium       https://chromium.googlesource.com/chromium/src/third_party/zlib 2ca6c6d74020a2b02b80741c68843ff121490186
+dougallj       dougallj       https://github.com/dougallj/zlib-dougallj          35ab598c216c4a985c108d7b425bc8e24d87419b
+aocl           aocl           https://github.com/amd/aocl-compression            2629f887dc01950c006fb6faaca834ff36e6e0b5
+miniz          miniz          https://github.com/richgel999/miniz                347653fb1b4dec254f71cebe3b6ca40fdaeab458
+slz            libslz         https://github.com/wtarreau/libslz                 f7b592759e62a60b68d906a4935811e51972bf3e
+qpl            qpl            https://github.com/intel/qpl                       dc670af5511f0dbd84c2f32012f0664d6fcc6684
+zopfli         zopfli         https://github.com/google/zopfli                   9b5629e1d1e9890661902d5e0265de2e7359865b
+ect            ect            https://github.com/fhanau/Efficient-Compression-Tool 70cd6502af54022f3426fee6d5e78250eaf5b6ec
+zultra         zultra         https://github.com/emmanuel-marty/zultra           5490882fd561a8eae93c8004a46d11e641e46a0b
+wuffs          wuffs          https://github.com/google/wuffs                    f2828ab7f9c1df8ae4a0494ca623e69e0d99ef1e
+7z             7zip           https://github.com/ip7z/7zip                       d3296e39e1f1f92c7b41c0c3848e65640428d42d
+go             klauspost      https://github.com/klauspost/compress              ba49eb8291791805be9fc1f0a63f3fc9322e74f1
+rust           miniz_oxide    https://github.com/Frommi/miniz_oxide              760072554b0e80efc832a681e3affba1e652a030
+rust           zune-image     https://github.com/etemesi254/zune-image           4863e620f866ce297d0aee3f188b61b20efe6b99
+rust           fdeflate       https://github.com/image-rs/fdeflate               a13ea986916ce0a887893efab3ca85f739b32b55
+rust           simd-adler32   https://github.com/mcountryman/simd-adler32        d93164f98d7fe2daf883f2e1bec82778dd26199a
+rust           crc32fast      https://github.com/srijs/rust-crc32fast            3daff451e52e0375686349a10948ab83cfb35212
+rust           crc-fast       https://github.com/awesomized/crc-fast-rust        3a853cc7daf2cd47cc4466f198680cabdfb0b5fa
+'
+get() { # folder, repository, commit
+	[ "$(git -C "$S/$1" rev-parse HEAD 2>/dev/null)" = "$3" ] && return
+	rm -rf "${S:?}/$1"; git init -q "$S/$1"
+	git -C "$S/$1" fetch -q --depth 1 "$2" "$3" && git -C "$S/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+	if [ -f "$S/$1/.gitmodules" ]; then git -C "$S/$1" remote add origin "$2"; git -C "$S/$1" submodule -q update --init --recursive --depth 1; fi
+}
+
+python3 "$H/corpus.py" "$D/corpus" & corpus=$!
+while read -r name folder url commit; do [[ -n $name && " $names " == *" $name "* ]] && get "$folder" "$url" "$commit" & done <<<"$sources"
+# ISA-L and QPL need an assembler on x86.
+if [ -n "${CI:-}" ] && [ "$(uname -sm)" = "Linux x86_64" ] && ! command -v nasm >/dev/null; then sudo apt-get install -y -q nasm >/dev/null; fi
+wait $corpus; wait
+export NASM_DIR=${NASM_DIR:-$(dirname "$(command -v nasm || echo /usr/bin/nasm)")}
+[ "$(uname -s)" = Darwin ] && tags=clang || tags="gcc clang"
+cc -O2 -o "$O/bench" "$H/bench.c" -ldl
+for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done
