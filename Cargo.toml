@@ -18,6 +18,9 @@ std = []
 # Counters for examples/profile.rs, not for use
 prof = []
 
+[lints.clippy]
+precedence = "allow" # `a << 6 | b` is how all code for bits is written here
+
 [[example]]
 name = "profile"
 required-features = ["prof"]

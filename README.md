@@ -1,9 +1,34 @@
 # zmash
 
-A DEFLATE, zlib and gzip library in Rust, made for speed. Work in progress: see [the design](docs/design.md) for the plan and [the results](RESULTS.md) for where it stands.
+A DEFLATE, zlib and gzip library in Rust. The goal is to be faster than every other library, on every CPU and for every size of data, with smaller output, a smaller binary, and as little unsafe code as possible.
 
-- The library itself is `src/`. It needs Rust 1.100, has no dependencies, and works without the standard library.
-- `capi/` makes a small C library out of it: `cargo build --release -p zmash-capi`, with [this header](capi/include/zmash.h).
-- `bench/` compares it with [every other library](bench/README.md).
+**This is an early work in progress, and not ready for use.** What works today:
 
-Unsafe code is denied by default. The few modules that need some are listed in [src/lib.rs](src/lib.rs).
+| Part | State |
+|---|---|
+| Decompression | Works and is tested against zlib, but isn't fast yet |
+| Compression | Only stores the data, so the output isn't any smaller |
+| CRC-32 and Adler-32 | Work, but aren't fast yet |
+
+The fast versions are being written. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C and those experiments are in the Git history.
+
+## Using it
+
+```rust
+use zmash::{Compressor, Decompressor, Format};
+
+let compressed = Compressor::new(0).unwrap().compress_to_vec(Format::Gzip, b"hello");
+let mut out = [0; 5];
+Decompressor::new().decompress(Format::Gzip, &compressed, &mut out).unwrap();
+assert_eq!(&out, b"hello");
+```
+
+It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. It has no dependencies and works without the standard library. Unsafe code is denied by default, and the few modules that need some are listed in [src/lib.rs](src/lib.rs).
+
+- `cargo test` builds and tests it.
+- `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h).
+- `bench/` compares it with [other libraries](bench/README.md).
+
+## Licence
+
+None has been chosen yet. Until then, you can read the code, but you don't have permission to use it in your own projects.

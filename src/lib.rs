@@ -58,3 +58,8 @@ pub mod internals {
     #[cfg(feature = "prof")]
     pub use crate::prof::{Counters, take_counters, tick};
 }
+
+/// Tests the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
