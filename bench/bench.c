@@ -105,7 +105,9 @@ static const library *load(const char *path)
 	if (!h) { fprintf(stderr, "bench: skipped: %s\n", dlerror()); return NULL; }
 	*(void **)&f = dlsym(h, "library_get");
 	if (!f) die("no library_get in", path);
-	return f();
+	const library *l = f();
+	if (!l) fprintf(stderr, "bench: skipped: %s: nothing in it for this CPU\n", path);
+	return l;
 }
 
 /* Some AVX2 code returns with dirty upper halves; that must not slow down whoever comes next. */

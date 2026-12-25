@@ -48,6 +48,7 @@ lib=$out/gcc/zlib.$X modes=cs try cs -k 100,0 # messages with a flush behind eac
 for d in s1/mozilla s1/text n1/text silesia/text; do cat "$to"/data/{text,binary,text} >"$BENCH_DATA/corpus/$d"; done
 bench/run_baseline.sh "$out" "$BENCH_DATA/corpus" "$BENCH_DATA/results/here" | tee "$to/out"
 if grep -qv " exit 0 " "$to/out"; then echo "Not all could be timed:"; cat "$BENCH_DATA"/results/here/*.err | sort | uniq -c | sort -rn | head -30; exit 1; fi
+if CI=1 bench/compare.sh . >"$to/out" 2>&1 || ! grep -q "/libslz.*No such file\|/libslz.*no such file" "$to/out"; then echo "compare.sh should stop, and say what is missing:"; cat "$to/out"; exit 1; fi
 run() { bench/run.py -q -o "$to/zmash/results" here '[!s]*'; } # all but the sizes, which need everybody's source code
 run | grep -v skipped; run | grep "^Everything .*is there"
 cut -f 1 "$to/zmash/results/here/libraries.tsv" >"$to/out"; [ "$(sort -u "$to/out" | xargs)" = "zlib zmash" ]; [ "$(grep -c zmash "$to/out")" = 1 ]
@@ -58,6 +59,6 @@ sed -n 's/^Not measured: //p' "$page" | tr ';' '\n' >"$to/out"; no -vE "old x86 
 
 # This version beside the last one that it has in common with the main branch, whose interface can be older
 old=$(git merge-base HEAD origin/main 2>/dev/null) || old=.
-bench/compare.sh "$old" 0 >"$to/out" || { cat "$to/out"; exit 1; }
+CI= bench/compare.sh "$old" 0 >"$to/out" || { cat "$to/out"; exit 1; }
 sed -n '/^== All tests/,$p' "$to/out" | tee "$to/all"; [ "$(sed -n '/ new .* old /,$p' "$to/all" | wc -l)" -ge 10 ]
 echo "All scripts work together."

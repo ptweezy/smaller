@@ -16,7 +16,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | Script | What it does |
 |---|---|
 | `time.sh` | builds variants of this library and times them beside others |
-| `compare.sh OLD [LEVELS]` | times this version beside an older one and a few other libraries, in the most important tests |
+| `compare.sh OLD [LEVELS]` | times this version beside an older one and a few other libraries, in the most important tests. At the end, it names the libraries that couldn't take part |
 | `run_baseline.sh OUT CORPUS RESULTS [PARTS]` | runs the full set of tests for all other libraries, which takes hours |
 | `run.py MACHINE [TESTS]` | times this library beside the best others of each test |
 | `sizes.py SRC OUT [NAMES]` | measures what each library adds to a program in C or Rust |
