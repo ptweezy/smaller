@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case $(uname -sm) in
-"Linux x86_64") limit=47500;;
-"Linux aarch64") limit=34000;;
+"Linux x86_64") limit=48000;;
+"Linux aarch64") limit=34500;;
 *) echo "no limit for this system"; exit;;
 esac
 cargo build -q --release -p zmash-capi

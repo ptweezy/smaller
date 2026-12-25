@@ -9,18 +9,25 @@ use crate::common::no_unrolling;
 
 pub(crate) type Table = [u64; ENTRIES];
 
-/// The entry for a codeword in the highest bits, with room for some extra bits
-#[inline(always)]
-pub(crate) fn entry(word: u64, len: u32, extra: u32) -> u64 {
-    word >> (extra & 63) | (len + extra) as u64
+/// Makes room for the extra bits that symbols have, two symbols at a time.
+pub(crate) fn add_extra(entries: &mut [u64], extra: &[u8]) {
+    for (entries, extra) in entries.as_chunks_mut::<2>().0.iter_mut().zip(extra.as_chunks::<2>().0) {
+        no_unrolling();
+        for (entry, &extra) in entries.iter_mut().zip(extra) {
+            *entry = (*entry & !63) >> (extra & 63) | (*entry & 63) + extra as u64;
+        }
+    }
 }
 
 /// Fills in the entries for a block's symbols.
-pub(crate) fn fill(table: &mut Table, litlen: &mut Code, offset: &mut Code, rows: &[u16; ROWS]) {
-    table[OFFSETS..OFFSETS + COLUMNS].fill(0);
-    litlen.write_entries(table, 0, &EXTRA[..OFFSETS]);
-    offset.write_entries(table, OFFSETS, &EXTRA[OFFSETS..PRECODE]);
-    fill_rows(table, rows, offset.last_symbol() / 4 + 1);
+pub(crate) fn fill(table: &mut Table, litlen: &Code, offset: &Code, rows: &[u16; ROWS]) {
+    litlen.write_entries(table);
+    offset.write_entries(table);
+    let end = offset.parts().last().map_or(0, |part| part[1] as usize - OFFSETS);
+    // The first 8 lengths have no extra bits.
+    add_extra(&mut table[LENGTHS + 7..OFFSETS + end.next_multiple_of(2)], &EXTRA[LENGTHS + 7..]);
+    table[NOTHING] = 0;
+    fill_rows(table, rows, end.div_ceil(4));
 }
 
 for_all_cpus! {
@@ -47,7 +54,7 @@ fn fill_rows(table: &mut Table, rows: &[u16; ROWS], groups: usize) -> () {
             no_unrolling();
             for i in 0..4 {
                 // The length comes first, so it gets moved down by the bits of the offset.
-                row[i] = (length >> 32) * (factors[i] & 0xffff_ffff) + offsets[i] + (length & 63);
+                row[i] = ((length >> 32) * (factors[i] & 0xffff_ffff)).wrapping_add(offsets[i]).wrapping_add(length & 63);
             }
         }
     }

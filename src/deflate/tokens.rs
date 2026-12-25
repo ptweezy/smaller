@@ -24,8 +24,8 @@ pub(crate) const LENGTHS: usize = EOB + 1;
 pub(crate) const OFFSETS: usize = NUM_LITLEN;
 /// An entry with no bits: a column that no offset has
 pub(crate) const NOTHING: usize = OFFSETS + 2;
-/// A bit for each of the other columns, which are symbols
-pub(super) const OFFSET_HOLES: u32 = !(1 << (NOTHING - OFFSETS));
+/// A bit for each of the others, in the 64 symbols that end with them
+pub(crate) const OFFSET_COLUMNS: u64 = !0 << (OFFSETS % 64) & !(1 << (NOTHING % 64));
 /// Matches of 3 to 34 bytes: a row for each length, with the columns of the offsets
 pub(crate) const MATCHES: usize = SYMBOLS;
 pub(crate) const ROWS: usize = 32;

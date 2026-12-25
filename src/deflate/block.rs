@@ -10,8 +10,8 @@ use super::counts::Counts;
 use super::header::Header;
 use super::simd::Batch;
 use super::table;
-use super::tables::STATIC_LENGTHS;
-use super::tokens::{List, Maker, OFFSET_HOLES};
+use super::tables::SYMBOLS;
+use super::tokens::{List, Maker, NOTHING, OFFSET_COLUMNS, OFFSETS};
 use super::write::write;
 use crate::common::*;
 
@@ -74,9 +74,10 @@ impl Scratch {
     /// Makes the codes and the header, and returns the size of the block without the 3 bits at its start and extra bits.
     #[inline(never)]
     fn make_codes(&mut self, smooth: [u32; 2]) -> u64 {
-        let (litlens, offsets) = self.counts.symbols.as_chunks().0.split_at(NUM_LITLEN / 32);
-        self.litlen.make(litlens, MAX_CODELEN as u32, !0, smooth[0])
-            + self.offset.make(offsets, MAX_CODELEN as u32, OFFSET_HOLES, smooth[1])
+        let (counts, limit) = (&self.counts.symbols, MAX_CODELEN as u32);
+        // The last 32 symbols are the columns of offsets.
+        self.litlen.make(counts, 0..SYMBOLS / 64, !0 >> 32, limit, smooth[0])
+            + self.offset.make(counts, OFFSETS / 64..SYMBOLS / 64, OFFSET_COLUMNS, limit, smooth[1])
             + self.header.make(&self.litlen, &self.offset)
     }
 }
@@ -162,8 +163,9 @@ impl<'a> Stream<'a> {
         if dynamic < fixed {
             header.write(table, &mut self.out, spare);
         } else {
-            litlen.set_lengths(&STATIC_LENGTHS[..NUM_LITLEN]);
-            offset.set_lengths(&STATIC_LENGTHS[NUM_LITLEN..]);
+            litlen.set(&[[0, 144, 8, 0], [144, 256, 9, 0], [256, 280, 7, 0], [280, 288, 8, 0]]);
+            let [first, nothing, end] = [OFFSETS, NOTHING, SYMBOLS].map(|symbol| symbol as u16);
+            offset.set(&[[first, nothing, 5, 0], [nothing + 1, end, 5, 0]]);
         }
         table::fill(table, litlen, offset, &counts.rows);
         let mut maker = Maker::new(input, from, matches);

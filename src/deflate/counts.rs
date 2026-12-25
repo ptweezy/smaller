@@ -12,7 +12,8 @@ const TABLES: usize = 3;
 
 zeroable! {
     pub(crate) struct Counts {
-        pub(crate) symbols: [u32; SYMBOLS],
+        /// The last 8 are always 0: [`Code::make`](super::codes::Code::make) reads 8 at a time.
+        pub(crate) symbols: [u32; SYMBOLS + 8],
         /// Not 0 for each row of matches in the table that is needed
         pub(crate) rows: [u16; ROWS],
         /// For each entry of the table: how many of a list's tokens it has. A list is too short to make them overflow.
@@ -84,7 +85,7 @@ impl Counts {
             }
         }
         for entries in &self.entries[..tables] {
-            add_all(&mut self.symbols, entries);
+            add_all(&mut self.symbols[..SYMBOLS], entries);
             let (rows, columns) = add_up(entries[MATCHES..].as_chunks().0.first_chunk().unwrap());
             add_all(&mut self.symbols[OFFSETS..], &columns);
             for (len, sum) in rows.into_iter().enumerate() {
@@ -97,7 +98,6 @@ impl Counts {
 
     /// The number of all extra bits, and the size of all codewords in a static block, for as many symbols
     pub(crate) fn sizes(&self, litlens: u32, offsets: u32) -> (u64, u64) {
-        let sum = |symbols: &[u32]| symbols.iter().sum::<u32>() as u64;
         // Static codewords of literals and lengths have 8 bits, except for those of 9 and 7. The others have 5.
         let (longer, shorter) = (sum(&self.symbols[144..256]), sum(&self.symbols[256..280]));
         let extra = extra_bits(&self.symbols[LENGTHS + 8..], &EXTRA[LENGTHS + 8..]);
@@ -113,6 +113,11 @@ fn add_all(to: &mut [u32], counts: &[u16]) {
             all[i] += counts[i] as u32;
         }
     }
+}
+
+#[inline(never)]
+fn sum(counts: &[u32]) -> u64 {
+    counts.iter().sum::<u32>() as u64
 }
 
 #[inline(never)]
