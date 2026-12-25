@@ -49,8 +49,13 @@ type Run = [u16; 8];
 
 /// Shares are put into classes: 16 steps for each power of two.
 const STEPS: usize = 16;
-/// Whether all CPUs of this kind have vectors of 16 bytes
-const VECTORS: bool = cfg!(any(target_feature = "sse2", target_feature = "neon"));
+/// Whether the compiler makes vectors out of a loop that works with floats. It doesn't for 32-bit ARM, whose vectors don't
+/// follow the standard for floats in every detail.
+const VECTORS: bool = cfg!(any(
+    target_feature = "sse2",
+    target_feature = "simd128",
+    all(target_feature = "neon", not(target_arch = "arm"))
+));
 /// What [`log`] returns for 1
 const ONE: u16 = 127 * STEPS as u16;
 
