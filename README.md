@@ -41,4 +41,6 @@ It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or
 
 ## Licence
 
-None has been chosen yet. Until then, you can read the code, but you don't have permission to use it in your own projects.
+You can use it under the [Apache License, Version 2.0](LICENSE-APACHE), or under the [MIT licence](LICENSE-MIT), whichever you prefer.
+
+Unless you explicitly state otherwise, any contribution that you intentionally submit for inclusion in this library, as defined in the Apache-2.0 licence, is licensed under both of them, without any additional terms or conditions.
