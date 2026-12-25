@@ -43,6 +43,10 @@ pub(crate) fn unlikely(b: bool) -> bool {
 /// In a loop, this keeps the compiler from unrolling it and from working on several rounds at once, which takes a lot of
 /// room, for something that doesn't run often. It makes the compiler believe that memory changes here, but that costs
 /// nothing where values are in registers or in arrays.
+///
+/// If the compiler knows that a loop has only a few rounds, it can still write all of them down, even 16 of a short loop.
+/// Sometimes it is enough for that if it knows the largest number, for example from the length of an array. Slices that come
+/// out of `black_box` hide both.
 #[inline(always)]
 pub(crate) fn no_unrolling() {
     core::hint::black_box(());
