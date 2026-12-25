@@ -58,7 +58,10 @@ pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 /// SIMD vectors, which can be loaded from and stored to arrays of the same size at any address
 macro_rules! vectors {
     ($features:literal: $($load:ident $store:ident $v:ty;)*) => {$(
@@ -78,7 +81,7 @@ macro_rules! vectors {
         }
     )*};
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod vectors {
     use super::Plain;
     use core::arch::x86_64::*;
@@ -86,12 +89,15 @@ mod vectors {
     vectors! { "avx": load256 store256 __m256i; }
     vectors! { "avx512f": load512 store512 __m512i; }
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod vectors {
     use super::Plain;
     use core::arch::aarch64::*;
     vectors! { "neon": load128 store128 uint8x16_t; load256 store256 uint8x16x2_t; load128_32 store128_32 uint32x4_t; load128_16 store128_16 uint16x8_t; }
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 #[allow(unused_imports)]
 pub(crate) use vectors::*;

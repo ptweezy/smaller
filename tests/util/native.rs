@@ -258,10 +258,12 @@ impl Zlib {
         out
     }
 
+    #[allow(clippy::unnecessary_cast)] // c_ulong has 32 bits on Windows
     pub fn crc32(&self, crc: u32, data: &[u8]) -> u32 {
         // SAFETY: a pointer and its size. (For a null pointer, zlib would return the initial value.)
         unsafe { (self.crc32)(crc as c_ulong, data.as_ptr(), data.len().try_into().unwrap()) as u32 }
     }
+    #[allow(clippy::unnecessary_cast)] // c_ulong has 32 bits on Windows
     pub fn adler32(&self, adler: u32, data: &[u8]) -> u32 {
         // SAFETY: as above
         unsafe { (self.adler32)(adler as c_ulong, data.as_ptr(), data.len().try_into().unwrap()) as u32 }

@@ -9,13 +9,15 @@
 //! simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt"; pub(crate) fn sum(a: &[u8; 32]) -> u32 { ... } }
 //! let s = if let Some(cpu) = Avx2::get() { sum(cpu, a) } else { ... };
 //! ```
+//!
+//! There are targets for these CPUs that forbid SIMD registers, such as those for the kernels of operating systems. They count
+//! as other CPUs here: they get the plain code. Code for SIMD instructions needs these conditions, or it doesn't build there:
+//! `all(target_arch = "x86_64", target_feature = "sse2")` and `all(target_arch = "aarch64", target_feature = "neon")`.
 #![allow(dead_code)]
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
 /// Detection has run.
 const READY: u32 = 1;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod features {
     /// BMI1, BMI2, LZCNT, POPCNT
     pub const BMI2: u32 = 1 << 1;
@@ -28,7 +30,7 @@ mod features {
     /// AVX-512 F, BW, DQ, VL, VBMI, VBMI2, VNNI, and `VPCLMUL`: Ice Lake, Zen 4 and later
     pub const AVX512: u32 = 1 << 5;
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod features {
     pub const CRC32: u32 = 1 << 1;
     pub const PMULL: u32 = 1 << 2;
@@ -36,11 +38,14 @@ mod features {
     pub const SHA3: u32 = 1 << 3;
     pub const DOTPROD: u32 = 1 << 4;
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 pub(crate) use features::*;
 
 /// The features that the code may be compiled with anyway
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const ALWAYS: u32 = {
     let bmi2 = cfg!(all(
         target_feature = "bmi1",
@@ -63,15 +68,18 @@ const ALWAYS: u32 = {
         ));
     BMI2 * bmi2 as u32 | AVX2 * avx2 as u32 | PCLMUL * pclmul as u32 | VPCLMUL * vpclmul as u32 | AVX512 * avx512 as u32
 };
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 const ALWAYS: u32 = CRC32 * cfg!(target_feature = "crc") as u32
     | PMULL * cfg!(target_feature = "aes") as u32
     | SHA3 * cfg!(target_feature = "sha3") as u32
     | DOTPROD * cfg!(target_feature = "dotprod") as u32;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
 const ALWAYS: u32 = 0;
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
 fn detect() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count as id, _xgetbv};
     #[target_feature(enable = "xsave")]
@@ -99,7 +107,7 @@ fn detect() -> u32 {
     let avx512 = vpclmul && zmm && all(b7, &[16, 17, 30, 31]) && all(c7, &[1, 6, 11]);
     BMI2 * bmi2 as u32 | AVX2 * avx2 as u32 | PCLMUL * pclmul as u32 | VPCLMUL * vpclmul as u32 | AVX512 * avx512 as u32
 }
-#[cfg(all(target_arch = "aarch64", feature = "std"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "std", not(miri)))]
 fn detect() -> u32 {
     use std::arch::is_aarch64_feature_detected as is;
     CRC32 * is!("crc") as u32
@@ -107,27 +115,134 @@ fn detect() -> u32 {
         | SHA3 * is!("sha3") as u32
         | DOTPROD * is!("dotprod") as u32
 }
-#[cfg(not(any(all(target_arch = "x86_64", not(miri)), all(target_arch = "aarch64", feature = "std"))))]
+/// The same without Rust's standard library: C functions of the operating system know it.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", feature = "libc", not(any(feature = "std", miri))))]
+fn detect() -> u32 {
+    const ALL: u32 = CRC32 | PMULL | SHA3 | DOTPROD;
+    if ALWAYS & ALL == ALL {
+        return ALL;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        use core::ffi::c_ulong;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn hwcap() -> c_ulong {
+            // SAFETY: that's its type in C.
+            unsafe extern "C" {
+                safe fn getauxval(kind: c_ulong) -> c_ulong;
+            }
+            getauxval(16)
+        }
+        #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+        fn hwcap() -> c_ulong {
+            use core::ffi::{c_int, c_void};
+            // SAFETY: that's its type in C.
+            unsafe extern "C" {
+                fn elf_aux_info(kind: c_int, to: *mut c_void, size: c_int) -> c_int;
+            }
+            let mut v: c_ulong = 0;
+            // SAFETY: it writes a number of this size, or nothing.
+            unsafe { elf_aux_info(25, (&raw mut v).cast(), size_of::<c_ulong>() as c_int) };
+            v
+        }
+        let hwcap = hwcap();
+        let bit = |n: u32| (hwcap >> n) as u32 & 1;
+        CRC32 * bit(7) | PMULL * bit(4) | SHA3 * bit(17) | DOTPROD * bit(20)
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: that's its type in C.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            safe fn IsProcessorFeaturePresent(feature: u32) -> i32;
+        }
+        let is = |n| (IsProcessorFeaturePresent(n) != 0) as u32;
+        CRC32 * is(31) | PMULL * is(30) | SHA3 * is(64) | DOTPROD * is(43)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use core::ffi::{CStr, c_char, c_int, c_void};
+        // SAFETY: that's its type in C.
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                to: *mut c_void,
+                size: *mut usize,
+                new: *const c_void,
+                new_size: usize,
+            ) -> c_int;
+        }
+        let is = |name: &CStr| {
+            let (mut v, mut size) = (0 as c_int, size_of::<c_int>());
+            // SAFETY: it writes at most as many bytes as it is told, to `v`, and their number to `size`.
+            let r = unsafe { sysctlbyname(name.as_ptr(), (&raw mut v).cast(), &raw mut size, core::ptr::null(), 0) };
+            (r == 0 && v != 0) as u32
+        };
+        CRC32 * is(c"hw.optional.armv8_crc32")
+            | PMULL * is(c"hw.optional.arm.FEAT_PMULL")
+            | SHA3 * is(c"hw.optional.arm.FEAT_SHA3")
+            | DOTPROD * is(c"hw.optional.arm.FEAT_DotProd")
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        windows,
+        target_vendor = "apple"
+    )))]
+    0
+}
+#[cfg(any(miri, all(target_arch = "aarch64", target_feature = "neon", not(any(feature = "std", feature = "libc")))))]
 fn detect() -> u32 {
     0
 }
 
-static FEATURES: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+mod found {
+    use super::{ALWAYS, READY, detect};
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-#[cold]
-#[inline(never)]
-fn detect_now() -> u32 {
-    let f = detect() | ALWAYS | READY;
-    FEATURES.store(f, Relaxed);
-    f
-}
+    static FEATURES: AtomicU32 = AtomicU32::new(0);
 
-/// All features as a bit mask
-#[inline(always)]
-pub fn cpu_features() -> u32 {
-    let f = FEATURES.load(Relaxed);
-    if f != 0 { f } else { detect_now() }
+    #[cold]
+    #[inline(never)]
+    fn detect_now() -> u32 {
+        let f = detect() | ALWAYS | READY;
+        FEATURES.store(f, Relaxed);
+        f
+    }
+
+    /// All features as a bit mask
+    #[inline(always)]
+    pub fn cpu_features() -> u32 {
+        let f = FEATURES.load(Relaxed);
+        if f != 0 { f } else { detect_now() }
+    }
+
+    /// Pretends that the CPU only has those of its features that are also in `mask` (0 = plain code, !0 = everything).
+    /// Features that the crate was compiled for can't be taken away.
+    pub fn limit_cpu_features(mask: u32) {
+        FEATURES.store((detect() & mask) | ALWAYS | READY, Relaxed);
+    }
 }
+/// There's nothing to find out about other CPUs, and some of them don't even have atomic numbers.
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+mod found {
+    /// None of the features that this library knows
+    pub fn cpu_features() -> u32 {
+        super::READY
+    }
+    /// Does nothing here.
+    pub fn limit_cpu_features(_mask: u32) {}
+}
+pub use found::*;
 
 /// Whether the CPU has all of these features
 #[inline(always)]
@@ -135,13 +250,7 @@ pub(crate) fn has(f: u32) -> bool {
     ALWAYS & f == f || cpu_features() & f == f
 }
 
-/// Pretends that the CPU only has those of its features that are also in `mask` (0 = plain code, !0 = everything).
-/// Features that the crate was compiled for can't be taken away.
-pub fn limit_cpu_features(mask: u32) {
-    FEATURES.store((detect() & mask) | ALWAYS | READY, Relaxed);
-}
-
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! cpu_types {
     ($($(#[$doc:meta])* $name:ident = $flag:ident;)*) => {$(
         $(#[$doc])*
@@ -155,7 +264,7 @@ macro_rules! cpu_types {
         }
     )*};
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 cpu_types! {
     /// Proof that the CPU has the features of [`AVX2`]
     Avx2 = AVX2;
@@ -180,4 +289,19 @@ macro_rules! simd_fn {
             unsafe { inner $(::<$($c),*>)? ($($a),*) }
         }
     };
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon", any(feature = "std", feature = "libc"), not(miri)))]
+mod tests {
+    use super::*;
+    use std::arch::is_aarch64_feature_detected as is;
+
+    #[test]
+    fn finds_the_same_as_std() {
+        let want = CRC32 * is!("crc") as u32
+            | PMULL * is!("pmull") as u32
+            | SHA3 * is!("sha3") as u32
+            | DOTPROD * is!("dotprod") as u32;
+        assert_eq!(detect() | ALWAYS, want | ALWAYS);
+    }
 }

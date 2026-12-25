@@ -14,8 +14,10 @@ publish = false
 
 [features]
 default = ["std"]
-# Finds the features of ARM CPUs at run time (without it, only those that the target always has are used).
+# Finds the features of ARM CPUs at run time. Without it, or the next one, only those that the target always has are used.
 std = []
+# Does the same without Rust's standard library, with functions of the operating system's C library. The C interface uses this.
+libc = []
 # Counters for examples/profile.rs, not for use
 prof = []
 

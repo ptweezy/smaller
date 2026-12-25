@@ -14,9 +14,8 @@ test = false
 doc = false
 
 [features]
-# Without Rust's standard library, which would make the library several times larger. It then finds the features of ARM
-# CPUs only on systems where those are part of the target, like macOS.
 default = []
 
 [dependencies]
-zmash_rs = { package = "zmash", path = "..", default-features = false }
+# Without Rust's standard library, which would make this one several times larger
+zmash_rs = { package = "zmash", path = "..", default-features = false, features = ["libc"] }
