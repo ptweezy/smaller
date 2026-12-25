@@ -20,10 +20,10 @@ def write(path, lines):
         csv.writer(f, delimiter="\t", lineterminator="\n").writerows(lines)
 
 
-def page(folder, tests):
+def page(folder, tests, levels="1,9"):
     os.makedirs(f"{folder}/x", exist_ok=True)
     write(f"{folder}/x/machine.txt", [["Architecture: x86_64"], ["Model name: Test CPU"]])
-    write(f"{folder}/x/libraries.tsv", [["zmash", "1.0", "1,9", "raw", "c d"], ["libdeflate", "2.0", "1,2", "raw", "c d"]])
+    write(f"{folder}/x/libraries.tsv", [["zmash", "1.0", levels, "raw", "c d"], ["libdeflate", "2.0", "1,2", "raw", "c d"]])
     for name, lines in tests.items():
         write(f"{folder}/x/{name}.1.tsv", lines)
     return results.document("zmash", folder, folder)
@@ -45,13 +45,34 @@ packing = [
     line("zlib", 400, 2.499, "c", 1),  # as good as the same size
     line("miniz", 100, 2.3, "c", 1),
 ]
+nothing = float("inf")  # what a library is up against whose output is always larger
+assert results.together([0.5]) == results.spread([0.5]) == results.together([0.5, 0.5]) == "**0.50 loss**"
+assert results.together([0.6, 0.5]) == "**0.50 to 0.60 loss**"
+assert results.together([2.0, 0.5]) == "**1 loss**, 1 win: 0.50 to 2.00, mean 1.00"
+assert results.spread([0.6, 0.5]) == "**2 losses**: 0.50 to 0.60, mean 0.55"
+assert results.spread([0.501, 0.502]) == "**2 losses**: 0.50"
+assert results.together([nothing, nothing]) == results.spread([nothing]) == "win: none as small"
+assert results.together([nothing, 1.5]) == "2 wins: 1.50, or none as small"
+
 with tempfile.TemporaryDirectory() as folder:
+    # What nobody has timed yet is something else than what isn't there yet, such as checksums in page()
+    expect(
+        page(folder, {"d-256": unpacking}),
+        "\nNot there yet: Decompression in pieces; Compression in pieces; CRC-32 and Adler-32.\n",
+        "; Compression, level 0; Decompression, old x86 CPUs; Compression, old x86 CPUs; Binary size; Memory.\n",
+        f"## Compression\n\n{results.INTRO['Compression']}\n\nNot measured.\n",
+        f"## Checksums\n\n{results.INTRO['Checksums']}\n\nNot there yet.\n",
+    )
+    os.remove(f"{folder}/x/d-256.1.tsv")
+
     expect(
         page(folder, {"d-1024": unpacking, "c-1024": packing}),
-        "there are **2 losses**: 0.50 to 0.75, mean 0.61.",
+        "beside the best of all others: **2 losses**: 0.50 to 0.75, mean 0.61.",
         "| 1 KB | Test CPU | 100 | 2.00 win | **0.50 loss** | 0.98 tie | **0.50 loss** (isa-l) |",
+        "| 1 | 2.500 | 1.50 win (-2) | win: none as small | **0.75 loss** (-1) | **0.75 loss** (zlib -1) |",
         "| 1 | 2.500 | 300 | 1.50 win (-2) | win: none as small | **0.75 loss** (-1) | **0.75 loss** (zlib -1) |",
         "| libdeflate -2 | 2.600 | 200 | **loss: none as small** |",
+        "| Decompression, 1 KB | 2.00 win | **0.50 loss** | 0.98 tie | **0.50 loss** |\n| Compression, 1 KB | 1.50 win | win: none as small |",
         "| Decompression, 1 KB | **0.50 loss** |\n| Compression, 1 KB | **0.75 loss** (level 1); beats 0 of 4 |",
         "Not measured: Decompression, files of 1 MB;",
     )
@@ -63,9 +84,19 @@ with tempfile.TemporaryDirectory() as folder:
     unpacking[1] = line("libdeflate", 0, time="FAILED")
     expect(
         page(folder, {"d-1024": unpacking}),
-        "there are **1 loss**: 0.75.",
+        "beside the best of all others: **0.75 loss**.",
         "**zmash was wrong here:**\n\n- Test CPU, mode d, raw, a stream of zlib -6, a, size 1024\n",
         "have no number there: libdeflate (1 time).",
+    )
+
+    # Nobody wins alone, and a library without a compressor can't win where one is needed
+    sizes = [["own", "zmash", 20000, "-", 9000, "-"]]
+    expect(page(folder, {"sizes": sizes}), "KB added to a C program that decompresses, x86-64 | 9.0 | - | - | - |  | not measured |")
+    sizes += [["own", "zlib", 60000, 30000, 15000, 40000], ["own", "miniz", 30000, 16000, 8000, 24000]]
+    expect(
+        page(folder, {"sizes": sizes}, "0"),
+        "KB of code and data in all, x86-64 | 20.0 | - | - | 60.0 | miniz 30.0 | not there yet |",
+        "KB added to a C program that decompresses, x86-64 | 9.0 | - | - | 15.0 | miniz 8.0 | **loss** to miniz |",
     )
 
     # Who is the best with only one of the files has to be there, too

@@ -15,6 +15,7 @@ skipped: the same command goes on where an interrupted one stopped. results.py m
   -f       run parts again that have a result
   -q       for a quick look: only a third of the time for each test
   -k       keep what the last run on this machine has built, because nothing has changed since then
+  -j N     have N jobs in the queue at the same time instead of one. That is faster where many others wait, too
   -l       only show the parts, and who takes part
 
 BENCH_DATA is the folder that setup.sh has made, by default ~/bench-data. With a HOST, everything happens there, in a copy
@@ -27,6 +28,7 @@ for all CPUs (build_libraries.sh with gcc and clang). "sizes" and "memory" are a
 """
 import csv, fnmatch, getopt, os, re, shutil, subprocess, sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = re.sub(f"^{re.escape(os.path.expanduser('~'))}(?=/)", "~", os.environ.get("BENCH_DATA", "~/bench-data"))  # also on other hosts
@@ -80,12 +82,14 @@ def tests():
     t["d-made"] = Test(f"-m d -S {made}", like="d-whole")
     for f in "zlib", "gzip":
         t[f"d-{f}"] = Test(f"-m d -f {f} -s 64,1024,65536,0 -B 524288 -S zlib:6", seconds=15, rounds=50, like="d-1024")
-    t["d-new"] = Test("-m d -n -s 64,1024,65536 -B 262144 -S zlib:6", seconds=15, rounds=50, like="d-1024", everybody=True)
+    t["d-new"] = Test("-m d -n -s 64,1024,65536 -B 524288 -S zlib:6", seconds=20, rounds=50, like="d-1024", everybody=True)
     t["ds-64k"] = Test("-m ds -k 65536,65536 -S zlib:6", seconds=5, rounds=50)
     t["ds-4k"] = Test("-m ds -k 4096,4096 -S zlib:6", seconds=5, rounds=50)
     t["k"] = Test("-m k -s 1,8,16,31,64,100,256,1000,4096,65536,0 -B 262144", "s1/mozilla", seconds=5, rounds=100)
     check = "-V libdeflate,zlib,isa-l"
-    for s, room, parts in zip(SMALL, [1 << 17] * 4 + [1 << 19, 1 << 20], [2, 1, 1, 1, 3, 6]):
+    # CPUs remember a part of the data from round to round. With 256 KB of small pieces instead of 1 MB, that makes
+    # libdeflate -1 9% faster on an M4, and zlib -1 not at all.
+    for s, room, parts in zip(SMALL, [1 << 18] * 2 + [1 << 20] * 4, [2, 1, 2, 2, 3, 6]):
         t[f"c-{s}"] = Test(f"-m c -s {s} -B {room} {check}", parts=parts)
     t["c-whole"] = Test(f"-m c {check}", parts=6)
     t["c-kinds"] = Test(f"-m c {check}", KINDS, parts=7)
@@ -93,7 +97,7 @@ def tests():
     t["c-max"] = Test(f"-m c {check}", parts=6)
     t["c-max-kinds"] = Test(f"-m c {check}", KINDS, parts=10, like="c-max")
     t["c-max-1024"] = Test(f"-m c -s 1024 -B 32768 {check}", like="c-max")
-    t["c-new"] = Test(f"-m c -n -s 1024 -B 32768 {check}", seconds=20, like="c-1024")
+    t["c-new"] = Test(f"-m c -n -s 1024 -B 524288 {check}", seconds=30, like="c-1024")
     t["cs-64k"] = Test(f"-m cs -k 65536,65536 {check}", parts=3)
     t["c-stored"] = Test("-m c -s 64,4096,0 -B 1048576", seconds=5, rounds=50)
     t["d-plain"] = Test("-m d -s 64,1024,65536,0 -B 262144 -S zlib:6", seconds=20, like="d-1024", everybody=True, plain=True)
@@ -187,8 +191,8 @@ def usual(new, old):
 
 
 # What the commands below use: the data and the builds of the other libraries, preferably those for exactly this CPU
-SHELL = f"""set -e; export PATH=$HOME/.cargo/bin:$PATH; D={DATA}; O=$D/libraries/out
-if [ $(uname) = Darwin ]; then X=dylib G=clang C=clang PIN=; else X=so G=gcc C=clang PIN='taskset -c 2'; fi
+SHELL = f"""set -eo pipefail; export PATH=$HOME/.cargo/bin:$PATH; D={DATA}; O=$D/libraries/out
+if [ $(uname) = Darwin ]; then X=dylib G=clang C=clang PIN=; else X=so G=gcc C=clang PIN="taskset -c ${{CPU:-2}}"; fi
 if [ -d $O/${{C}}n ]; then G=${{G}}n C=${{C}}n; fi
 """
 
@@ -213,6 +217,7 @@ def command(machine, name, test, part, chosen):
     for i, w in enumerate(words):
         if words[i - 1] == "-S":
             makers = [m.split(":") for m in w.split(",")]
+            makers = [m for m in makers if m[1:] or os.path.isdir(os.path.expanduser(f"{DATA}/corpus/{m[0]}"))]  # not everybody has all
             words[i] = ",".join(f"{path_of(machine, m[0], 'c')}:{m[1]}" if m[1:] else f"$D/corpus/{m[0]}" for m in makers)
         elif words[i - 1] == "-V":
             words[i] = ",".join(path_of(machine, v, "c") for v in w.split(","))
@@ -227,16 +232,22 @@ def command(machine, name, test, part, chosen):
     )
 
 
+RUN = f"{os.path.basename(ROOT)}-run"
+built = RUN  # the folder on the other host that has the build
+
+
 def run(host, what, script, shared=False, copy=False, fetch=()):
     """Runs a script under the machine's lock, in this checkout or in its copy on another host. Returns whether it worked,
     and the folder where the files to fetch are now."""
     script = SHELL + script
-    label = f"{os.path.basename(ROOT)}-run: {what}"
+    label = f"{RUN}: {what}"
     if not host:
         lock = os.path.expanduser("~/bin/bench-lock")
         turn = [lock, "run", *["-s"] * shared, f"{os.uname().nodename.split('.')[0]}/{label}"] if os.path.exists(lock) else []
         return subprocess.run([*turn, "bash", "-c", script], cwd=ROOT).returncode == 0, ROOT
     job, to = os.path.expanduser("~/bin/bench-job"), f"{ROOT}/target/run/{host}"
+    if not copy:  # with several jobs in the queue, only one can be in the folder with the build
+        script = f'B=$(cd ~/bench-work/{built}; pwd); [ "$PWD" = "$B" ] || rsync -a --delete --exclude=.bench-job "$B/" ./\n{script}'
     start = [job, "start", host, *["-s"] * shared, *["--copy", ROOT] * copy, label, "--", script]
     id = subprocess.run(start, cwd=ROOT, stdout=subprocess.PIPE, text=True).stdout.strip()
     if not id:
@@ -245,7 +256,6 @@ def run(host, what, script, shared=False, copy=False, fetch=()):
     done = subprocess.run([job, "wait", id, "-n", "20"], stdout=subprocess.PIPE, text=True)
     if done.returncode:
         print(done.stdout)
-    shutil.rmtree(to, ignore_errors=True)
     subprocess.run([job, "fetch", id, *fetch, "--to", to], stdout=subprocess.DEVNULL)
     return done.returncode == 0, f"{to}/{id}"
 
@@ -253,7 +263,7 @@ def run(host, what, script, shared=False, copy=False, fetch=()):
 BUILD = """
 TAG=gcc; [ $X = so ] || TAG=clang
 bash bench/build_libraries.sh $D/libraries/src target/run $TAG zmash; cp target/run/$TAG/zmash.$X target/run/
-libraries=$(ls $O/{$G,$C}/*.$X | grep -v -e libkp -e zmash | sort -u | paste -s -d , -)
+libraries=$(for f in $O/{$G,$C}/*.$X; do case ${f##*/} in (libkp.* | zmash* | '*'*) ;; (*) echo $f;; esac; done | sort -u | paste -s -d , -)
 target/run/bench -i -R target/run/zmash.$X,$libraries >target/run/libraries.tsv
 bash bench/machine.sh >target/run/machine.txt
 """
@@ -279,8 +289,30 @@ bash bench/build_libraries.sh $D/libraries/src target/run clang isal shapes
         subprocess.run(["rsync", "-a", *only, made, f"{host}:{DATA.removeprefix('~/')}/corpus/"], check=True)
 
 
+def time_them(machine, host, baseline, to, who, job):
+    """Runs a job, which is a list of tests, and puts the results into the folder `to`. Returns whether it worked."""
+    names = [f"{name}.{part}" for name, _, part in job]
+    script = "; ".join(command(machine, name, test, part, who[name]) for name, test, part in job)
+    what = f"{' '.join(names)}, ~{4 if 'sizes.1' in names else 1} min"
+    ok, there = run(host, what, script, shared=job[0][0] in UNTIMED, fetch=[f"target/run/{n}.*" for n in names])
+    for n in names:
+        err = f"{there}/target/run/{n}.err"
+        old = f"{baseline}/{LIKE.get(machine, machine)}/{n.rsplit('.', 1)[0]}.tsv"
+        speed = usual(read(f"{there}/target/run/{n}.tsv"), read(old)) if ok and os.path.exists(old) and machine not in LIKE else None
+        print(n, "is done" if ok else "has failed", f"(speed of the others, compared with the baseline: {speed:.2f})" if speed else "", flush=True)
+        if os.path.exists(err):
+            with open(err) as f:
+                messages = sorted({line.rstrip()[:200] for line in f if line[:5] != "ok   "})
+            print(*(m + "\n" for m in messages[:12]), sep="", end="", flush=True)
+        if ok:
+            shutil.move(f"{there}/target/run/{n}.tsv", f"{to}/{n}.tsv")
+    if host:
+        shutil.rmtree(there, ignore_errors=True)
+    return ok
+
+
 def commit():
-    of = ["--", "src", "capi", "Cargo.toml"]
+    of = ["--", "src", "capi", "Cargo.toml", ".cargo"]
     if subprocess.run(["git", "diff", "--quiet", "HEAD", *of], cwd=ROOT).returncode:
         sys.exit("The library has changes that aren't committed. Commit them, or say with -o where the results go.")
     return subprocess.run(["git", "log", "-1", "--format=%h", *of], cwd=ROOT, stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -309,7 +341,7 @@ def library_can(name, folder, library="zmash"):
 
 def main():
     try:
-        options, args = getopt.gnu_getopt(sys.argv[1:], "o:b:fqkl")
+        options, args = getopt.gnu_getopt(sys.argv[1:], "o:b:fqkj:l")
     except getopt.GetoptError as e:
         sys.exit(f"{e}\n\n{__doc__}")
     options = dict(options)
@@ -328,7 +360,7 @@ def main():
             test.seconds /= 1 if name in UNTIMED else 3
     todo = [
         (name, test, part)
-        for name, test in all_tests.items() if any(fnmatch.fnmatch(name, p) for p in patterns) and not (name in UNTIMED and machine in SAME_SIZES)
+        for name, test in all_tests.items() if any(fnmatch.fnmatch(name, p) for p in patterns) and not (name in UNTIMED and machine in SAME_SIZES and name not in patterns)
         for part in range(1, test.parts + 1) if "-f" in options or not os.path.exists(f"{to}/{name}.{part}.tsv")
     ]  # fmt: skip
     who = {name: libraries(machine, name, test, baseline) for name, test, _ in todo}
@@ -347,12 +379,18 @@ def main():
         os.makedirs(to, exist_ok=True)
         for f in "libraries.tsv", "machine.txt":
             shutil.copy(f"{there}/target/run/{f}", to)
+        if host:
+            global built
+            built = os.path.basename(there).rsplit(".", 1)[0]
+            shutil.rmtree(there, ignore_errors=True)
     elif not os.path.exists(f"{to}/machine.txt"):
         sys.exit("There is no build to keep")
     for can, who_cannot in (library_can, "The library can't do these yet:"), (machine_can, "This machine can't do these:"):
         if missing := dict.fromkeys(t[0] for t in todo if not can(t[0], to)):
             print(who_cannot, *missing)
             todo = [t for t in todo if t[0] not in missing]
+    if not todo:
+        return print("Everything else is there:", to)
     if any("made/" in test.options for _, test, _ in todo):
         make_streams(machine, host)
 
@@ -362,24 +400,9 @@ def main():
             jobs.append(job := [])
         job.append(t)
 
-    failed = 0
-    for job in jobs:
-        names = [f"{name}.{part}" for name, _, part in job]
-        script = "; ".join(command(machine, name, test, part, who[name]) for name, test, part in job)
-        what = f"{' '.join(names)}, ~{4 if 'sizes.1' in names else 1} min"
-        ok, there = run(host, what, script, shared=job[0][0] in UNTIMED, fetch=[f"target/run/{n}.*" for n in names])
-        failed += not ok
-        for n in names:
-            err = f"{there}/target/run/{n}.err"
-            old = f"{baseline}/{LIKE.get(machine, machine)}/{n.rsplit('.', 1)[0]}.tsv"
-            speed = usual(read(f"{there}/target/run/{n}.tsv"), read(old)) if ok and os.path.exists(old) and machine not in LIKE else None
-            print(n, "is done" if ok else "has failed", f"(speed of the others, compared with the baseline: {speed:.2f})" if speed else "", flush=True)
-            if os.path.exists(err):
-                with open(err) as f:
-                    print("".join(line for line in sorted(set(f)) if line[:5] != "ok   ")[:1000], end="", flush=True)
-            if ok:
-                shutil.move(f"{there}/target/run/{n}.tsv", f"{to}/{n}.tsv")
-    sys.exit(failed > 0)
+    with ThreadPoolExecutor(int(options.get("-j", 1))) as pool:
+        ok = [*pool.map(lambda job: time_them(machine, host, baseline, to, who, job), jobs)]
+    sys.exit(not all(ok))
 
 
 if __name__ == "__main__":

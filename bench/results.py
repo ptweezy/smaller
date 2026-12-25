@@ -16,7 +16,7 @@ MACHINES = {"pc": "Zen 5", "tc": "Alder Lake", "mini": "Apple M4", "air": "Apple
 MAIN = {"libdeflate": "libdeflate", "isa-l": "ISA-L", "zlib": "zlib"}  # the most similar ones have columns of their own
 BEST = "the best other"
 BY_FILE = "d-whole", "d-made", "c-whole", "c-kinds", "c-full"  # tests with a table that has every file in it
-FEW = 6  # tables with more rows than this only show the best other one, and are complete in a fold
+FEW = 6  # tables with more rows than this have all machines in one line, and each for itself in a fold
 WIN = 1.03  # less can come from where the linker happens to put a loop
 SAME = 1.001  # up to 0.1% more output still counts as the same size
 WHOLE = 1 << 30  # stands for the size of a whole file
@@ -133,7 +133,7 @@ def outcome(x):
 
 
 def verdict(x):
-    return "win" if x == float("inf") else f"**{times(x)} loss**" if outcome(x) == "loss" else f"{times(x)} {outcome(x)}"
+    return "win: none as small" if x == float("inf") else f"**{times(x)} loss**" if outcome(x) == "loss" else f"{times(x)} {outcome(x)}"
 
 
 def mean(factors):
@@ -144,14 +144,27 @@ def mean(factors):
 
 def spread(factors):
     """Many comparisons in a few words"""
+    if len(set(factors)) == 1:
+        return verdict(factors[0])
     many = {"loss": "losses", "tie": "ties", "win": "wins"}
     counts = [(o, sum(outcome(f) == o for f in factors)) for o in many]
     words = [f"{n} {o if n == 1 else many[o]}" for o, n in counts if n]
     if counts[0][1]:
         words[0] = f"**{words[0]}**"
-    finite = [f for f in factors if f != float("inf")]
-    range = f"{times(min(finite))} to {times(max(finite))}, mean {times(mean(finite))}" if len(finite) > 1 else "".join(map(times, finite))
-    return f"{', '.join(words)}: {range}{', or ' * (0 < len(finite) < len(factors))}{'none as small' * (len(finite) < len(factors))}"
+    finite = sorted(f for f in factors if f != float("inf"))
+    ends = list(dict.fromkeys(times(f) for f in (finite[:1] + finite[-1:])))
+    text = f"{', '.join(words)}: {' to '.join(ends)}" + f", mean {times(mean(finite))}" * (len(ends) > 1)
+    return text + ", or none as small" * (len(finite) < len(factors))
+
+
+def together(factors):
+    """The same comparison on several machines, in as few words as possible"""
+    kinds = {outcome(f) for f in factors}
+    low, high = times(min(factors)), times(max(factors))
+    if len(kinds) > 1 or float("inf") in factors:
+        return spread(factors)
+    text = f"{low}{f' to {high}' * (low != high)} {kinds.pop()}"
+    return f"**{text}**" if "loss" in text else text
 
 
 def size_text(size):
@@ -217,10 +230,8 @@ class Row:
         if who not in self.against:
             return "-"
         factor, (lib, q) = self.against[who]
-        if factor == float("inf"):
-            return "win: none as small"
         name = f"{lib if who == BEST else ''}{f' -{q}' * level}".strip()
-        return verdict(factor) + f" ({name})" * bool(name)
+        return verdict(factor) + f" ({name})" * (bool(name) and factor != float("inf"))
 
 
 def compare(data, us, group, level=0):
@@ -298,19 +309,24 @@ def beside_all(kind, rows):
     return table([kind, "CPU", "MB/s", *MAIN.values(), BEST], lines)
 
 
-def beside_best(kind, rows, machines):
-    """A smaller one, with a line for each row and columns for the machines. It only has the best of all others."""
-    lines = [[name_of(kind, row), *(rows[row][m].cell(BEST) if m in rows[row] else "-" for m in machines)] for row in in_order(kind, rows)]
-    return table([kind, *(MACHINES[m] for m in machines)], lines)
+def beside_each(by, level=False):
+    """The cells of a row with all machines in it: beside each library of MAIN, and beside the best of all others"""
+    cells = []
+    for who in [*MAIN, BEST]:
+        against = [row.against[who] for row in by.values() if who in row.against]
+        names = {f"{lib if who == BEST else ''}{f' -{q}' * level}".strip() for factor, (lib, q) in against if factor != float("inf")} - {""}
+        cells.append(together([factor for factor, _ in against]) + f" ({' or '.join(sorted(names))})" * (0 < len(names) < 3) if against else "-")
+    return cells
 
 
 def speeds(name, data, us, rows):
     """All tables of a test without levels"""
     kind = rows_of(name)[0]
-    if len(rows) <= FEW:
+    if len(rows) <= FEW or len(data) == 1:
         text = beside_all(kind, rows) + "\n"
     else:
-        text = beside_best(kind, rows, data) + "\n" + fold(f"With libdeflate, ISA-L and zlib, and in MB/s", beside_all(kind, rows))
+        lines = [[name_of(kind, row), *beside_each(rows[row])] for row in in_order(kind, rows)]
+        text = table([kind, *MAIN.values(), BEST], lines) + "\n" + fold("Each CPU for itself, and MB/s", beside_all(kind, rows))
     if name in BY_FILE:
         text += fold("File by file", beside_all("File", compare(data, us, lambda c: c[0])))
     return text
@@ -318,11 +334,8 @@ def speeds(name, data, us, rows):
 
 def levels(name, data, us, rows):
     """All tables of a test with levels"""
-    lines = []
-    for level, by in rows.items():
-        cells = (by[m].cell(BEST, True) if m in by else "-" for m in data)
-        lines.append([level, f"{next(iter(by.values())).ratio:.3f}", *cells])
-    text = table(["Level", "ratio", *(MACHINES[m] for m in data)], lines) + "\n"
+    lines = [[level, f"{next(iter(by.values())).ratio:.3f}", *beside_each(by, True)] for level, by in rows.items()]
+    text = table(["Level", "ratio", *MAIN.values(), BEST], lines) + "\n"
 
     for m, d in data.items():
         mine = {level: by[m] for level, by in rows.items() if m in by}
@@ -362,22 +375,33 @@ def small_sizes(data, us, rows):
 # ---- Summaries
 
 
-def areas(rows, can):
-    """The table on top. The worst results come first, and what has none comes last."""
+def factors_of(names, rows):
+    """All numbers of these tests: beside each library of MAIN, and beside the best of all others"""
+    measured = [row for n in names for by in rows.get(n, {}).values() for row in by.values()]
+    return [[row.against[who][0] for row in measured if who in row.against] for who in [*MAIN, BEST]]
+
+
+def areas(rows):
+    """The table on top, with the worst results first"""
     lines = []
     for title, names in AREAS.items():
-        measured = [row for n in names for by in rows.get(n, {}).values() for row in by.values()]
-        if not measured:
-            what = UNKNOWN if any(can(n) for n in names) else NOTHING
-            lines.append((float("inf"), [title, *[what] * (len(MAIN) + 1)]))
-            continue
-        factors = [[row.against[who][0] for row in measured if who in row.against] for who in [*MAIN, BEST]]
-        lines.append((min(factors[-1]), [title, *(spread(f) if f else "-" for f in factors)]))
+        factors = factors_of(names, rows)
+        if factors[-1]:
+            lines.append((min(factors[-1]), [title, *(spread(f) if f else "-" for f in factors)]))
     return [line for _, line in sorted(lines, key=lambda x: x[0])]
 
 
-def test_by_test(machines, data, us, rows):
-    """All tests on all machines, beside the best of all others"""
+def test_by_test(data, rows):
+    """All tests, with all machines in one line"""
+    lines = []
+    for name in data:
+        factors = factors_of([name], rows)
+        lines.append((mean(factors[-1]), [title_of(name), *(spread(f) if f else "-" for f in factors)]))
+    return [line for _, line in sorted(lines, key=lambda x: x[0])]
+
+
+def by_cpu(machines, data, us, rows):
+    """All tests on each machine, beside the best of all others"""
     lines = []
     for name, by in data.items():
         cells = {}
@@ -412,7 +436,7 @@ def smallest(data, us):
         show = lambda lib: f"{best[lib][0]:.3f} (-{best[lib][1]})" if lib in best else "-"
         others = ", ".join(f"{lib} {show(lib)}" for lib in [lib for lib in order if lib not in MAIN][:2])
         lines.append([f"Best compression ratio, {what}", f"{mine[0]:.3f} (-{mine[1]})", *map(show, MAIN), others, word])
-    return lines or [["Best compression ratio", NOTHING, *["-"] * (len(MAIN) + 1), ""]]
+    return lines
 
 
 def binary_sizes(folder, us, complete):
@@ -438,11 +462,12 @@ def binary_sizes(folder, us, complete):
         for column, what in ((0, "KB of code and data in all"), (2, "KB added to a C program that decompresses"), (3, "KB added to one that also compresses")):
             size = {lib: v[column] for lib, v in libs.items() if v[column]}
             show = lambda lib: f"{size[lib] / 1000:.1f}" if lib in size else "-"
-            smaller = [MAIN[lib] for lib in MAIN if us in size and lib in size and size[lib] < size[us]]
-            word = f"**loss** to {listed(smaller)}" if smaller else "win" if us in size and (complete or column == 2) else NOTHING
+            smaller = [MAIN.get(lib, lib) for lib in sorted(size, key=size.get) if size[lib] < size.get(us, 0)]
+            done = "win" if len(size) > 1 else UNKNOWN
+            word = f"**loss** to {listed(smaller)}" if smaller else done if us in size and (complete or column == 2) else NOTHING
             others = ", ".join(f"{lib} {show(lib)}" for lib in sorted((lib for lib in size if lib not in [us, *MAIN]), key=size.get)[:2])
             short.append([f"{what}, {cpu}", *map(show, [us, *MAIN]), others, word])
-    return text, short or [["KB of code and data", UNKNOWN, *["-"] * (len(MAIN) + 1), ""]]
+    return text, short
 
 
 def by_level(needs):
@@ -523,8 +548,8 @@ def method(us, about, data, failed, low, high):
     took_part = sorted({lib for by in data.values() for d in by.values() for lib, _ in d if lib != us}, key=str.lower)
     versions = [[lib, *(a[2].get(lib, "-") for a in about.values())] for lib in [us, *took_part]]
     text = f"""{table(["", "CPU", "compilers"], [[MACHINES[m], a[0], ", ".join(a[1])] for m, a in about.items()])}
-- Every library is a shared object with the same small interface. `bench/bench.c` calls them in turns, in another order in each round, and the best time of {low} to {high} rounds counts. Everything runs on one core, and no other test or build runs at the same time.
-- The others are compiled for exactly the CPU that they run on (`-march=native`), by gcc or clang, whichever makes them faster. {us} is compiled the way that others would get it. Only for the tests of plain code, the others are compiled for all CPUs, too.
+- Every library is a shared object with the same small interface. `bench/bench.c` calls them in turns, in another order in each round, and the best time of {low}{f" to {high}" * (high > low)} rounds counts. Everything runs on one core, and no other test or build runs at the same time.
+- The others are compiled for exactly the CPU that they run on (`-march=native`), by gcc or clang, whichever makes them faster. {us} is the C library that everybody gets from `cargo build --release -p {us}-capi`, for any CPU. Only for the tests of plain code, the others are compiled for all CPUs, too.
 - libdeflate+488 and libdeflate+501 are libdeflate with a pull request that it doesn't have yet: #488 is a faster decoder, and #501 a faster level 1.
 - Every output is checked before anything is timed, by a strict decoder in the benchmark, and compressed data also by libdeflate, zlib and ISA-L.
 - Not all libraries take part everywhere. `bench/run.py` picks the best ones for each test and machine from an earlier run with all of them (`bench/run_baseline.sh`).
@@ -545,16 +570,18 @@ def document(us, folder, sources):
     about = {m: machine_info(f"{folder}/{m}") for m in machines}
     for m in machines:
         MACHINES.setdefault(m, about[m][0])
+    able = lambda name: any(run.library_can(name, f"{folder}/{m}", us) for m in machines)
     can_on = lambda name, m: run.library_can(name, f"{folder}/{m}", us) and run.machine_can(name, f"{folder}/{m}")
-    can = lambda name: any(can_on(name, m) for m in machines)
 
     data, rows, missing = {}, {}, []
     for name in [n for names in AREAS.values() for n in names]:
         d = {m: d for m in machines if (d := load(f"{folder}/{m}", name)) and any(k[0] == us for k in d)}
         if d:
             data[name], rows[name] = d, comparisons(name, d, us)
-        if left := [MACHINES[m] for m in machines if m not in d and can_on(name, m)]:
+        left = [MACHINES[m] for m in machines if m not in d and can_on(name, m)]
+        if left or not d and able(name):
             missing.append(title_of(name) + f" ({', '.join(left)})" * bool(d))
+    absent = [title for title, names in AREAS.items() if not any(map(able, names))]
 
     sections = {"Decompression": "", "Compression": "", "Checksums": ""}
     small = small_sizes(data, us, rows)
@@ -568,32 +595,34 @@ def document(us, folder, sources):
     has_all_levels = max(run.levels_and_modes(f"{folder}/{machines[0]}", us)[0], default=0) >= 9
     sections["Binary size"], sizes = binary_sizes(folder, us, has_all_levels)
     sections["Memory"] = memory(folder, us)
-    sections["Unsafe code"], code = unsafe_code(sources, us, can("c-whole"))
+    sections["Unsafe code"], code = unsafe_code(sources, us, able("c-whole"))
+    missing += [title for title in ("Binary size", "Memory") if not sections[title]]
 
     failed, low, high = look_through(folder, machines)
     wrong = failed.pop(us, [])
-    everything = [row.factor() for r in rows.values() for by in r.values() for row in by.values()]
     text = f"""# Results
 
 How {us} does beside the best other libraries: speed, output size, binary size and unsafe code. `bench/results.py` writes this page from raw numbers, here those of version {os.path.basename(folder)}, on {datetime.date.today()}. [How they were measured](#how-this-was-measured) is at the end.
 
 ## Summary
 
-The numbers say how many times as fast {us} is as another library that does the same work: 2.00 is twice as fast, and 0.50 is half as fast. More than {WIN} is a win, and less than {1 / WIN:.2f} a loss. For compression, the other library takes part with its fastest level whose output isn't larger. Each cell sums up the results of all machines ({", ".join(MACHINES[m] for m in machines)}), with their geometric mean. Beside the best of all others, there are {spread(everything)}.
+The numbers say how many times as fast {us} is as another library that does the same work: 2.00 is twice as fast, and 0.50 is half as fast. More than {WIN} is a win, and less than {1 / WIN:.2f} a loss. For compression, the other library takes part with its fastest level whose output isn't larger. Each cell sums up the results of all machines ({", ".join(MACHINES[m] for m in machines)}), with their geometric mean. Everything together, beside the best of all others: {spread(factors_of(rows, rows)[-1])}.
 
-{table(["Speed beside", *MAIN.values(), BEST], areas(rows, can))}
+{table(["Speed beside", *MAIN.values(), BEST], areas(rows))}
 {table(["", us, *MAIN.values(), "the best others", ""], smallest(data, us) + sizes + code)}
 """
     if wrong:
         text += f"**{us} was wrong here:**\n\n" + "".join(f"- {f}\n" for f in wrong) + "\n"
-    if missing:
-        text += f"Not measured: {'; '.join(missing)}.\n\n"
-    words = f"{us} beside the best of all others, as the geometric mean of a test's results."
-    if can("c-whole"):
+    for what, names in (NOTHING, absent), (UNKNOWN, missing):
+        text += f"{what.capitalize()}: {'; '.join(names)}.\n\n" * bool(names)
+    words = "Each machine for itself, beside the best of all others: the geometric mean of a test's results."
+    if able("c-whole"):
         words += f" For compression, it is the level that does worst, and how many of the best levels of all other libraries are slower than a level of {us} that makes the same or a smaller size."
-    text += f"## Test by test\n\n{words}\n\n{table(['', *(MACHINES[m] for m in machines)], test_by_test(machines, data, us, rows))}\n"
+    text += f"## Test by test\n\nEach line sums up a test on all machines, as in the summary.\n\n{table(['Test', *MAIN.values(), BEST], test_by_test(data, rows))}\n"
+    text += f"{words}\n\n{table(['Test', *(MACHINES[m] for m in machines)], by_cpu(machines, data, us, rows))}\n"
+    test = {"Decompression": "d-whole", "Compression": "c-whole", "Checksums": "k"}
     for title, body in sections.items():
-        why = UNKNOWN if title in ("Binary size", "Memory") else NOTHING
+        why = NOTHING if title in test and not able(test[title]) else UNKNOWN
         text += f"## {title}\n\n{INTRO[title]}\n\n{body or f'{why.capitalize()}.' + chr(10)}\n"
     return text + "## How this was measured\n\n" + method(us, about, data, failed, low, high)
 

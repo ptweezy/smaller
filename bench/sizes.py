@@ -74,14 +74,19 @@ def rust_programs(source, out, crates, data):
     for old, new in ("Cargo.toml.in", "Cargo.toml"), ("src/main.rs", "src/main.rs"):
         with open(f"{HERE}/sizes-rs/{old}") as f:
             text = f.read().replace("@SRC@", os.path.abspath(source)).replace("@ROOT@", os.path.dirname(HERE))
+        # Cargo wants to see all libraries, also those that aren't used. So the ones that aren't there have to go.
+        text = re.sub(r'.* path = "(.*?)".*\n', lambda m: m[0] if os.path.isdir(m[1]) else "", text)
         with open(f"{project}/{new}", "w") as f:
             f.write(text)
     # The Rust libraries of build_libraries.sh have loaded what these need. Nothing else gets loaded from the network here.
     build = ["cargo", "build", "-q", "--release", "--offline", "--target-dir", f"{project}/target", "--features"]
+    # With RUSTFLAGS, Cargo ignores the compiler settings of this checkout (.cargo), which other people's programs don't get either.
+    usual = {**os.environ, "RUSTFLAGS": ""}
     for name in crates:
         for k, features in enumerate(["", f"{name},c", f"{name},d", f"{name},c,d"]):
-            if subprocess.run([*build, features], cwd=project).returncode:
-                print(f"FAIL rust {name}", file=sys.stderr)
+            done = subprocess.run([*build, features], cwd=project, env=usual, stderr=subprocess.PIPE, text=True)
+            if done.returncode:  # otherwise there are only warnings about other people's code
+                print(f"FAIL rust {name}\n{done.stderr}", file=sys.stderr)
                 break
             shutil.copy(f"{project}/target/release/size", f"{project}/{name}.{k}")
         else:

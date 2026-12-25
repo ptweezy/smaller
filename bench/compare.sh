@@ -11,9 +11,12 @@ from=$1 levels=${2:-}; [ -d "$from" ] && from=$(cd "$from" && pwd)
 cd "$(dirname "$0")/.."
 data=${BENCH_DATA:-~/bench-data}; export OUT=$data/libraries/out
 if [ "$(uname)" = Darwin ]; then G=clang; else G=gcc; fi
-to=$PWD/target/compare; rm -rf "$to"; mkdir -p "$to/old"
+to=$PWD/target/compare; rm -rf "$to"; mkdir -p "$to"
 if [ -d "$from" ]; then versions="new old@$from"
-else git archive "$(git rev-parse --verify "$from^{commit}")" | tar -x -C "$to/old"; versions="new old@$to/old"; fi
+else # it can't be in a folder of this checkout, or Cargo builds it with the settings of this one, too
+	old=$(mktemp -d); trap 'rm -rf "$old"' EXIT
+	git archive "$(git rev-parse --verify "$from^{commit}")" | tar -x -C "$old"; versions="new old@$old"
+fi
 BUILD_ONLY=1 bench/time.sh "$versions" ""
 
 t() { # NAME WHAT BENCH_ARGS...

@@ -13,7 +13,7 @@ OS=$(uname -s); ARCH=$(uname -m); J=${J:-4}
 NASM=$(PATH="${NASM_DIR:-/nonexistent}:$PATH" command -v nasm) || NASM=${NASM_DIR:-}
 [ -f "$NASM" ] && NASM_DIR=$(dirname "$NASM")
 case $TAG in clang*) CC=clang CXX=clang++;; *) CC=gcc CXX=g++;; esac
-NAT=; case $TAG in *n) [ "$TAG" = clang ] || NAT=-march=native;; esac
+NAT=; case $TAG in gccn | clangn) NAT=-march=native;; esac
 [ "$OS" = Darwin ] && { CC=clang; CXX=clang++; [ -n "$NAT" ] && NAT=-mcpu=native; }
 OPT= RUSTOPT=; case $TAG in *-O?) OPT="-${TAG##*-} -ffunction-sections -fdata-sections -DNDEBUG" RUSTOPT=-Copt-level=${TAG##*-O};; esac
 F="${OPT:--O3} -fPIC $NAT"

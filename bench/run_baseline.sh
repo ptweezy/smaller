@@ -29,10 +29,10 @@ p_qpl()   { for s in 64 256 1024 4096 0; do run c-qpl-$s 1 -m c -r 5 -s $s -B 13
 p_whole()  { run c-whole 3 -m c -r 3 $FASTL -V "$VER" -R "$CF" -- $S1; }
 p_max()    { run c-max 6 -m c -r 1 -L libdeflate=9,10,11,12 -L zlib-ng=9 -L isa-l=3 -L zlib=9 -L zopfli=5,15 -L ect=2,3,5,9 -V "$VER" -R "$CS" -- $S1; }
 p_kinds()  { run c-kinds 4 -m c -r 3 -L zlib=1,6 -L aocl=1,6 -L miniz=1 -L miniz_oxide=1 -L klauspost=1,5 -L zlib-ng=1,3,6,9 -L cloudflare=1,6 -L chromium=1,6 -L dougallj=6 -L zlib-rs=1,6 -L fdeflate=1,4 -L zlib-small=1 -V "$VER" -R "$CF" -- $N1; }
-ST=$(have $G/zlib):6,$(have $G/libdeflate):12,$(have $G/isal):1,$(have $G/libdeflate):1
-p_d()      { run d-whole 2 -m d -r 9 -S "$ST" -R "$DF" -- $S1; run d-kinds 2 -m d -r 7 -S "$(have $G/zlib):6" -R "$DF" -- $N1; }
-p_dsmall() { for s in 64 256 1024 4096 16384 65536; do run d-$s 1 -m d -r 9 -s $s -B 524288 -S "$(have $G/zlib):6,$(have $G/libdeflate):12" -R "$DF" -- $S1; done; }
-p_stream() { run cs-64k 2 -m cs -r 3 -k 65536,65536 $FASTL -V "$VER" -R "$CF" -- $S1; run ds-64k 1 -m ds -r 7 -k 65536,65536 -S "$(have $G/zlib):6" -R "$DF" -- $S1; run ds-4k 1 -m ds -r 7 -k 4096,4096 -S "$(have $G/zlib):6" -R "$DF" -- $S1; }
+Z6=$G/zlib.$X:6 L12=$G/libdeflate.$X:12 # who makes the streams for decoders. Those that aren't there get skipped.
+p_d()      { run d-whole 2 -m d -r 9 -S "$Z6,$L12,$G/isal.$X:1,$G/libdeflate.$X:1" -R "$DF" -- $S1; run d-kinds 2 -m d -r 7 -S "$Z6" -R "$DF" -- $N1; }
+p_dsmall() { for s in 64 256 1024 4096 16384 65536; do run d-$s 1 -m d -r 9 -s $s -B 524288 -S "$Z6,$L12" -R "$DF" -- $S1; done; }
+p_stream() { run cs-64k 2 -m cs -r 3 -k 65536,65536 $FASTL -V "$VER" -R "$CF" -- $S1; run ds-64k 1 -m ds -r 7 -k 65536,65536 -S "$Z6" -R "$DF" -- $S1; run ds-4k 1 -m ds -r 7 -k 4096,4096 -S "$Z6" -R "$DF" -- $S1; }
 p_sums()   { run k 1 -m k -r 9 -s 1,8,16,31,64,100,256,1000,4096,65536,0 -B 262144 -R "$(have $G/{zlib,libdeflate,isal,zlib-ng,zlib-rs,cloudflare,chromium,aocl,dougallj,libslz,miniz,wuffs,crc32fast,crcfast,apple-zlib})" -- "$CO/s1/mozilla"; }
-p_full()   { run d-full 2 -m d -r 5 -S "$(have $G/zlib):6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -L libslz=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
+p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -L libslz=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
 for p in ${*:-small mid whole d dsmall stream sums kinds full max}; do p_$p; done

@@ -14,4 +14,4 @@ static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t c
 }
 static const int lv[] = { 2, 3, 4, 5, 6, 7, 8, 9, 10060 };
 static const library R = { "ect", "0.9.5+", lv, 9, 1u, c_new, c_run, free, 0, 0, 0, 0, 0, 0, 0 };
-extern "C" const library *library_get(void) { return &R; }
+R_EXPORT const library *library_get(void) { return &R; }

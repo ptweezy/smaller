@@ -22,7 +22,8 @@
  *
  * Prints a line per library, level, stream maker, file and size, with tabs between:
  *   machine mode format library level maker file size pieces bytes compressed-bytes best median rounds
- * The times are nanoseconds for all pieces together. If a result was wrong, they are FAILED, and stderr says why.
+ * The times are nanoseconds for all pieces together. If a result was wrong, they are FAILED, and stderr says why. It also
+ * names the libraries that can't be loaded. They are skipped.
  */
 #define _GNU_SOURCE
 #include "judge.h"
@@ -417,6 +418,7 @@ int main(int argc, char **argv)
 	{ int k = 0; for (int i = 0; i < nlibs; i++) if ((libs[k] = load(lib_paths[i]))) k++; nlibs = k; }
 	if (info) { for (int i = 0; i < nlibs; i++) describe(libs[i]); return 0; }
 	{ int k = 0; for (int i = 0; i < nchecks; i++) if ((check[k].lib = load(check_paths[i]))) k++; nchecks = k; }
+	int there = 0;
 	for (int i = 0; i < nmakers; i++) {
 		char *path = maker_paths[i], *level = strrchr(path, ':');
 		struct stat about;
@@ -425,15 +427,17 @@ int main(int argc, char **argv)
 			char *name = strdup(strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
 			if (!(level = strrchr(name, '-'))) die("this folder isn't called MAKER-LEVEL:", path);
 			*level = 0;
-			makers[i] = (maker){ NULL, atoi(level + 1), name, path };
+			makers[there++] = (maker){ NULL, atoi(level + 1), name, path };
 			continue;
 		}
 		if (!level) die("-S needs a level, as in zlib.so:6, or a folder, not", path);
 		*level = 0;
 		const library *l = load(path);
-		if (!l || !l->c_run) die("no compressor in", path);
-		makers[i] = (maker){ l, atoi(level + 1), l->name, NULL };
+		if (!l) continue;
+		if (!l->c_run) die("no compressor in", path);
+		makers[there++] = (maker){ l, atoi(level + 1), l->name, NULL };
 	}
+	nmakers = there;
 	if (compressing || sums) { nmakers = 1; makers[0] = (maker){ NULL, 0, "-", NULL }; }
 	else if (!nmakers) die("d and ds need somebody who makes the streams: -S", NULL);
 	if (write_to) { nlibs = 0; nsizes = 1; sizes[0] = "0"; }

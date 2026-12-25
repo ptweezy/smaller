@@ -90,7 +90,7 @@ const library *library_get(void) {
 	/* Chromium and AOCL only pick their SIMD checksums once these are called
 	 * with a null buffer or a stream has been opened. */
 	Z(crc32)(0, 0, 0); Z(adler32)(0, 0, 0);
-	Z(inflateEnd)((zs *)R.d_new(R_ZLIB)); R.c_free(R.c_new(6, R_ZLIB, 0));
+	R.d_free(R.d_new(R_ZLIB)); R.c_free(R.c_new(6, R_ZLIB, 0));
 #endif
 	return &R;
 }

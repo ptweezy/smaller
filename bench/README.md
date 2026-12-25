@@ -30,7 +30,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `corpus.py DIR` | makes the test data |
 | `streams.py` | makes compressed streams from files, with nothing but Python |
 | `machine.sh` | says what CPU and compilers a machine has |
-| `test.sh` | tests the benchmark itself, above all the judge (`judge.h`) that decides whether output is right |
+| `test.sh` | tests the benchmark itself: the judge (`judge.h`) that decides whether output is right, and all scripts together |
 
 ## Options of `bench`
 
@@ -61,7 +61,7 @@ python3 bench/run.py NAME                         # NAME stands for this machine
 python3 bench/results.py
 ```
 
-The baseline is needed only once for each machine. From it, `run.py` picks the libraries that are worth beating in each test, and times this one beside them, with the same files and sizes. libdeflate, ISA-L and zlib always take part. All tests together take about an hour, in parts of about a minute, or a third of that with `-q`, which is enough for a first look. It doesn't repeat the parts that are done, so it can be stopped and started again, and `-k` then keeps the last build. `run.py NAME 'd-*'` only runs the tests of decompression, and `run.py -l NAME` lists all tests and who takes part. Behind each part, it says how fast the others were compared with the baseline: if that is far from 1.00, something has disturbed the measurement, and `-f` repeats it. The tests that end with `plain` time the code for old x86 CPUs. They need the other libraries built for all CPUs, by `build_libraries.sh` with the tags `gcc` and `clang`, which is also what `setup.sh` does. Afterwards, `results.py` puts the results of all machines onto one page.
+The baseline is needed only once for each machine. From it, `run.py` picks the libraries that are worth beating in each test, and times this one beside them, with the same files and sizes. libdeflate, ISA-L and zlib always take part. All tests together take about an hour, in parts of about a minute, or a third of that with `-q`, which is enough for a first look. It doesn't repeat the parts that are done, so it can be stopped and started again, and `-k` then keeps the last build. Where many others use the same machine, `-j 4` has four parts waiting for their turn instead of one. `run.py NAME 'd-*'` only runs the tests of decompression, and `run.py -l NAME` lists all tests and who takes part. Behind each part, it says how fast the others were compared with the baseline: if that is far from 1.00, something has disturbed the measurement, and `-f` repeats it. The tests that end with `plain` time the code for old x86 CPUs. They need the other libraries built for all CPUs, by `build_libraries.sh` with the tags `gcc` and `clang`, which is also what `setup.sh` does. Afterwards, `results.py` puts the results of all machines onto one page.
 
 Rules that both follow: a comparison is always between libraries that ran in turns in the same process. The best time counts, because everything that disturbs a run makes it slower. Differences below 3% can come from where the linker happens to put the code, so they are ties.
 

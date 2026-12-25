@@ -36,11 +36,12 @@ typedef struct library {
 	uint32_t (*adler32)(uint32_t adler, const uint8_t *p, size_t n);
 } library;
 
-#if defined(__GNUC__)
+#ifdef PROGRAM
+#define R_EXPORT static /* an exported library_get would stay in the program, and with it everything in its table */
+#elif defined(__cplusplus)
+#define R_EXPORT extern "C" __attribute__((visibility("default")))
+#else
 #define R_EXPORT __attribute__((visibility("default")))
-#endif
-#ifdef __cplusplus
-extern "C"
 #endif
 R_EXPORT const library *library_get(void);
 
@@ -72,6 +73,7 @@ int main(int argc, char **argv)
 	if (*argv[1] == 'd' && library_get()->d_run) size = library_get()->d_run(library_get()->d_new(R_RAW), in, n, out, (size_t)number);
 #endif
 #if !PROGRAM
+	(void)library_get; (void)number;
 	memcpy(out, in, size = n);
 #endif
 	return size == R_FAIL || fwrite(out, 1, size, stdout) != size;

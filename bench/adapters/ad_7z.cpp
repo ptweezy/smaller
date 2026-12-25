@@ -33,4 +33,4 @@ static size_t d_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t o
 }
 static const int lv[] = { 1, 3, 5, 7, 9, 10 };
 static const library R = { "7zip", VER, lv, 6, 1u, c_new, c_run, c_free, d_new, d_run, d_free, 0, 0, 0, 0 };
-extern "C" const library *library_get(void) { return &R; }
+R_EXPORT const library *library_get(void) { return &R; }
