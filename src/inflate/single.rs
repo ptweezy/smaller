@@ -64,30 +64,31 @@ pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), Dec
 #[inline(never)]
 fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, DecompressError> {
     s.enter_tail();
-    let bad = |pos: u64| if pos + MAX_CODELEN as u64 > s.end { Truncated } else { BadData };
-    let x = t.step(s.peek()).map_err(|n| bad(s.pos + n as u64))?;
+    let x = t.step(s.peek());
     let pos = s.pos + x.bits as u64;
     if pos > s.end {
         return Err(Truncated);
     }
-    if x.end {
-        s.pos = pos;
-        return Ok(true);
-    }
-    let at = out.at + x.num_literals;
-    if x.offset > at {
+    let start = out.at;
+    let at = start + x.num_literals;
+    let end = at + x.len;
+    if x.len != 0 && x.offset.wrapping_sub(1) >= at {
         return Err(BadData);
     }
-    if at + x.len > out.max {
+    if end > out.max {
         return Err(NoSpace);
     }
-    out.data[out.at..at].copy_from_slice(&x.literals[..x.num_literals]);
-    for i in at..at + x.len {
+    (s.pos, out.at) = (pos, end);
+    let mut text = x.entry >> 16;
+    for i in start..end {
         no_unrolling();
-        out.data[i] = out.data[i - x.offset];
+        if i >= at {
+            text = out.data[i.wrapping_sub(x.offset)] as u32;
+        }
+        out.data[i] = text as u8;
+        text >>= 8;
     }
-    (s.pos, out.at) = (pos, at + x.len);
-    Ok(false)
+    Ok(start == end)
 }
 
 /// Decodes as long as there is so much input and room for output that nothing has to be checked.

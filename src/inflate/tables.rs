@@ -47,6 +47,7 @@ use super::header::{Code, Codes, OFFSETS, REPEATS};
 use super::step_bits::{Columns, StepBits, literal_column, offset_column};
 use crate::common::*;
 use crate::mem::{Constant, Once};
+use core::hint::select_unpredictable;
 
 pub(super) const LITLEN_BITS: usize = 12;
 pub(super) const OFFSET_BITS: usize = 8;
@@ -132,7 +133,8 @@ impl Constants {
         self.others[REPEATS[0] - EOB] = 2 << 24 | 16 << 16 | 2;
         self.others[REPEATS[1] - EOB] = 2 << 24 | 3;
         self.others[REPEATS[2] - EOB] = 10 << 24 | 7;
-        self.others[63] = UNKNOWN;
+        // Of the symbols that don't exist, only static blocks have codes: some of 8 bits. An error counts as if it had the most bits.
+        self.others[63] = UNKNOWN + uses(MAX_CODELEN as u32 - 8);
     }
     #[inline(always)]
     fn other(&self, symbol: u16) -> u32 {
@@ -142,7 +144,7 @@ impl Constants {
     #[inline(always)]
     pub(super) fn entry(&self, symbol: u16) -> u32 {
         // Literals come first among the codes of one length, and the CPU couldn't guess where they end.
-        core::hint::select_unpredictable(symbol < EOB as u16, LITERAL | (symbol as u32) << 16, self.other(symbol))
+        select_unpredictable(symbol < EOB as u16, LITERAL | (symbol as u32) << 16, self.other(symbol))
     }
     /// The lowest 8 bits of v in reverse order
     #[inline(always)]
@@ -297,54 +299,39 @@ fn double(table: &mut [u32], size: usize) {
     }
 }
 
-/// What the input at some place stands for: up to two literals, up to one and a match, or the end of the block
+/// What the input at some place stands for: up to two literals, up to one and a match, or if there is neither, the end of the block
 pub(super) struct Step {
-    pub(super) literals: [u8; 2],
+    /// The litlen entry, which has the literals in bits 16–31
+    pub(super) entry: u32,
     pub(super) num_literals: usize,
     /// 0 if there is no match
     pub(super) len: usize,
+    /// 0 in a match if its code is invalid
     pub(super) offset: usize,
     /// The bits that all of it uses
     pub(super) bits: u32,
-    pub(super) end: bool,
-}
-
-/// The entry of a code with any number of bits, unless that is invalid
-#[inline(never)]
-fn any_entry(table: &[u32], code: Code, b: u64) -> Option<u32> {
-    let e = table[b as usize & (table.len() - 1)];
-    if e & UNKNOWN == UNKNOWN { code.find(b).filter(|e| e & UNKNOWN != UNKNOWN) } else { Some(e) }
 }
 
 impl View<'_> {
-    /// Decodes the step that starts at the lowest bit of `b`, which needs [`STEP_BITS_MAX`] bits. Codes can be of any
-    /// length. If one is invalid, the result is the number of bits in front of it.
-    pub(super) fn step(&self, b: u64) -> Result<Step, u32> {
-        let e = any_entry(self.litlen, self.codes.litlen(), b).ok_or(0u32)?;
+    /// Decodes the step that starts at the lowest bit of `b`, which needs [`STEP_BITS_MAX`] bits. Codes can be of any length.
+    pub(super) fn step(&self, b: u64) -> Step {
+        let (e, more) = self.codes.litlen().find(self.litlen, b);
         let special = e & SPECIAL == SPECIAL;
         let mut s = Step {
-            literals: [(e >> 16) as u8, (e >> 24) as u8],
-            num_literals: if special { 0 } else { (e >> 6 & 3) as usize },
-            len: 0,
+            entry: e,
+            num_literals: select_unpredictable(special, 0, (e >> 6 & 3) as usize),
+            len: (e & LONG) as usize, // If it stays that way, the code is invalid.
             offset: 0,
             bits: e & 63,
-            end: false,
         };
-        if e & NO_OFFSET != 0 {
-            s.end = special;
-            return Ok(s);
+        if e & NO_OFFSET == 0 {
+            s.len = (e >> 24) as usize + select_unpredictable(special, MIN_MATCH, 0) + more as usize;
+            let b = b >> s.bits;
+            let (o, more) = self.codes.offset().find(self.offset, b);
+            s.offset = ((o >> 16) + more) as usize;
+            s.bits += o & 63;
         }
-        s.len = (e >> 24) as usize + if special { MIN_MATCH } else { 0 } + extra(b, e) as usize;
-        if e & LONG != 0 {
-            let (missing, known) = (e >> 16 & 7, e >> 19 & 7);
-            s.len += ((b >> LITLEN_BITS & ((1 << missing) - 1)) << known) as usize;
-            s.bits = LITLEN_BITS as u32 + missing;
-        }
-        let b = b >> s.bits;
-        let o = any_entry(self.offset, self.codes.offset(), b).ok_or(s.bits)?;
-        s.offset = ((o >> 16) + extra(b, o)) as usize;
-        s.bits += o & 63;
-        Ok(s)
+        s
     }
 }
 
@@ -440,7 +427,7 @@ impl Tables<'_> {
     }
 
     /// Like [`View::step`]
-    pub(super) fn step(&self, b: u64) -> Result<Step, u32> {
+    pub(super) fn step(&self, b: u64) -> Step {
         self.view().step(b)
     }
 
@@ -701,35 +688,30 @@ mod tests {
     }
 
     fn check(view: View, litlen: &[Vec<usize>; 16], offset: &[Vec<usize>; 16], b: u64) {
-        let x = match view.step(b) {
-            Ok(x) => x,
-            Err(0) => return assert!(symbol(litlen, b).is_none_or(|x| x.0 > 285)),
-            Err(n) => Step { literals: [0; 2], num_literals: 0, len: 1, offset: 0, bits: n, end: false },
-        };
+        let x = view.step(b);
+        if x.len != 0 && x.offset == 0 && x.num_literals == 0 && symbol(litlen, b).is_none_or(|x| x.0 > 285) {
+            return assert_eq!(x.bits, 15);
+        }
         let mut bits = 0;
-        for &literal in &x.literals[..x.num_literals] {
+        for &literal in &(x.entry >> 16).to_le_bytes()[..x.num_literals] {
             let (sym, n) = symbol(litlen, b >> bits).unwrap();
             assert_eq!(sym, literal as usize);
             bits += n;
         }
-        if x.end {
-            assert_eq!(symbol(litlen, b >> bits), Some((EOB, x.bits - bits)));
-        } else if x.len != 0 {
-            let (mut sym, mut n) = symbol(litlen, b >> bits).unwrap();
-            if x.offset == 0 && sym < EOB {
-                // The offset after a literal and a length is invalid.
-                bits += n;
-                (sym, n) = symbol(litlen, b >> bits).unwrap();
-            }
+        if x.len != 0 {
+            let (sym, n) = symbol(litlen, b >> bits).unwrap();
             let extra = LENGTH_EXTRA[sym - 257] as u32;
             let len = LENGTH_BASE[sym - 257] + (b >> (bits + n) & ((1 << extra) - 1)) as usize;
             bits += n + extra;
-            let Some((sym, n)) = symbol(offset, b >> bits).filter(|x| x.0 < 30) else {
-                return assert_eq!(view.step(b).err(), Some(bits));
-            };
+            let (sym, n) = symbol(offset, b >> bits).unwrap_or((30, 15));
+            if sym >= 30 {
+                return assert_eq!((x.len, x.offset, x.bits - bits), (len, 0, 15));
+            }
             let extra = OFFSET_EXTRA[sym] as u32;
             let offset = OFFSET_BASE[sym] + (b >> (bits + n) & ((1 << extra) - 1)) as usize;
             assert_eq!((x.len, x.offset, x.bits), (len, offset, bits + n + extra));
+        } else if bits == 0 {
+            assert_eq!(symbol(litlen, b), Some((EOB, x.bits)));
         } else {
             assert_eq!(x.bits, bits);
         }

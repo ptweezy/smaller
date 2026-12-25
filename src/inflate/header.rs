@@ -1,5 +1,5 @@
 //! Reads which symbols of a block have codes of how many bits.
-use super::tables::{Constants, extra, fill, uses};
+use super::tables::{Constants, LONG, UNKNOWN, extra, fill, uses};
 use crate::common::*;
 use core::hint::black_box;
 
@@ -80,21 +80,29 @@ impl<'a> Code<'a> {
         let counts = self.places[0].iter().zip(&self.places[2]).map(|(&start, &end)| (end - start) as u32);
         counts.take(black_box(n) + 1).skip(1).fold(0, |sum, count| sum * 2 + count) << (16 - n)
     }
-    /// The entry of the symbol whose code starts at the lowest bit of `b`, whatever its length is
-    #[cold]
+    /// The entry of the code that starts at the lowest bit of `b`, whatever its length is, and its extra bits: from the table if that
+    /// has all of it, or else an entry with one symbol. If the code is invalid, this is [`UNKNOWN`], with the bits of the longest codes.
     #[inline(never)]
-    pub(super) fn find(&self, b: u64) -> Option<u32> {
+    pub(super) fn find(&self, table: &[u32], b: u64) -> (u32, u32) {
+        let e = match table.get(b as usize & table.len().wrapping_sub(1)) {
+            Some(&e) if e & LONG == 0 => e,
+            _ => self.search(b),
+        };
+        (e, extra(b, e))
+    }
+    #[inline(always)]
+    fn search(&self, b: u64) -> u32 {
         let mut v = 0; // the bits so far - the first code of that length
         // Without the hint, the compiler would repeat this 15 times.
         for n in 1..=black_box(MAX_CODELEN) {
             v = v * 2 + (b >> (n - 1) & 1) as usize;
             let list = self.of_length(n);
             if let Some(&symbol) = list.get(v) {
-                return Some(self.codes.constants.entry(symbol) + uses(n as u32));
+                return self.codes.constants.entry(symbol) + uses(n as u32);
             }
             v -= list.len();
         }
-        None
+        UNKNOWN + uses(MAX_CODELEN as u32)
     }
     /// Like in zlib, a code is allowed to be incomplete if it has no symbol, or one of one bit.
     fn is_valid(&self) -> bool {
