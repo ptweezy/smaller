@@ -1,31 +1,36 @@
 //! Where the time goes: `prof!(name, expression)` adds up the time that an expression takes and
-//! `count!(name, n)` counts something, for lab/. Without the feature "prof", there is nothing left of them.
+//! `count!(name, n)` counts something, for examples/profile.rs. Without the feature "prof", there is nothing left of them.
 #[cfg(feature = "prof")]
 mod counters {
+    use core::sync::atomic::{AtomicI64, Ordering::Relaxed};
+
     macro_rules! counters {
         ($($name:ident)*) => {
             /// Clock ticks and events since the last [`take_counters`]
             #[derive(Clone, Copy, Default, Debug)]
             #[allow(missing_docs)]
             pub struct Counters { $(pub $name: i64),* }
-            pub(crate) static mut NOW: Counters = Counters { $($name: 0),* };
+            pub(crate) struct Now { $(pub(crate) $name: AtomicI64),* }
+            pub(crate) static NOW: Now = Now { $($name: AtomicI64::new(0)),* };
+
+            /// The counters of all threads since the last call, or since the start
+            pub fn take_counters() -> Counters {
+                Counters { $($name: NOW.$name.swap(0, Relaxed)),* }
+            }
         };
     }
     counters!(tables header scan lanes meet replay single total
         blocks single_out steps fixes meets failed useful rounds segments);
 
-    /// The counters of everything so far, which start again from 0. Only for programs with one thread.
-    pub fn take_counters() -> Counters {
-        // SAFETY: the counters are only for programs with one thread.
-        #[allow(unsafe_code)]
-        unsafe {
-            core::mem::take(&mut *(&raw mut NOW))
-        }
+    /// Not `fetch_add`, which would cost much more. With several threads, some events can get lost.
+    #[inline(always)]
+    pub(crate) fn add(counter: &AtomicI64, n: i64) {
+        counter.store(counter.load(Relaxed) + n, Relaxed);
     }
 
-    #[allow(dead_code)]
+    /// The clock that the counters use
     #[inline(always)]
-    pub(crate) fn tick() -> i64 {
+    pub fn tick() -> i64 {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: only reads a clock
         #[allow(unsafe_code)]
@@ -43,10 +48,10 @@ mod counters {
     }
 }
 #[cfg(feature = "prof")]
-pub use counters::{Counters, take_counters};
+pub use counters::{Counters, take_counters, tick};
 #[cfg(feature = "prof")]
 #[allow(unused_imports)]
-pub(crate) use counters::{NOW, tick};
+pub(crate) use counters::{NOW, add};
 
 #[cfg(feature = "prof")]
 #[allow(unused_macros)]
@@ -54,11 +59,7 @@ macro_rules! prof {
     ($name:ident, $e:expr) => {{
         let start = crate::prof::tick();
         let result = $e;
-        // SAFETY: the counters are only for programs with one thread.
-        #[allow(unsafe_code)]
-        unsafe {
-            crate::prof::NOW.$name += crate::prof::tick() - start
-        };
+        crate::prof::add(&crate::prof::NOW.$name, crate::prof::tick() - start);
         result
     }};
 }
@@ -66,11 +67,7 @@ macro_rules! prof {
 #[allow(unused_macros)]
 macro_rules! count {
     ($name:ident, $n:expr) => {
-        // SAFETY: the counters are only for programs with one thread.
-        #[allow(unsafe_code)]
-        unsafe {
-            crate::prof::NOW.$name += $n as i64
-        }
+        crate::prof::add(&crate::prof::NOW.$name, $n as i64)
     };
 }
 #[cfg(not(feature = "prof"))]

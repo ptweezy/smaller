@@ -30,10 +30,11 @@ mod common;
 #[allow(unsafe_code)] // calls code for the CPU's features after checking for them
 #[macro_use]
 mod cpu;
+#[allow(unsafe_code)] // SIMD loads and stores, zeroed memory
+#[macro_use]
+mod mem;
 mod deflate;
 mod inflate;
-#[allow(unsafe_code)] // SIMD loads and stores, zeroed memory
-mod mem;
 
 pub use checksum::{adler32, crc32};
 pub use deflate::{Compressor, MAX_LEVEL, MIN_LEVEL, NoSpace, compress_bound};
@@ -55,5 +56,5 @@ pub enum Format {
 pub mod internals {
     pub use crate::cpu::{cpu_features, limit_cpu_features};
     #[cfg(feature = "prof")]
-    pub use crate::prof::{Counters, take_counters};
+    pub use crate::prof::{Counters, take_counters, tick};
 }

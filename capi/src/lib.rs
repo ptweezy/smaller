@@ -15,12 +15,30 @@ unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
     fn abort() -> !;
+    #[cfg(debug_assertions)]
+    fn write(file: c_int, p: *const c_void, n: usize) -> isize;
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    #[cfg(debug_assertions)]
+    {
+        struct Stderr;
+        impl core::fmt::Write for Stderr {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                unsafe { write(2, s.as_ptr().cast(), s.len()) };
+                Ok(())
+            }
+        }
+        let _ = core::fmt::Write::write_fmt(&mut Stderr, format_args!("{_info}\n"));
+    }
     unsafe { abort() }
 }
+
+/// Rust's precompiled `alloc` mentions this function, and only an optimized build gets rid of that.
+#[cfg(debug_assertions)]
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() {}
 
 /// malloc() with any alignment: the block's real start is stored right in front of it.
 struct Malloc;
@@ -92,7 +110,7 @@ pub extern "C" fn zmash_compress_bound(f: c_int, in_size: usize) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_decompressor_new() -> *mut Decompressor {
-    Box::into_raw(Box::new(Decompressor::new()))
+    Decompressor::try_new().map_or(ptr::null_mut(), |d| Box::into_raw(Box::new(d)))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_decompressor_free(d: *mut Decompressor) {

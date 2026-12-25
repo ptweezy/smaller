@@ -15,8 +15,12 @@ publish = false
 default = ["std"]
 # Finds the features of ARM CPUs at run time (without it, only those that the target always has are used).
 std = []
-# Counters for lab/, not for use
+# Counters for examples/profile.rs, not for use
 prof = []
+
+[[example]]
+name = "profile"
+required-features = ["prof"]
 
 [profile.release]
 opt-level = 3

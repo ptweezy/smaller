@@ -14,15 +14,39 @@ macro_rules! plain {
         unsafe impl Plain for $t {}
     )*};
 }
-plain!(u8 i8 u16 i16 u32 i32 u64 i64);
+plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
 // SAFETY: arrays have no padding between their elements
 unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 
-/// Structures for which zeros are a valid value
+/// Types for which zeros are a valid value. The macro `zeroable!` implements it for structures.
 ///
 /// # Safety
 /// That has to be true.
 pub(crate) unsafe trait Zeroable {}
+// SAFETY: any bytes are valid
+unsafe impl<T: Plain> Zeroable for T {}
+// SAFETY: false
+unsafe impl Zeroable for bool {}
+
+/// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that.
+/// `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
+macro_rules! zeroable {
+    (@check $name:ident { $($f:ident: $t:ty),* $(,)? }) => {
+        const _: fn(&$name) = |s| {
+            fn zeroable<T: crate::mem::Zeroable>(_: &T) {}
+            let $name { $($f),* } = s; // This doesn't compile if a field is missing in the list.
+            $(zeroable::<$t>($f);)*
+        };
+        // SAFETY: zeros are valid for all fields.
+        #[allow(unsafe_code)]
+        unsafe impl crate::mem::Zeroable for $name {}
+    };
+    ($(#[$m:meta])* $v:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
+        $(#[$m])*
+        $v struct $name { $($(#[$fm])* $fv $f: $t),* }
+        zeroable! { @check $name { $($f: $t),* } }
+    };
+}
 
 /// A structure of zeros, made right on the heap, or `None` if memory runs out
 pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {

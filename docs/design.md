@@ -1,6 +1,6 @@
 # zmash: design
 
-Status: only a design so far. No library code exists yet, only the benchmark (`bench/`) and throwaway experiments (`lab/`).
+Status: being built. The measurements below are from before the first line of the library. A decoder in C came first, which is now being moved to Rust (see [The library](#the-library)). All experiments (`lab/`) and that decoder are in the Git history, at commit `4807407`.
 
 zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing library by a clear margin, in both directions, at every level and size. This document shows where today's best libraries spend their time, what limits them, which ideas should win, and in which order they will be built.
 
@@ -228,8 +228,10 @@ The last two were timed without reserving the machine, so those speeds are rough
 
 ## The library
 
-- **Language**: C11 with compiler intrinsics, no dependencies. It builds with gcc and clang on Linux and macOS.
-- **CPU support**: AVX-512, AVX2 and NEON versions, chosen at run time, plus plain C for everything else.
+- **Language**: Rust, without dependencies and without its standard library. It needs the newest version (1.100), because each one can do more things without unsafe code. A thin layer (`capi/`) makes a C library out of it.
+- **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces. The results table will count it.
+- **CPU support**: AVX-512, AVX2 and NEON versions, chosen at run time, plus plain code for everything else.
+- **Binary size** counts like speed and output size. The goal is to stay below libdeflate (82 KB) with everything in it, and to offer a smaller build for those who need less.
 - **API**: one-shot compression and decompression first, like libdeflate, then streaming in both directions. A zlib-compatible layer can come last.
 - **Levels**: 0 stored, 1 to 4 pipeline, 5 to 10 sorted search, 11 and 12 binary trees, above that the smallest output.
 - **Safety**: the decoder never reads or writes outside its buffers, for any input. Compression output never exceeds a bound known in advance.
@@ -238,7 +240,7 @@ The last two were timed without reserving the machine, so those speeds are rough
 
 Each step ends with tests, fuzzing and an updated results table.
 
-1. Skeleton: API, formats, CPU detection, plain C decoder, tests, fuzzers, results table.
+1. Skeleton: API, formats, CPU detection, plain decoder, tests, fuzzers, results table.
 2. Decoder: single lane, then lanes, then block ends and the queue across blocks. Small inputs get their own path.
 3. Checksums.
 4. Tiny and small inputs.

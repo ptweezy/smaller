@@ -3,19 +3,23 @@
 
 /// The little-endian number at `s[at..]`
 #[inline(always)]
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn load16(s: &[u8], at: usize) -> u32 {
     u16::from_le_bytes(*s[at..].first_chunk().unwrap()) as u32
 }
 #[inline(always)]
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn load32(s: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(*s[at..].first_chunk().unwrap())
 }
 #[inline(always)]
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn load64(s: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(*s[at..].first_chunk().unwrap())
 }
 /// Writes N bytes to `s[at..]`, for example `put(s, at, v.to_le_bytes())`.
 #[inline(always)]
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) fn put<const N: usize>(s: &mut [u8], at: usize, bytes: [u8; N]) {
     *s[at..].first_chunk_mut().unwrap() = bytes;
 }
@@ -39,8 +43,8 @@ pub(crate) fn unlikely(b: bool) -> bool {
 pub(crate) const BLOCK_STORED: u32 = 0;
 pub(crate) const BLOCK_STATIC: u32 = 1;
 pub(crate) const BLOCK_DYNAMIC: u32 = 2;
-pub(crate) const MIN_MATCH: u32 = 3;
-pub(crate) const MAX_MATCH: u32 = 258;
+pub(crate) const MIN_MATCH: usize = 3;
+pub(crate) const MAX_MATCH: usize = 258;
 pub(crate) const WINDOW_SIZE: usize = 32768;
 pub(crate) const NUM_LITLEN: usize = 288;
 pub(crate) const NUM_OFFSET: usize = 32;
