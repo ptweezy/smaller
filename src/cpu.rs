@@ -90,19 +90,26 @@ const ALWAYS: u32 = 0;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(any(miri, target_env = "sgx"))))]
 fn detect() -> u32 {
-    use core::arch::x86_64::{__cpuid, __cpuid_count as id, _xgetbv};
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     #[target_feature(enable = "xsave")]
     fn xcr0() -> u64 {
         // SAFETY: only called if the operating system has turned XGETBV on
         unsafe { _xgetbv(0) }
     }
-    let max = |leaf| __cpuid(leaf).eax;
     let all = |v: u32, bits: &[u32]| bits.iter().all(|b| v >> b & 1 != 0);
 
-    let l1 = id(1, 0);
-    let (b7, c7) = if max(0) >= 7 { (id(7, 0).ebx, id(7, 0).ecx) } else { (0, 0) };
-    let a71 = if max(0) >= 7 && id(7, 0).eax >= 1 { id(7, 1).eax } else { 0 };
-    let lzcnt = max(0x8000_0000) >= 0x8000_0001 && all(id(0x8000_0001, 0).ecx, &[5]);
+    // In a virtual machine, each question can take 5 microseconds, so none is asked twice.
+    let l1 = __cpuid(1);
+    let (more7, b7, c7) = match __cpuid(0).eax {
+        0..7 => (0, 0, 0),
+        _ => {
+            let l7 = __cpuid_count(7, 0);
+            (l7.eax, l7.ebx, l7.ecx)
+        }
+    };
+    let a71 = if more7 > 0 { __cpuid_count(7, 1).eax } else { 0 };
+    // All 64-bit CPUs have this one: it also says that they are.
+    let lzcnt = all(__cpuid(0x8000_0001).ecx, &[5]);
     // OSXSAVE and AVX; and the operating system has to save the registers.
     // SAFETY: OSXSAVE says that XGETBV can be used
     let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };
@@ -286,7 +293,14 @@ mod found {
         #[cfg(test)]
         LIMIT.set(mask);
         #[cfg(not(test))]
-        FEATURES.store((detect() & mask) | ALWAYS | READY, Relaxed);
+        {
+            // Tests do this for every call, and `detect` can take long.
+            static ALL: AtomicU32 = AtomicU32::new(0);
+            if ALL.load(Relaxed) == 0 {
+                ALL.store(detect() | READY, Relaxed);
+            }
+            FEATURES.store(ALL.load(Relaxed) & mask | ALWAYS | READY, Relaxed);
+        }
     }
 }
 /// There's nothing to find out about other CPUs, and some of them don't even have atomic numbers.
