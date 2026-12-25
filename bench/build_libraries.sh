@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds every library into one shared object each.
+# Builds the benchmark (OUT/bench), and every other library and zmash into one shared object each (OUT/TAG/NAME.so).
 #   build_libraries.sh SRC OUT [TAG] [NAME...]
 # TAG picks compiler and flags: gcc, gccn, clang, clangn ("n" = -march=native).
 # Libraries that can't be built on this machine are reported and skipped.
@@ -19,7 +19,8 @@ linkxx() { local n=$1; shift; $CXX $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@
 cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
 z() { local n=$1 inc=$2 lib=$3; shift 3; link "$n" -DRNAME="\"$n\"" "$@" -I"$inc" "$AD/ad_zlib.c" "$lib"; }
 
-b_zmash() { link zmash -std=gnu11 -Wall -I"$HERE/../include" "$AD/ad_zmash.c" "$HERE"/../src/*.c; }
+# zmash from this checkout, by way of its C library
+b_zmash() { ( cd "$HERE/.." && RUSTFLAGS="${NAT:+-Ctarget-cpu=native}" CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a"; }
 b_libdeflate() { cm ld "$SRC/libdeflate" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate -I"$SRC/libdeflate" "$AD/ad_libdeflate.c" "$B/ld/libdeflate.a"; }
 b_libdeflate488() { cm ld488 "$SRC/libdeflate488" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate488 -DRNAME='"libdeflate+488"' -I"$SRC/libdeflate488" "$AD/ad_libdeflate.c" "$B/ld488/libdeflate.a"; }
 b_libdeflate501() { cm ld501 "$SRC/libdeflate501" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate501 -DRNAME='"libdeflate+501"' -I"$SRC/libdeflate501" "$AD/ad_libdeflate.c" "$B/ld501/libdeflate.a"; }
@@ -50,6 +51,7 @@ b_go() { [ "$OS" = Linux ] && command -v go >/dev/null || return 1; mkdir -p "$B
 b_apple() { [ "$OS" = Darwin ] || return 1; link apple "$AD/ad_apple.c" -lcompression; }
 b_applezlib() { [ "$OS" = Darwin ] || return 1; link apple-zlib -DRNAME='"apple-zlib"' "$AD/ad_zlib.c" -lz; }
 
+$CC -std=gnu11 -O2 -Wall -o "$OUT/bench" "$HERE/bench.c" -ldl || exit 1
 ALL="zmash zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib"
 [ $# -gt 0 ] && ALL="$*"
 for n in $ALL; do

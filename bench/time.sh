@@ -26,9 +26,10 @@ for v in $vs; do
 	fi
 	l=$l,$D/$n.$X
 done
+cc -std=gnu11 -O2 "$R/bench/bench.c" -o "$D/bench" -ldl || exit 1
 [ -n "${BUILD_ONLY:-}" ] && exit
 for r in $rv; do l=$l,$OUT/$r.$X; done
 a=(); while [ $# -gt 0 ]; do [ "$1" = -S ] && { s=; for x in ${2//,/ }; do s=$s,${x%:*}.$X:${x##*:}; done; a+=(-S "${s#,}"); shift 2; continue; }; a+=("$1"); shift; done
-cd "$OUT" && locked "timing, ~1 min" $PIN ./bench -R "${l#,}" "${a[@]}" >"$D/last.tsv" 2>"$D/last.err" || { cat "$D/last.err"; exit 1; }
+cd "$OUT" && locked "timing, ~1 min" $PIN "$D/bench" -R "${l#,}" "${a[@]}" >"$D/last.tsv" 2>"$D/last.err" || { cat "$D/last.err"; exit 1; }
 sort -u "$D/last.err" | head -5; [ -n "${SHOW:-}" ] && cp "$D/last.tsv" "$SHOW"
 python3 "$R/bench/quick.py" "$D/last.tsv"
