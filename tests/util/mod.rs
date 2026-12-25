@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod data;
+pub mod flushes;
 pub mod harness;
 pub mod memory;
 pub mod native;

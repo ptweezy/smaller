@@ -8,13 +8,13 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use zmash_rs::{Compressor, DecompressError, Decompressor, Format};
+use zmash_rs::{Compressor, DecompressError, Decompressor, Flush, Format, Status, StreamCompressor};
 
 #[cfg_attr(unix, link(name = "c"))]
 // "static", so that they aren't declared as functions of a DLL, which doesn't suit programs with the static C runtime (/MT)
 #[cfg_attr(all(windows, target_env = "msvc"), link(name = "msvcrt", kind = "static", modifiers = "-bundle"))]
 unsafe extern "C" {
-    fn malloc(size: usize) -> *mut c_void;
+    fn calloc(number: usize, size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
     fn abort() -> !;
     #[cfg(debug_assertions)]
@@ -43,14 +43,15 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() {}
 
-/// malloc() with any alignment: the block's real start is stored right in front of it.
-struct Malloc;
-unsafe impl GlobalAlloc for Malloc {
+/// calloc() with any alignment: the block's real start is stored right in front of it. Nearly all memory has to be zeros, and
+/// when it comes from the system, calloc() knows that it is.
+struct Calloc;
+unsafe impl GlobalAlloc for Calloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         const WORD: usize = size_of::<*mut c_void>();
         let align = l.align().max(WORD);
         unsafe {
-            let p = malloc(l.size() + align + WORD).cast::<u8>();
+            let p = calloc(1, l.size() + align + WORD).cast::<u8>();
             if p.is_null() {
                 return p;
             }
@@ -60,12 +61,15 @@ unsafe impl GlobalAlloc for Malloc {
             q
         }
     }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        unsafe { self.alloc(l) }
+    }
     unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
         unsafe { free(p.cast::<*mut c_void>().sub(1).read()) }
     }
 }
 #[global_allocator]
-static MALLOC: Malloc = Malloc;
+static CALLOC: Calloc = Calloc;
 
 fn format(f: c_int) -> Format {
     match f {
@@ -80,6 +84,13 @@ unsafe fn bytes<'a>(p: *const c_void, n: usize) -> &'a [u8] {
 }
 unsafe fn space<'a>(p: *mut c_void, n: usize) -> &'a mut [u8] {
     if n == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(p.cast(), n) } }
+}
+
+/// Stores this if the caller wants to know it.
+unsafe fn tell<T>(to: *mut T, value: T) {
+    if !to.is_null() {
+        unsafe { to.write(value) };
+    }
 }
 
 /// Moves this to memory of its own, for [`Box::from_raw`]. `Box::new` would end the program if there is none left.
@@ -121,6 +132,85 @@ pub extern "C" fn zmash_compress_bound(f: c_int, in_size: usize) -> usize {
     zmash_rs::compress_bound(format(f), in_size)
 }
 
+/// `zmash_status`, together with the numbers of [`Status`]
+const NO_MEMORY: c_int = 4;
+
+/// The numbers are those of zlib. Whoever passes another one of them wants to have the output, too.
+fn flush(f: c_int) -> Flush {
+    match f {
+        0 => Flush::None,
+        3 => Flush::Full,
+        4 => Flush::Finish,
+        _ => Flush::Sync,
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn zmash_stream_compressor_new(level: c_int, f: c_int) -> *mut StreamCompressor {
+    to_heap(u32::try_from(level).ok().and_then(|level| StreamCompressor::new(level, format(f))))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_compressor_free(c: *mut StreamCompressor) {
+    if !c.is_null() {
+        drop(unsafe { Box::from_raw(c) });
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_compressor_reset(
+    c: *mut StreamCompressor,
+    f: c_int,
+    dictionary: *const c_void,
+    size: usize,
+) {
+    unsafe { (*c).reset_with_dictionary(format(f), bytes(dictionary, size)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_compress(
+    c: *mut StreamCompressor,
+    input: *const c_void,
+    in_size: usize,
+    out: *mut c_void,
+    out_size: usize,
+    f: c_int,
+    in_used: *mut usize,
+    out_used: *mut usize,
+) -> c_int {
+    unsafe {
+        let Ok(p) = (*c).compress(bytes(input, in_size), space(out, out_size), flush(f)) else { return NO_MEMORY };
+        tell(in_used, p.read);
+        tell(out_used, p.written);
+        p.status as c_int
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_compress_chunk(
+    c: *mut StreamCompressor,
+    input: *mut *const c_void,
+    in_size: *mut usize,
+    f: c_int,
+    out: *mut *const c_void,
+    out_size: *mut usize,
+) -> c_int {
+    unsafe {
+        let mut rest = bytes(*input, *in_size);
+        let status = match (*c).next_chunk(&mut rest, flush(f)) {
+            Ok(Some(chunk)) => {
+                (*out, *out_size) = (chunk.as_ptr().cast(), chunk.len());
+                Status::NeedsOutput
+            }
+            Ok(None) if (*c).is_done() => Status::Done,
+            Ok(None) => Status::NeedsInput,
+            Err(_) => return NO_MEMORY,
+        };
+        *input = (*input).byte_add(*in_size - rest.len());
+        *in_size = rest.len();
+        status as c_int
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_compress_bound(c: *const StreamCompressor, in_size: usize) -> usize {
+    unsafe { (*c).compress_bound(in_size) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_decompressor_new() -> *mut Decompressor {
     to_heap(Some(Decompressor::new()))
@@ -156,7 +246,7 @@ pub unsafe extern "C" fn zmash_decompress(
             Err(DecompressError::BadData) => 1,
             Err(DecompressError::Truncated) => 2,
             Err(DecompressError::NoSpace) => 3,
-            Err(DecompressError::NoMemory) => 4,
+            Err(DecompressError::NoMemory) => NO_MEMORY,
         }
     }
 }

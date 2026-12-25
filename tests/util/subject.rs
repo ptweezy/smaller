@@ -4,7 +4,7 @@ use super::harness::small;
 use super::native::Library;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
-use zmash::{DecompressError, Decompressed, Format};
+use zmash::{DecompressError, Decompressed, Flush, Format, Progress, Status};
 
 type New = extern "C" fn() -> *mut c_void;
 type Free = unsafe extern "C" fn(*mut c_void);
@@ -12,6 +12,10 @@ type Decompress =
     unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize, *mut u8, usize, *mut usize, *mut usize) -> c_int;
 type Compress = unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize, *mut u8, usize) -> usize;
 type Checksum = unsafe extern "C" fn(u32, *const u8, usize) -> u32;
+type StreamCompress =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, c_int, *mut usize, *mut usize) -> c_int;
+type CompressChunk =
+    unsafe extern "C" fn(*mut c_void, *mut *const u8, *mut usize, c_int, *mut *const u8, *mut usize) -> c_int;
 
 struct Foreign {
     decompressor_new: New,
@@ -21,11 +25,21 @@ struct Foreign {
     compressor_free: Free,
     compress: Compress,
     compress_bound: extern "C" fn(c_int, usize) -> usize,
+    /// The C version doesn't have this.
+    compress_streams: Option<ForeignCompressor>,
     crc32: Checksum,
     adler32: Checksum,
     /// The features of the CPU, and how to pretend that there are fewer
     detect: Option<extern "C" fn() -> u32>,
     limit: Option<Limit>,
+}
+struct ForeignCompressor {
+    new: extern "C" fn(c_int, c_int) -> *mut c_void,
+    free: Free,
+    reset: unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize),
+    compress: StreamCompress,
+    chunk: CompressChunk,
+    bound: unsafe extern "C" fn(*const c_void, usize) -> usize,
 }
 #[derive(Clone, Copy)]
 enum Limit {
@@ -56,6 +70,14 @@ fn load(path: &str) -> Foreign {
             compressor_free: l.get("zmash_compressor_free").unwrap(),
             compress: l.get("zmash_compress").unwrap(),
             compress_bound: l.get("zmash_compress_bound").unwrap(),
+            compress_streams: l.get("zmash_stream_compressor_new").map(|new| ForeignCompressor {
+                new,
+                free: l.get("zmash_stream_compressor_free").unwrap(),
+                reset: l.get("zmash_stream_compressor_reset").unwrap(),
+                compress: l.get("zmash_stream_compress").unwrap(),
+                chunk: l.get("zmash_stream_compress_chunk").unwrap(),
+                bound: l.get("zmash_stream_compress_bound").unwrap(),
+            }),
             crc32: l.get("zmash_crc32").unwrap(),
             adler32: l.get("zmash_adler32").unwrap(),
             detect,
@@ -210,6 +232,100 @@ impl Drop for Compressor {
             // SAFETY: it came from zmash_compressor_new().
             unsafe { (foreign().unwrap().compressor_free)(*c) }
         }
+    }
+}
+
+/// Compression in pieces
+pub enum StreamCompressor {
+    Crate(zmash::StreamCompressor),
+    Foreign(*mut c_void),
+}
+impl StreamCompressor {
+    /// `None` if there is no such level, or if the library can't do that at all
+    pub fn new(level: u32, format: Format) -> Option<StreamCompressor> {
+        match foreign() {
+            None => zmash::StreamCompressor::new(level, format).map(StreamCompressor::Crate),
+            Some(f) => {
+                let c = (f.compress_streams.as_ref()?.new)(level as c_int, format as c_int);
+                (!c.is_null()).then_some(StreamCompressor::Foreign(c))
+            }
+        }
+    }
+    fn functions() -> &'static ForeignCompressor {
+        foreign().unwrap().compress_streams.as_ref().unwrap()
+    }
+    pub fn reset(&mut self, format: Format, dictionary: Option<&[u8]>) {
+        match (self, dictionary) {
+            (StreamCompressor::Crate(c), None) => c.reset(format),
+            (StreamCompressor::Crate(c), Some(dictionary)) => c.reset_with_dictionary(format, dictionary),
+            (StreamCompressor::Foreign(c), _) => {
+                let (p, n) = dictionary.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len()));
+                // SAFETY: the pointer and the size belong together.
+                unsafe { (Self::functions().reset)(*c, format as c_int, p, n) }
+            }
+        }
+    }
+    pub fn compress(&mut self, input: &[u8], output: &mut [u8], flush: Flush) -> Progress {
+        let c = match self {
+            StreamCompressor::Crate(c) => return c.compress(input, output, flush).unwrap(),
+            StreamCompressor::Foreign(c) => *c,
+        };
+        let (mut read, mut written) = (usize::MAX, usize::MAX);
+        let (n, m) = (input.len(), output.len());
+        // Null pointers are fine for nothing.
+        let input = if n == 0 { std::ptr::null() } else { input.as_ptr() };
+        let output = if m == 0 { std::ptr::null_mut() } else { output.as_mut_ptr() };
+        let f = Self::functions().compress;
+        // SAFETY: the pointers and sizes belong together.
+        let status = match unsafe { f(c, input, n, output, m, number(flush), &mut read, &mut written) } {
+            0 => Status::Done,
+            2 => Status::NeedsInput,
+            3 => Status::NeedsOutput,
+            e => panic!("zmash_stream_compress returned {e}"),
+        };
+        Progress { read, written, status }
+    }
+    pub fn next_chunk(&mut self, input: &mut &[u8], flush: Flush) -> Option<&[u8]> {
+        let c = match self {
+            StreamCompressor::Crate(c) => return c.next_chunk(input, flush).unwrap(),
+            StreamCompressor::Foreign(c) => *c,
+        };
+        let (mut p, mut n, mut chunk, mut size) = (input.as_ptr(), input.len(), std::ptr::null(), 0);
+        // SAFETY: the pointers and sizes belong together, and the chunk is there until the next call.
+        unsafe {
+            let status = (Self::functions().chunk)(c, &mut p, &mut n, number(flush), &mut chunk, &mut size);
+            assert!(n <= input.len() && p == input.as_ptr().add(input.len() - n));
+            *input = &input[input.len() - n..];
+            match status {
+                3 => Some(std::slice::from_raw_parts(chunk, size)),
+                0 | 2 => None,
+                e => panic!("zmash_stream_compress_chunk returned {e}"),
+            }
+        }
+    }
+    pub fn compress_bound(&self, len: usize) -> usize {
+        match self {
+            StreamCompressor::Crate(c) => c.compress_bound(len),
+            // SAFETY: it only reads what is in there.
+            StreamCompressor::Foreign(c) => unsafe { (Self::functions().bound)(*c, len) },
+        }
+    }
+}
+impl Drop for StreamCompressor {
+    fn drop(&mut self) {
+        if let StreamCompressor::Foreign(c) = self {
+            // SAFETY: it came from zmash_stream_compressor_new().
+            unsafe { (Self::functions().free)(*c) }
+        }
+    }
+}
+/// The numbers that C uses for this
+fn number(flush: Flush) -> c_int {
+    match flush {
+        Flush::None => 0,
+        Flush::Sync => 2,
+        Flush::Full => 3,
+        Flush::Finish => 4,
     }
 }
 

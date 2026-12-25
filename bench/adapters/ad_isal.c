@@ -33,6 +33,15 @@ static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t c
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
 	cc *c = p; size_t ip = 0, op = 0; setup(c, 0);
 	c->s.avail_in = 0; c->s.avail_out = 0; c->s.next_out = out; c->s.flush = NO_FLUSH;
+	if (!oc) { /* messages */
+		c->s.avail_out = (uint32_t)cap; c->s.flush = SYNC_FLUSH; c->s.end_of_stream = 0;
+		for (; ip < n; ip += ic) {
+			c->s.next_in = (uint8_t *)(in + ip); c->s.avail_in = (uint32_t)R_MIN(ic, n - ip);
+			if (isal_deflate(&c->s) != COMP_OK || c->s.avail_in) return R_FAIL;
+		}
+		c->s.end_of_stream = 1; c->s.flush = NO_FLUSH;
+		return isal_deflate(&c->s) == COMP_OK && c->s.internal_state.state == ZSTATE_END ? cap - c->s.avail_out : R_FAIL;
+	}
 	do {
 		if (!c->s.avail_in && ip < n) { size_t k = R_MIN(ic, n - ip); c->s.next_in = (uint8_t *)(in + ip); c->s.avail_in = (uint32_t)k; ip += k; }
 		if (!c->s.avail_out) { size_t k = R_MIN(oc, cap - op); if (!k) return R_FAIL; c->s.next_out = out + op; c->s.avail_out = (uint32_t)k; op += k; }

@@ -16,8 +16,8 @@ A DEFLATE, zlib and gzip library in Rust.
 
 | Part | State |
 |---|---|
-| Decompression | Works, one position at a time. Decoding large inputs in several places at once comes next |
-| Compression | Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. The real levels exist, and are being made smaller before they go in |
+| Decompression | Works for whole buffers, one position at a time. Decoding large inputs in several places at once comes next, and streams that arrive in pieces |
+| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. Level 0 stores the data. Level 1 compresses it, but a simple match finder still stands in for the real one. The real levels exist, and are being made smaller before they go in |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 
 The fast versions are being written. Once they are in, [the results](RESULTS.md) will show how they do beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas behind them and what experiments have shown so far. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
@@ -32,6 +32,22 @@ let mut out = [0; 5];
 Decompressor::new().decompress(Format::Gzip, &compressed, &mut out).unwrap();
 assert_eq!(&out, b"hello");
 ```
+
+Data that is too large for memory, or that is made bit by bit, can be compressed in pieces. `CompressWriter` compresses everything that is written to it:
+
+```rust
+use std::{fs::File, io};
+use zmash::{CompressWriter, Format};
+
+fn pack(from: &str, to: &str) -> io::Result<()> {
+    let mut packed = CompressWriter::new(1, Format::Gzip, File::create(to)?).unwrap();
+    io::copy(&mut File::open(from)?, &mut packed)?;
+    packed.finish()?;
+    Ok(())
+}
+```
+
+Where there is no writer, `StreamCompressor` takes the pieces as they come, and needs no standard library. It also has flushes, for messages that have to arrive at once, and preset dictionaries.
 
 It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. It has no dependencies and works without the standard library. Unsafe code is denied by default, and the few modules that need some are listed in [src/lib.rs](src/lib.rs).
 

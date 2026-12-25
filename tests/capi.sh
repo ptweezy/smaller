@@ -8,7 +8,7 @@ warnings="-Wall -Wextra -Werror -pedantic -Icapi/include"
 echo '#include "zmash.h"' | $cc -std=c99 $warnings -fsyntax-only -x c -
 ! command -v "${CXX:-c++}" >/dev/null || echo '#include "zmash.h"' | "${CXX:-c++}" $warnings -fsyntax-only -x c++ -
 wrap=
-[ "$(uname)" != Linux ] || wrap="-DLIMIT_MEMORY -Wl,--wrap=malloc,--wrap=free"
+[ "$(uname)" != Linux ] || wrap="-DLIMIT_MEMORY -Wl,--wrap=calloc,--wrap=free"
 for build in debug release; do
 	cargo build -q $([ $build = debug ] || echo --release) -p zmash-capi
 	for test in capi portable; do

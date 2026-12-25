@@ -10,7 +10,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 use zmash::DecompressError::{BadData, NoMemory, NoSpace, Truncated};
-use zmash::{Compressor, Decompressed, Decompressor, Format, MAX_LEVEL, MIN_LEVEL};
+use zmash::{
+    CompressError, Compressor, Decompressed, Decompressor, Flush, Format, MAX_LEVEL, MIN_LEVEL, Status,
+    StreamCompressor,
+};
 
 /// The memory of this program. It can run out.
 struct Memory;
@@ -63,6 +66,7 @@ fn usual() {
     fn can_change_threads<T: Send + Sync>() {}
     can_change_threads::<Decompressor>();
     can_change_threads::<Compressor>();
+    can_change_threads::<StreamCompressor>();
     const NEW: Decompressor = Decompressor::new();
     let plain = b"This is a test. This is only a test.";
     for format in FORMATS {
@@ -82,12 +86,17 @@ fn usual() {
             let mut out = vec![0; zmash::compress_bound(format, n)];
             let size = c.compress(format, &plain, &mut out).unwrap();
             assert!(c.compress_to_vec(format, &plain) == out[..size], "level {level}, {n} bytes");
+            let mut out = vec![0; 2 * out.len()];
+            let mut stream = StreamCompressor::new(level, format).unwrap();
+            let p = stream.compress(&plain, &mut out, Flush::Finish).unwrap();
+            assert_eq!((p.read, p.written, p.status), (n, size, Status::Done), "level {level}, {n} bytes");
         }
     }
     for (a, b) in [(BadData, "invalid"), (Truncated, "too early"), (NoSpace, "too small"), (NoMemory, "memory")] {
         assert!(a.to_string().contains(b));
     }
-    assert!(zmash::NoSpace.to_string().contains("too small"));
+    assert!(CompressError::NoSpace.to_string().contains("too small"));
+    assert!(CompressError::NoMemory.to_string().contains("memory"));
 }
 
 /// The bound is the largest size that is possible, and not just a safe guess: level 0 makes exactly that.
@@ -128,8 +137,22 @@ fn needs<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> usize {
     unreachable!()
 }
 
-/// Without memory, there is no compressor, and a decompressor says so when it needs some. Once they have theirs, they never need
-/// more. (tests/capi.c does this for C.)
+/// The same for something that costs nothing when it is new, and gets its memory when it needs that.
+fn needs_later<T>(what: &str, new: impl Fn() -> Option<T>, mut run: impl FnMut(&mut T) -> bool) -> usize {
+    assert_eq!(needs(what, &new), 0, "{what}");
+    let n = needs(what, || {
+        let mut t = new()?;
+        run(&mut t).then_some(t)
+    });
+    // It keeps what it got, and never needs more.
+    let mut t = new().unwrap();
+    let tries = (0..).find(|_| with_allocations(1, || run(&mut t)));
+    assert_eq!(tries, Some(n.saturating_sub(1)), "{what}");
+    assert!(with_allocations(0, || run(&mut t)), "{what}");
+    n
+}
+
+/// Everything says so when there is no memory. (tests/capi.c does this for C.)
 #[test]
 fn no_memory() {
     if !subject::is_crate() {
@@ -137,6 +160,7 @@ fn no_memory() {
     }
     // A static block with the letter a
     const TINY: [u8; 3] = [0x4b, 4, 0];
+    const SIZES: [usize; 4] = [300_000, 0, 1, 1000];
     all_cases(1, |t| {
         let mut a = [0; 2];
         let n = needs("a tiny stream", || Decompressor::new().decompress(Format::Raw, &TINY, &mut a).ok());
@@ -144,45 +168,98 @@ fn no_memory() {
         // This takes all there is: tables for a block with codes of its own, and buffers for a small output.
         let s = random::large_block(&mut t.rng, if small() { 500 } else { 1500 });
         let mut out = vec![0; s.out.len()];
-        let mut try_with = |d: &mut Decompressor, n| {
-            let result = with_allocations(n, || d.decompress(Format::Raw, &s.bytes, &mut out));
+        let mut decompress = |d: &mut Decompressor| {
+            let result = d.decompress(Format::Raw, &s.bytes, &mut out);
             assert!(result == Err(NoMemory) || result.is_ok() && out == s.out);
-            result.ok()
+            result.is_ok()
         };
-        let n = needs("a decompressor", || {
-            let left = LEFT.get();
-            try_with(&mut Decompressor::new(), left)
-        });
-        assert!(n > 0, "this doesn't notice allocations");
-        // It keeps what it got.
+        assert!(needs_later("a decompressor", || Some(Decompressor::new()), &mut decompress) > 0);
         let mut d = Decompressor::new();
-        let tries = (0..).find(|_| try_with(&mut d, 1).is_some());
-        assert_eq!(tries, Some(n - 1));
+        decompress(&mut d);
 
+        let sizes = &SIZES[small() as usize..];
+        let inputs: Vec<_> = sizes.iter().map(|&n| (data::any(&mut t.rng, n), t.rng.pick(&FORMATS))).collect();
+        let mut packed = vec![0; zmash::compress_bound(Format::Gzip, sizes[0])];
+        let mut check = |packed: &[u8], format, plain: &[u8]| {
+            let mut out = vec![0; plain.len()];
+            let done = d.decompress(format, packed, &mut out);
+            assert_eq!(done, Ok(Decompressed { read: packed.len(), written: plain.len() }));
+            assert!(out == plain);
+        };
         for level in MIN_LEVEL..=MAX_LEVEL {
-            needs(&format!("Compressor::new({level})"), || Compressor::new(level));
+            let what = format!("level {level}");
+            let mut sizes = vec![0; inputs.len()];
+            let n = needs_later(
+                &what,
+                || Compressor::new(level),
+                |c| {
+                    inputs.iter().zip(&mut sizes).all(|((plain, format), size)| {
+                        let result = c.compress(*format, plain, &mut packed);
+                        *size = *result.as_ref().unwrap_or(&0);
+                        let less = c.compress(*format, plain, &mut packed[..size.saturating_sub(1)]);
+                        assert!(
+                            less == result
+                                || [Err(CompressError::NoSpace), Err(CompressError::NoMemory)].contains(&less)
+                        );
+                        assert!(result.is_ok() || result == Err(CompressError::NoMemory), "{what}: {result:?}");
+                        result.is_ok()
+                    })
+                },
+            );
+            assert_eq!(n == 0, level == 0, "{what}");
             let mut c = Compressor::new(level).unwrap();
-            for n in [0, 1, 1000, if small() { 2000 } else { 300_000 }] {
-                let (plain, format) = (data::any(&mut t.rng, n), t.rng.pick(&FORMATS));
-                let mut packed = vec![0; zmash::compress_bound(format, n)];
-                let mut out = vec![0; n];
-                with_allocations(0, || {
-                    let size = c.compress(format, &plain, &mut packed).unwrap();
-                    let _ = c.compress(format, &plain, &mut packed[size..][..0]);
-                    zmash::crc32(0, &plain);
-                    zmash::adler32(1, &plain);
-                });
-                let size = c.compress(format, &plain, &mut packed).unwrap();
-                let done = with_allocations(0, || d.decompress(format, &packed[..size], &mut out));
-                assert_eq!(done, Ok(Decompressed { read: size, written: n }));
+            for ((plain, format), size) in inputs.iter().zip(sizes) {
+                assert_eq!(c.compress(*format, plain, &mut packed), Ok(size));
+                check(&packed[..size], *format, plain);
             }
+
+            // Streams in one go, in pieces, and with a dictionary. If one fails, it stays like that until it is reset.
+            let new = || StreamCompressor::new(level, Format::Raw);
+            needs_later(&format!("{what}, streams"), new, |c| {
+                inputs.iter().all(|(plain, format)| {
+                    c.reset_with_dictionary(*format, plain);
+                    let mut run = |c: &mut StreamCompressor, input: &[u8], flush| {
+                        let result = c.compress(input, &mut packed, flush);
+                        assert!(result.is_ok() || result == Err(CompressError::NoMemory));
+                        if result.is_err() {
+                            let again = with_allocations(usize::MAX, || c.compress(&[], &mut packed, Flush::Finish));
+                            assert_eq!(again, result);
+                            assert_eq!(c.next_chunk(&mut &[][..], Flush::Finish), Err(CompressError::NoMemory));
+                        }
+                        result.is_ok()
+                    };
+                    let whole = run(c, plain, Flush::Finish) && {
+                        c.reset(*format);
+                        plain.chunks(100_000).all(|part| run(c, part, Flush::Sync)) && run(c, &[], Flush::Finish)
+                    };
+                    c.reset(*format);
+                    let mut rest = &plain[..];
+                    whole
+                        && loop {
+                            match c.next_chunk(&mut rest, Flush::Finish) {
+                                Ok(Some(_)) => (),
+                                Ok(None) => break c.is_done(),
+                                Err(e) => {
+                                    assert_eq!(e, CompressError::NoMemory);
+                                    break false;
+                                }
+                            }
+                        }
+                })
+            });
         }
-        for _ in 0..if small() { 2 } else { 100 } {
+        with_allocations(0, || {
+            zmash::crc32(0, &inputs[0].0);
+            zmash::adler32(1, &inputs[0].0);
+        });
+        let mut d = Decompressor::new();
+        for i in 0..if small() { 2 } else { 100 } {
             let s = random::valid(&mut t.rng, if small() { 500 } else { 100_000 });
             let mut out = vec![0; s.out.len()];
-            let done = with_allocations(0, || d.decompress(Format::Raw, &s.bytes, &mut out));
+            let left = if i < 20 { usize::MAX } else { 0 };
+            let done = with_allocations(left, || d.decompress(Format::Raw, &s.bytes, &mut out));
             assert!(done.is_ok() && out == s.out);
-            let _ = with_allocations(0, || d.decompress(Format::Raw, &s.bytes[..s.bytes.len() / 2], &mut out));
+            let _ = with_allocations(left, || d.decompress(Format::Raw, &s.bytes[..s.bytes.len() / 2], &mut out));
         }
     });
 }
@@ -206,6 +283,11 @@ fn small_stack() {
                     let mut c = subject::Compressor::new(level).unwrap();
                     let n = c.compress(Format::Gzip, &plain, &mut packed).unwrap();
                     d.decompress(Format::Gzip, &packed[..n], &mut vec![0; size]).unwrap();
+                    if let Some(mut c) = subject::StreamCompressor::new(level, Format::Gzip) {
+                        c.reset(Format::Zlib, Some(&plain));
+                        let p = c.compress(&plain, &mut packed, Flush::Finish);
+                        assert_eq!((p.read, p.status), (size, Status::Done));
+                    }
                 }
             };
             std::thread::scope(|scope| {

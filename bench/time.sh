@@ -26,7 +26,8 @@ for v in $vs; do
 		( cd "$d" && # Cargo takes a project's settings from where it is started
 			if [ -n "${RUSTFLAGS+set}" ]; then export RUSTFLAGS="$RUSTFLAGS ${f//+/ }" f=; fi; f=${f//+/"','"}
 			CARGO_TARGET_DIR="$D/$n" locked -s "build $n, ~1 min" cargo build -q --release -p zmash-capi --config "build.rustflags=[${f:+'$f'}]" ) || exit 1
-		cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/capi/include" "$R/bench/adapters/ad_zmash.c" "$D/$n/release/libzmash.a" -o "$D/$n.$X" || exit 1
+		f=; grep -q zmash_stream_compressor "$d/capi/include/zmash.h" || f=-DNO_STREAMS # an older version
+		cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME="\"$n\"" $f -I"$d/capi/include" "$R/bench/adapters/ad_zmash.c" "$D/$n/release/libzmash.a" -o "$D/$n.$X" || exit 1
 	fi
 	l=$l,$D/$n.$X
 done

@@ -8,6 +8,7 @@
  *   -s SIZE,...      cut pieces of these sizes out of every file; 0 is the whole file (default)
  *   -B BYTES         at most so many bytes of pieces per file, taken from all over it
  *   -k IN,OUT        cs, ds: the sizes of the pieces that input and room for output come in (default 65536,65536)
+ *   -k IN,0          cs: every piece is a message, with a flush behind it, in one call with enough room
  *   -n               make a new context for every piece, and count that, too. Otherwise, one does all pieces
  *   -L NAME=LEVEL,.. the levels to run, by the library's own name (such as isa-l=1,2). One -L per library. Default: all
  *   -S A.so:LEVEL,.. d, ds: who makes the streams. Or a folder that -w has made, for those of whole files
@@ -399,7 +400,7 @@ int main(int argc, char **argv)
 	case 'f': for (fmt = 2; fmt >= 0 && strcmp(optarg, fmt_names[fmt]); fmt--) {} if (fmt < 0) die("no such format:", optarg); break;
 	case 's': nsizes = split(optarg, sizes, 64); break;
 	case 'B': budget = strtoull(optarg, NULL, 0); break;
-	case 'k': if (sscanf(optarg, "%zu,%zu", &in_piece, &out_piece) != 2 || !in_piece || !out_piece) die("-k needs two sizes, not", optarg); break;
+	case 'k': if (sscanf(optarg, "%zu,%zu", &in_piece, &out_piece) != 2 || !in_piece) die("-k needs two sizes, not", optarg); break;
 	case 'L': if (nwanted == MAX_LIBS) die("too many -L", NULL); wanted[nwanted++] = optarg; break;
 	case 'S': nmakers = split(optarg, maker_paths, MAX_LIBS); break;
 	case 'w': write_to = optarg; break;
@@ -413,6 +414,7 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(mode, "c") && strcmp(mode, "cs") && strcmp(mode, "d") && strcmp(mode, "ds") && strcmp(mode, "k")) die("no such mode:", mode);
 	compressing = *mode == 'c'; streaming = mode[1] == 's'; sums = *mode == 'k';
+	if (!out_piece && !compressing) die("only a compressor has flushes: -k", NULL);
 #ifdef __APPLE__
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* the fast cores */
 #endif

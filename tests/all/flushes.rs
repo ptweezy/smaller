@@ -1,0 +1,308 @@
+//! Tests of compression in pieces, where it matters how they are cut and where the flushes are. All other tests of the
+//! compressor also do that, but with random ones.
+use crate::util::check::{FORMATS, Tester};
+use crate::util::data;
+use crate::util::flushes::{Cuts, Packed, check_flushes, compress};
+use crate::util::harness::{all_cases, random_cases};
+use crate::util::reference::{self, adler32};
+use crate::util::stream::Stream;
+use crate::util::subject::{self, Compressor, StreamCompressor};
+use zmash::{Flush, Format, Status};
+
+fn levels() -> u64 {
+    subject::levels().count() as u64
+}
+/// One level after the other
+fn new(t: &Tester, format: Format) -> Option<StreamCompressor> {
+    StreamCompressor::new((t.case % levels()) as u32, format)
+}
+/// The whole stream with one call. There is always enough room.
+fn at_once(c: &mut StreamCompressor, plain: &[u8]) -> Vec<u8> {
+    let mut packed = vec![0; c.compress_bound(plain.len())];
+    let p = c.compress(plain, &mut packed, Flush::Finish);
+    assert_eq!((p.read, p.status), (plain.len(), Status::Done));
+    packed.truncate(p.written);
+    packed
+}
+
+#[test]
+fn every_cut() {
+    // Two pieces of input or of output, with all possible sizes, and all flushes between them
+    all_cases(20 * levels(), |t| {
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = new(t, format) else { return };
+        let n = t.rng.pick(&[0, 1, 5, 70, 300]);
+        let plain = data::any(&mut t.rng, n);
+        let whole = at_once(&mut c, &plain);
+        for cut in 0..=plain.len() {
+            for flush in [Flush::None, Flush::Sync, Flush::Full] {
+                c.reset(format, None);
+                let mut bytes = vec![0; c.compress_bound(cut)];
+                let p = c.compress(&plain[..cut], &mut bytes, flush);
+                assert_eq!((p.read, p.status), (cut, Status::NeedsInput));
+                bytes.truncate(p.written);
+                let mut packed = Packed { bytes, flushes: vec![] };
+                if flush != Flush::None {
+                    packed.flushes.push((flush, cut, p.written));
+                }
+                packed.bytes.extend(at_once(&mut c, &plain[cut..]));
+                check_flushes(t, format, &plain, &packed, &format!("{flush:?} at {cut}"));
+                assert!(flush != Flush::None || packed.bytes == whole, "a cut at {cut} makes a difference");
+            }
+        }
+        for cut in 0..=whole.len() {
+            c.reset(format, None);
+            let mut bytes = vec![0; whole.len()];
+            let (a, b) = bytes.split_at_mut(cut);
+            let p = c.compress(&plain, a, Flush::Finish);
+            assert_eq!(p.written, cut);
+            assert_eq!(p.status, if cut == whole.len() { Status::Done } else { Status::NeedsOutput });
+            let q = c.compress(&plain[p.read..], b, Flush::Finish);
+            assert_eq!((p.read + q.read, q.written, q.status), (n, whole.len() - cut, Status::Done));
+            assert!(bytes == whole, "a cut at {cut} of the output makes a difference");
+        }
+    });
+}
+
+#[test]
+fn large_streams() {
+    // Much more than what is compressed together, with pieces that are smaller or larger than that
+    const SIZES: [usize; 8] = [1, 64, 1000, 4096, 32768, 65536, 100_000, 1 << 20];
+    random_cases(12 * levels(), |t| {
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = new(t, format) else { return };
+        let n = 100_000 + t.rng.skewed(3_000_000);
+        let plain = data::any(&mut t.rng, n);
+        let mut before: Option<Vec<u8>> = None;
+        for flush in [0, 0, 1 + t.rng.skewed(100)] {
+            let least = if n > 400_000 { 2 } else { 0 };
+            // If all of the input comes with one call, then that's the same as compression in one go.
+            let input = SIZES[t.rng.range(least, if flush == 0 { 5 } else { 7 })];
+            let output = SIZES[t.rng.range(least, 7)];
+            let cuts = Cuts { input, output, flush };
+            c.reset(format, None);
+            let packed = compress(&mut c, &mut t.rng, cuts, &plain);
+            t.check(format, &packed.bytes, n);
+            check_flushes(t, format, &plain, &packed, &format!("{cuts:?}"));
+            if flush == 0 {
+                assert!(before.is_none_or(|b| b == packed.bytes), "{cuts:?}: the cuts make a difference");
+                before = Some(packed.bytes);
+            } else {
+                before = None;
+            }
+        }
+    });
+}
+
+#[test]
+fn messages() {
+    // Short pieces with a flush behind each, which come out at once
+    random_cases(60 * levels(), |t| {
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = new(t, format) else { return };
+        let max = t.rng.pick(&[20, 100, 1000, 10_000, 100_000]);
+        let plain = data::any(&mut t.rng, 300_000);
+        let mut packed = Packed { bytes: vec![], flushes: vec![] };
+        let mut at = 0;
+        while at < plain.len() && packed.flushes.len() < 500 {
+            let message = &plain[at..][..t.rng.skewed(max + 1).min(plain.len() - at)];
+            let flush = if t.rng.one_in(20) { Flush::Full } else { Flush::Sync };
+            let mut out = vec![0; c.compress_bound(message.len())];
+            let p = c.compress(message, &mut out, flush);
+            assert_eq!((p.read, p.status), (message.len(), Status::NeedsInput));
+            packed.bytes.extend(&out[..p.written]);
+            at += message.len();
+            packed.flushes.push((flush, at, packed.bytes.len()));
+        }
+        packed.bytes.extend(at_once(&mut c, &[]));
+        t.check(format, &packed.bytes, at);
+        check_flushes(t, format, &plain[..at], &packed, "messages");
+    });
+}
+
+#[test]
+fn dictionaries() {
+    const SIZES: [usize; 12] = [0, 1, 2, 3, 100, 3000, 32767, 32768, 32769, 40_000, 65_536, 200_000];
+    all_cases(3 * SIZES.len() as u64 * levels(), |t| {
+        let (level, size) = ((t.case % levels()) as u32, SIZES[(t.case / levels()) as usize % SIZES.len()]);
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = new(t, format) else { return };
+        let dictionary = data::any(&mut t.rng, size);
+        // Something else, parts of the dictionary, or the start of it, which is too far away if it is large
+        let n = t.rng.skewed(100_000);
+        let mut plain = data::any(&mut t.rng, n);
+        for _ in 0..t.rng.below(5) {
+            let from = t.rng.below(size + 1);
+            plain.extend(&dictionary[from..][..t.rng.skewed(size - from + 1).min(20_000)]);
+        }
+        if t.rng.one_in(2) {
+            // The compressor has seen something else before.
+            let other = data::any(&mut t.rng, 1000);
+            let _ = c.compress(&other, &mut [0; 100], t.rng.pick(&[Flush::None, Flush::Sync]));
+        }
+        c.reset(format, Some(&dictionary));
+        let cuts = Cuts::random(&mut t.rng, plain.len());
+        let packed = compress(&mut c, &mut t.rng, cuts, &plain);
+        let what = format!("level {level}, {format:?}, a dictionary of {size} bytes, {cuts:?}");
+        // The dictionary in stored blocks, and behind that what refers to it
+        let used = if format == Format::Gzip { &[] } else { &dictionary[size.saturating_sub(32768)..] };
+        let mut whole = Stream::new();
+        whole.stored(false, 0, used);
+        let mut bytes = &packed.bytes[..];
+        if format == Format::Zlib && size > 0 {
+            let (header, rest) = bytes.split_at(6);
+            assert!(header[0] == 0x78 && header[1] & 0x20 != 0, "{what}: the header doesn't say that there is one");
+            assert_eq!(u16::from_be_bytes([header[0], header[1]]) % 31, 0, "{what}: header");
+            assert_eq!(header[2..], adler32(&dictionary).to_be_bytes(), "{what}: which dictionary?");
+            bytes = rest;
+        } else if format == Format::Zlib {
+            bytes = &bytes[2..];
+        } else if format == Format::Gzip {
+            bytes = &bytes[10..];
+        }
+        whole.bytes.extend(bytes);
+        let v = reference::decompress(Format::Raw, &whole.bytes, used.len() + plain.len());
+        let done = v.result.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(v.output[used.len()..] == plain, "{what}: wrong output");
+        t.check(Format::Raw, &whole.bytes[..done.read], done.written);
+        let trailer = match format {
+            Format::Raw => vec![],
+            Format::Zlib => adler32(&plain).to_be_bytes().to_vec(),
+            Format::Gzip => [reference::crc32(&plain).to_le_bytes(), (plain.len() as u32).to_le_bytes()].concat(),
+        };
+        assert_eq!(whole.bytes[done.read..], trailer, "{what}: trailer");
+    });
+}
+
+#[test]
+fn dictionaries_help() {
+    // A small piece of it costs next to nothing.
+    all_cases(20 * levels(), |t| {
+        let Some(mut c) = new(t, Format::Raw).filter(|_| !t.case.is_multiple_of(levels())) else { return };
+        let mut dictionary = vec![0; t.rng.range(500, 32_768)];
+        t.rng.fill(&mut dictionary);
+        let from = t.rng.below(dictionary.len() - 400);
+        c.reset(Format::Raw, Some(&dictionary));
+        let n = at_once(&mut c, &dictionary[from..from + 400]).len();
+        assert!(n < 100, "level {}: {n} bytes", t.case % levels());
+    });
+}
+
+#[test]
+fn after_the_end() {
+    all_cases(10 * levels(), |t| {
+        let format = t.rng.pick(&FORMATS);
+        let level = (t.case % levels()) as u32;
+        let Some(mut c) = new(t, format) else { return };
+        for _ in 0..10 {
+            // The same as from a new one, whatever happened before, and also if the last stream wasn't finished
+            let n = t.rng.skewed(100_000);
+            let plain = data::any(&mut t.rng, n);
+            let mut one_go = vec![0; subject::compress_bound(format, n)];
+            let size = Compressor::new(level).unwrap().compress(format, &plain, &mut one_go).unwrap();
+            assert!(at_once(&mut c, &plain) == one_go[..size], "level {level}: not the same as in one go");
+            for flush in [Flush::None, Flush::Sync, Flush::Full, Flush::Finish] {
+                let (n, mut out) = (t.rng.skewed(100), [0; 100]);
+                let p = c.compress(&plain[..n.min(plain.len())], &mut out[..n], flush);
+                assert_eq!((p.read, p.written, p.status), (0, 0, Status::Done));
+                let mut rest = &plain[..];
+                assert!(c.next_chunk(&mut rest, flush).is_none() && rest.len() == plain.len());
+            }
+            c.reset(format, None);
+            if t.rng.one_in(2) {
+                let _ = c.compress(&plain, &mut out_of(n / 3), t.rng.pick(&[Flush::None, Flush::Full, Flush::Finish]));
+                c.reset(format, None);
+            }
+        }
+    });
+}
+fn out_of(n: usize) -> Vec<u8> {
+    vec![0; n]
+}
+
+#[cfg(feature = "std")]
+mod writers {
+    use super::levels;
+    use crate::util::check::FORMATS;
+    use crate::util::data;
+    use crate::util::harness::random_cases;
+    use crate::util::reference;
+    use crate::util::rng::Rng;
+    use std::cell::RefCell;
+    use std::io::{ErrorKind, Result, Write};
+    use std::rc::Rc;
+    use zmash::CompressWriter;
+
+    /// A writer that takes a few bytes at a time, and sometimes none
+    struct Slow {
+        bytes: Rc<RefCell<Vec<u8>>>,
+        most: usize,
+        rng: Rng,
+    }
+    impl Write for Slow {
+        fn write(&mut self, data: &[u8]) -> Result<usize> {
+            match self.rng.below(10) {
+                0 => return Err(ErrorKind::Interrupted.into()),
+                1 => return Err(ErrorKind::WouldBlock.into()),
+                _ => {}
+            }
+            let n = data.len().min(self.rng.skewed(self.most) + 1);
+            self.bytes.borrow_mut().extend(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn writers() {
+        random_cases(20 * levels(), |t| {
+            let (level, format) = ((t.case % levels()) as u32, t.rng.pick(&FORMATS));
+            let bytes = Rc::new(RefCell::new(Vec::new()));
+            let slow = |rng: &mut Rng| {
+                let most = rng.pick(&[1, 100, 1 << 20]);
+                Slow { bytes: bytes.clone(), most, rng: Rng::new(rng.next64()) }
+            };
+            // The only error is that the other writer isn't ready. Then it goes on later, and nothing is lost.
+            let ready = |e: std::io::Error| assert_eq!(e.kind(), ErrorKind::WouldBlock);
+            let mut w = CompressWriter::new(level, format, slow(&mut t.rng)).unwrap();
+            for _ in 0..3 {
+                let most = t.rng.pick(&[3000, 3000, 300_000]);
+                let n = t.rng.skewed(most);
+                let (plain, max) = (data::any(&mut t.rng, n), t.rng.skewed(n + 1) + 1);
+                let (mut at, mut flushes) = (0, 0);
+                while at < n {
+                    let piece = &plain[at..][..t.rng.below(max + 1).min(n - at)];
+                    match w.write(piece) {
+                        Ok(taken) => {
+                            assert!(taken <= piece.len() && (taken > 0 || piece.is_empty()));
+                            at += taken;
+                        }
+                        Err(e) => ready(e),
+                    }
+                    if t.rng.one_in(10) && flushes < 5 {
+                        while let Err(e) = w.flush() {
+                            ready(e);
+                        }
+                        let v = reference::decompress(format, &bytes.borrow(), n);
+                        assert!(
+                            v.output == plain[..at],
+                            "level {level}, {format:?}: not everything is there after a flush"
+                        );
+                        flushes += 1;
+                    }
+                }
+                while let Err(e) = w.finish() {
+                    ready(e);
+                }
+                assert_eq!(w.write(b"more").unwrap(), 0, "it takes more after the end");
+                let packed = bytes.take();
+                assert!(t.check(format, &packed, n).output == plain, "level {level}, {format:?}: wrong output");
+                drop(w.replace(slow(&mut t.rng)));
+            }
+            drop(w.into_inner());
+            assert!(bytes.take().is_empty());
+        });
+    }
+}

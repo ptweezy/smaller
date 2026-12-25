@@ -1,6 +1,7 @@
 //! The few things around memory that Rust only offers as unsafe functions, in a form that is safe to use:
 //! SIMD loads and stores that take arrays instead of pointers, and large structures of zeros on the heap.
 #![allow(dead_code)]
+use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 
 /// Types for which any bytes are a valid value, and which have no padding
@@ -53,9 +54,26 @@ pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
     const { assert!(size_of::<T>() != 0) };
     // SAFETY: the memory has the size and alignment of T, and T allows zeros.
     unsafe {
-        let p = alloc::alloc::alloc_zeroed(core::alloc::Layout::new::<T>()).cast::<T>();
+        let p = zeros(Layout::new::<T>()).cast::<T>();
         if p.is_null() { None } else { Some(Box::from_raw(p)) }
     }
+}
+/// The part of it that is the same for all types
+///
+/// # Safety
+/// The size isn't 0.
+#[inline(never)]
+unsafe fn zeros(layout: Layout) -> *mut u8 {
+    // SAFETY: what the caller promises
+    unsafe { alloc_zeroed(layout) }
+}
+
+/// What is there already, or else new memory, or `None` if that runs out
+pub(crate) fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Option<&mut T> {
+    if memory.is_none() {
+        *memory = zeroed();
+    }
+    memory.as_deref_mut()
 }
 
 #[cfg(any(

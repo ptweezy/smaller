@@ -5,10 +5,10 @@ use crate::util::memory::{Buffer, Place};
 use crate::util::native::Settings;
 use crate::util::rng::Rng;
 use crate::util::subject::{self, Compressor};
-use crate::util::{data, random};
+use crate::util::{data, flushes, random};
 use zmash::Format;
 
-/// Compresses this with one level, also into buffers of other sizes, and has the result decoded by everyone.
+/// Compresses this with one level, also into buffers of other sizes and in pieces, and has the result decoded by everyone.
 pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: usize) {
     let bound = subject::compress_bound(format, plain.len());
     let (mut input, mut output) = (Buffer::new(plain.len()), Buffer::new(2 * bound));
@@ -52,6 +52,7 @@ pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: us
 
     t.check_valid(format, &packed, plain);
     t.check_judges(format, &packed, plain);
+    flushes::check(t, format, level, plain, &packed);
 }
 
 #[test]

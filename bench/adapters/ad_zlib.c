@@ -17,6 +17,7 @@ typedef mz_stream zs;
 #define Z_BUF_ERROR MZ_BUF_ERROR
 #define Z_FINISH MZ_FINISH
 #define Z_NO_FLUSH MZ_NO_FLUSH
+#define Z_SYNC_FLUSH MZ_SYNC_FLUSH
 #define Z_DEFLATED MZ_DEFLATED
 #define Z_DEFAULT_STRATEGY MZ_DEFAULT_STRATEGY
 #else
@@ -52,6 +53,14 @@ static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t c
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
 	zs *s = p; size_t ip = 0, op = 0; int r; if (s->total_out) Z(deflateReset)(s);
 	s->avail_in = 0; s->avail_out = 0; s->next_out = out;
+	if (!oc) { /* messages */
+		s->avail_out = (unsigned)cap;
+		for (; ip < n; ip += ic) {
+			s->next_in = (void *)(in + ip); s->avail_in = (unsigned)R_MIN(ic, n - ip);
+			if (Z(deflate)(s, Z_SYNC_FLUSH) != Z_OK || s->avail_in) return R_FAIL;
+		}
+		return Z(deflate)(s, Z_FINISH) == Z_STREAM_END ? cap - s->avail_out : R_FAIL;
+	}
 	do {
 		if (!s->avail_in && ip < n) { size_t k = R_MIN(ic, n - ip); s->next_in = (void *)(in + ip); s->avail_in = (unsigned)k; ip += k; }
 		if (!s->avail_out) { size_t k = R_MIN(oc, cap - op); if (!k) return R_FAIL; s->next_out = out + op; s->avail_out = (unsigned)k; op += k; }

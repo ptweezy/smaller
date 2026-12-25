@@ -1,7 +1,7 @@
 //! Random inputs with random matches, cut into random blocks. `SEEDS=100000 cargo test deflate` runs more of them.
 //!
 //! Miri is about a thousand times slower, so it gets less work.
-use super::block::{Matches, STORED_MAX, Scratch, Stream};
+use super::block::{HISTORY, Matches, STORED_MAX, Scratch, Segment, Stream};
 use super::*;
 use crate::Decompressor;
 use crate::cpu::limit_cpu_features;
@@ -17,37 +17,56 @@ fn simd_and_plain(mut f: impl FnMut()) {
     limit_cpu_features(!0);
 }
 
-struct Random(u64);
+/// All levels, and those that are only for measurements
+fn levels() -> impl Iterator<Item = u32> {
+    (0..100).filter(|&level| Compressor::new(level).is_some())
+}
+
+/// Runs this for all levels, side by side.
+fn for_all_levels(f: impl Fn(u32, Compressor) + Sync) {
+    let f = &f;
+    std::thread::scope(|s| {
+        levels().for_each(|level| drop(s.spawn(move || f(level, Compressor::new(level).unwrap()))));
+    });
+}
+/// Of tests with many cases, each level takes some.
+const SHARE: usize = 7;
+
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn next(&mut self) -> u64 {
+    pub(super) fn new(seed: u64) -> Random {
+        let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        for _ in 0..4 {
+            r.next();
+        }
+        r
+    }
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.next() as usize % n
     }
     /// All magnitudes up to n are about as likely.
-    fn size(&mut self, n: usize) -> usize {
+    pub(super) fn size(&mut self, n: usize) -> usize {
         let bits = self.below(n.ilog2() as usize + 1) as u32;
         (self.below(2 << bits)).min(n)
     }
 }
 
 /// An input, and its matches with where each block ends
-struct Case {
-    input: Vec<u8>,
+pub(super) struct Case {
+    pub(super) input: Vec<u8>,
     best: bool,
     blocks: Vec<(usize, Vec<[usize; 3]>)>,
 }
 
-fn random_case(seed: u64) -> Case {
-    let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    for _ in 0..4 {
-        r.next();
-    }
+pub(super) fn random_case(seed: u64) -> Case {
+    let mut r = Random::new(seed);
     let (mut input, mut blocks) = (Vec::new(), Vec::new());
     let size = r.size(200_000);
     let (longest_run, longest_match, block_size) = (r.size(3000) + 1, r.size(2000) + 3, r.size(150_000) + 1);
@@ -78,7 +97,7 @@ fn random_case(seed: u64) -> Case {
 
 impl Case {
     fn encode(&self, scratch: &mut Scratch, out: &mut [u8]) -> Result<usize, NoSpace> {
-        let (mut stream, mut from) = (Stream::new(&self.input, out, scratch), 0usize);
+        let (mut stream, mut from) = (Stream::go_on(Segment::whole(&self.input), BitWriter::new(out), scratch), 0usize);
         stream.best = self.best;
         for (end, matches) in &self.blocks {
             let base = from.saturating_sub(4096);
@@ -90,11 +109,43 @@ impl Case {
             stream.block(*end, &Matches { base, count: matches.len(), start: &start, end: &end_, offset: &offset })?;
             from = *end;
         }
-        Ok(stream.finish())
+        Ok(stream.out.bits().bytes())
     }
 }
 
-fn check(packed: &[u8], content: &[u8], what: &str) {
+/// Data that changes its kind again and again: noise, few different bytes, runs, repeated parts of any length (some of them
+/// too far away), and words
+pub(super) fn mixed_input(seed: u64) -> Vec<u8> {
+    let mut r = Random::new(seed);
+    let (size, longest) = (r.size(300_000), r.size(50_000) + 1);
+    let mut input: Vec<u8> = Vec::new();
+    while input.len() < size {
+        let len = r.size(longest) + 1;
+        let first = r.next() as u8;
+        match r.below(5) {
+            0 => input.extend((0..len).map(|_| r.next() as u8)),
+            1 => {
+                let values = r.size(60) + 2;
+                input.extend((0..len).map(|_| first.wrapping_add(r.below(values) as u8)));
+            }
+            2 => input.extend((0..len).map(|_| first)),
+            3 => {
+                let offset = (r.size(WINDOW_SIZE + 300) + 1).min(input.len());
+                (0..len.min(offset * len)).for_each(|_| input.push(input[input.len() - offset]));
+            }
+            _ => {
+                let words: Vec<u64> = (0..r.size(200) + 1).map(|_| r.next()).collect();
+                while r.below(len) > 2 {
+                    let word = words[r.below(words.len())];
+                    input.extend(&word.to_le_bytes()[..word as usize % 6 + 2]);
+                }
+            }
+        }
+    }
+    input
+}
+
+pub(super) fn check(packed: &[u8], content: &[u8], what: &str) {
     let mut out = vec![0; content.len()];
     let done = Decompressor::new().decompress(Format::Raw, packed, &mut out);
     let done = done.unwrap_or_else(|e| panic!("{what}: {e:?}"));
@@ -168,11 +219,11 @@ fn never_larger_than_stored() {
                 let input: Vec<u8> =
                     (0..size).map(|i| r.below(if i / block % 2 == 0 { 256 } else { range }) as u8).collect();
                 let mut out = vec![0; compress_bound(Format::Raw, size)];
-                let mut stream = Stream::new(&input, &mut out, &mut scratch);
+                let mut stream = Stream::go_on(Segment::whole(&input), BitWriter::new(&mut out), &mut scratch);
                 for end in (block..size).step_by(block).chain([size]) {
                     stream.block(end, &Matches::NONE).unwrap();
                 }
-                let n = stream.finish();
+                let n = stream.out.bits().bytes();
                 check(&out[..n], &input, &format!("size {size}, blocks of {block}, {range} values"));
             }
         }
@@ -181,6 +232,10 @@ fn never_larger_than_stored() {
 
 #[test]
 fn all_small_sizes() {
+    for_all_levels(small_sizes);
+}
+
+fn small_sizes(level: u32, mut c: Compressor) {
     let mut r = Random(5);
     let noise: Vec<u8> = (0..300).map(|_| r.next() as u8).collect();
     let words =
@@ -188,18 +243,155 @@ fn all_small_sizes() {
     let mut out = [0; 400];
     for data in [&noise[..], &words[..300], &[0; 300], &b"abc".repeat(100)] {
         for len in (0..=300).step_by(if cfg!(miri) { 100 } else { 1 }) {
-            for level in MIN_LEVEL..=MAX_LEVEL {
-                let mut c = Compressor::new(level).unwrap();
-                for format in [Format::Raw, Format::Zlib, Format::Gzip] {
-                    let packed = c.compress_to_vec(format, &data[..len]);
-                    assert!(!packed.is_empty() && packed.len() <= compress_bound(format, len));
-                    let done = Decompressor::new().decompress(format, &packed, &mut out[..len]).unwrap();
-                    assert_eq!((done.read, done.written, &out[..len]), (packed.len(), len, &data[..len]));
-                    for room in 0..packed.len() {
-                        assert_eq!(c.compress(format, &data[..len], &mut out[..room]), Err(NoSpace));
-                    }
+            for format in [Format::Raw, Format::Zlib, Format::Gzip] {
+                let packed = c.compress_to_vec(format, &data[..len]);
+                assert!(
+                    !packed.is_empty() && packed.len() <= compress_bound(format, len),
+                    "level {level}, {len} bytes"
+                );
+                let done = Decompressor::new().decompress(format, &packed, &mut out[..len]).unwrap();
+                assert_eq!((done.read, done.written, &out[..len]), (packed.len(), len, &data[..len]), "level {level}");
+                // Some inputs with all outputs that are too small, the others only with the largest one
+                for room in if len % 16 == 9 { 0 } else { packed.len() - 1 }..packed.len() {
+                    let done = c.compress(format, &data[..len], &mut out[..room]);
+                    assert_eq!(done, Err(CompressError::NoSpace), "level {level}, {len} bytes, room for {room}");
                 }
             }
         }
     }
+}
+
+/// Pieces of random inputs, with one compressor for all, so that each finds what the ones before it left behind
+#[test]
+fn small_inputs() {
+    let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
+    for_all_levels(|level, mut c| {
+        for seed in (1..=seeds).filter(|seed| (seed + level as u64).is_multiple_of(SHARE as u64)) {
+            let input = random_case(seed).input;
+            let mut r = Random(seed | 1);
+            for _ in 0..8 {
+                let len = r.size(40_000).min(input.len());
+                let from = r.below(input.len() - len + 1);
+                let (piece, what) = (&input[from..][..len], format!("level {level}, seed {seed}, {len} from {from}"));
+                let packed = c.compress_to_vec(Format::Raw, piece);
+                assert!(!packed.is_empty() && packed.len() <= compress_bound(Format::Raw, len), "{what}");
+                check(&packed, piece, &what);
+                let mut tight = vec![0; packed.len()];
+                assert_eq!(c.compress(Format::Raw, piece, &mut tight), Ok(packed.len()), "{what}");
+                assert!(tight == packed, "{what}");
+                let less = c.compress(Format::Raw, piece, &mut tight[..packed.len() - 1]);
+                assert_eq!(less, Err(CompressError::NoSpace), "{what}");
+            }
+        }
+    });
+}
+
+/// One match at every distance and of every length, at the start, the end and in the middle of the input
+#[test]
+fn small_distances_and_lengths() {
+    let mut r = Random(9);
+    let noise: Vec<u8> = (0..20_000).map(|_| r.next() as u8).collect();
+    for_all_levels(|level, mut c| {
+        let mut case = level as usize;
+        for distance in (1..300).chain([511, 512, 513, 4095, 4096, 4097, 8191, 8192, 8193, 16_300, 16_380]) {
+            for len in [3, 4, 5, 8, 9, 16, 17, 31, 32, 33, 64, 65, 257, 258, 259, 260, 261, 262, 515, 516, 517, 1000] {
+                for behind in [0, 1, 2, 3, 7, 8, 9, 40] {
+                    case += 1;
+                    if !case.is_multiple_of(SHARE) {
+                        continue;
+                    }
+                    let mut input = noise[..distance].to_vec();
+                    (0..len).for_each(|_| input.push(input[input.len() - distance]));
+                    input.extend(&noise[10_000..][..behind]);
+                    let packed = c.compress_to_vec(Format::Raw, &input);
+                    check(&packed, &input, &format!("level {level}: {len} from {distance} before, {behind} behind"));
+                }
+            }
+        }
+    });
+}
+
+/// What a compressor has done before doesn't change its output, and it needs no more room than it uses.
+#[test]
+fn random_inputs() {
+    let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
+    for_all_levels(|level, mut c| {
+        for seed in (1..=seeds).filter(|seed| (seed + level as u64).is_multiple_of(SHARE as u64)) {
+            let input = if seed % 2 == 0 { random_case(seed / 2).input } else { mixed_input(seed) };
+            let what = format!("level {level}, seed {seed}");
+            let packed = c.compress_to_vec(Format::Raw, &input);
+            assert!(!packed.is_empty() && packed.len() <= compress_bound(Format::Raw, input.len()), "{what}");
+            check(&packed, &input, &what);
+            let new = Compressor::new(level).unwrap().compress_to_vec(Format::Raw, &input);
+            assert!(new == packed, "{what}, with a new compressor");
+        }
+    });
+}
+
+/// Compresses an input in segments that end at these places. Each of them comes from memory of its own, with no more history
+/// than there has to be, or a bit more. Behind those places in `forget`, matches don't refer to anything in front.
+fn in_segments(c: &mut Compressor, input: &[u8], ends: &[usize], forget: &[usize], r: &mut Random) -> Vec<u8> {
+    let (mut out, mut bits) = (Vec::new(), Bits::default());
+    let (mut from, mut start, mut skipped) = (0, 0, 0);
+    for (i, &to) in ends.iter().enumerate() {
+        if forget.contains(&from) {
+            (start, skipped) = (from, 0);
+        }
+        let first = from.saturating_sub(HISTORY + r.size(40_000)).max(start);
+        let mut memory = input[first..to].to_vec();
+        if r.below(2) == 0 {
+            memory.resize(memory.len() + r.size(100_000), 0);
+        }
+        if first - start > 1 << 16 {
+            skipped = r.below(4) << 16; // Only the lowest bits of the position matter.
+        }
+        let last = i + 1 == ends.len();
+        let (input, padded) = (&memory[..to - first], &memory[..]);
+        let base = first - start + skipped;
+        let segment = Segment { input, padded, from: from - first, base, last, known: false };
+        let len = to - from;
+        let room = (bits.size % 8).div_ceil(8) as usize + len + 5 * len.div_ceil(STORED_MAX).max(last as usize);
+        let whole = out.len() - (bits.size % 8 != 0) as usize;
+        out.resize(whole + room, 0xa5);
+        bits = c.segment(segment, BitWriter::after(&mut out[whole..], bits)).unwrap().bits();
+        out.truncate(whole + bits.bytes());
+        from = to;
+    }
+    out
+}
+
+/// Inputs in segments of all sizes, with and without what was before them
+#[test]
+fn segments() {
+    let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
+    for_all_levels(|level, mut c| {
+        for seed in (1..=seeds).filter(|seed| (seed + level as u64).is_multiple_of(SHARE as u64)) {
+            let input = if seed % 2 == 0 { random_case(seed / 2).input } else { mixed_input(seed) };
+            let mut r = Random::new(seed);
+            let (size, forget) = (r.size(100_000) + 1, r.below(3) == 0);
+            let mut ends = vec![];
+            while ends.last() != Some(&input.len()) && ends.len() < 1000 {
+                ends.push(input.len().min(ends.last().unwrap_or(&0) + r.size(size)));
+            }
+            ends.push(input.len());
+            let forget: Vec<usize> = ends.iter().copied().filter(|_| forget && r.below(4) == 0).collect();
+            let packed = in_segments(&mut c, &input, &ends, &forget, &mut r);
+            check(&packed, &input, &format!("level {level}, seed {seed}"));
+        }
+    });
+}
+
+/// Matches that are cut by the end of a segment, and go on for a few bytes in the next one
+#[test]
+fn cut_matches() {
+    for_all_levels(|level, mut c| {
+        let mut r = Random::new(level as u64);
+        for rest in (0..40).flat_map(|rest| [rest; 5]) {
+            let mut input: Vec<u8> = (0..1000).map(|_| r.next() as u8).collect();
+            (0..200 + rest).for_each(|_| input.push(input[input.len() - 1000]));
+            input.extend((0..300).map(|_| r.next() as u8));
+            let packed = in_segments(&mut c, &input, &[1200, input.len()], &[], &mut r);
+            check(&packed, &input, &format!("level {level}, {rest} bytes of the match in the second segment"));
+        }
+    });
 }

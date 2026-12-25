@@ -9,6 +9,22 @@ pub(crate) struct BitWriter<'a> {
     last: u64,
 }
 
+/// What is known about an output, and what the next one has to know if the stream goes on there
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Bits {
+    /// How many there are
+    pub(crate) size: u64,
+    /// The last 64 of them, the latest one at the top
+    last: u64,
+}
+
+impl Bits {
+    /// How many bytes they take. If the last one isn't complete, the rest of it are zeros.
+    pub(crate) fn bytes(self) -> usize {
+        self.size.div_ceil(8) as usize
+    }
+}
+
 /// A piece of the output that is as long as this can be written without checks, because all positions in it are
 /// 16-bit numbers of bits.
 pub(crate) type Window = [u8; 8192 + 8];
@@ -75,7 +91,12 @@ impl Tail<'_> {
 
 impl<'a> BitWriter<'a> {
     pub(crate) fn new(out: &'a mut [u8]) -> BitWriter<'a> {
-        BitWriter { out, size: 0, last: 0 }
+        BitWriter::after(out, Bits::default())
+    }
+
+    /// Goes on behind the last output. If that ended with a byte that isn't complete, it is the first one here.
+    pub(crate) fn after(out: &'a mut [u8], bits: Bits) -> BitWriter<'a> {
+        BitWriter { out, size: bits.size % 8, last: bits.last }
     }
 
     /// How many bits there are so far
@@ -145,9 +166,8 @@ impl<'a> BitWriter<'a> {
         self.last = u64::from_le_bytes(last);
     }
 
-    /// Fills the last byte with zeros and returns the size of it all in bytes.
-    pub(crate) fn finish(self) -> usize {
-        self.size.div_ceil(8) as usize
+    pub(crate) fn bits(self) -> Bits {
+        Bits { size: self.size, last: self.last }
     }
 }
 

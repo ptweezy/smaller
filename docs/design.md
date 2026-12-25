@@ -248,9 +248,21 @@ This is the plan. The [README](../README.md) says what exists today.
 - **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces. [The results](../RESULTS.md) count it, for this library and for others.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part gets a good version in plain code for all of them first, including 32-bit and big-endian ones, then SIMD versions for the instructions that most CPUs have (AVX2, NEON), and AVX-512 last. The best one is chosen at run time.
 - **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. Built with gcc `-O2` for any x86-64 CPU, miniz has 36 KB of code and read-only data (without its functions for zip files), zlib 66 KB (without those for files) and libdeflate 88 KB. ISA-L's DEFLATE part alone has about 200 KB. So 60 KB is the limit for all levels together. The compiler gets settings that keep it from making copies of loops and larger functions (`.cargo/config.toml`). That saves 6 to 9% of the decoder, the block encoder and the checksums, and 15 to 35% of the match finders, and nothing gets slower by more than a few percent.
-- **API**: one-shot compression and decompression first, like libdeflate, then streaming in both directions. A zlib-compatible layer can come last.
+- **API**: compression and decompression in one go, like libdeflate, and both in pieces. For compression, that [is there](#compression-in-pieces). A zlib-compatible layer can come last.
 - **Levels**: 0 stored, 1 to 4 pipeline, 5 to 10 sorted search, 11 and 12 binary trees, above that the smallest output.
 - **Safety**: the decoder never reads or writes outside its buffers, for any input. Compression output never exceeds a bound known in advance.
+
+## Compression in pieces
+
+There is only one encoder here, too. A match finder gets a segment: a slice, and the place in it where the new bytes begin. It compresses all of them into complete blocks, and can refer to the 32 KB in front of them. Compression in one go is a single segment with everything in it. So pieces cost nothing there, and a stream that ends before its first segment is full gives the same output as in one go.
+
+**Input** waits behind the last 32 KB of the stream until there are 64 KB, or until the caller wants a flush. Then all of that is compressed as one segment, which ends with a whole block. So the match finders and the block encoder never have to stop half way, and nothing they do has to be kept for the next call except what they know about the last 32 KB. The price is 0.01% of size with today's level 1 (all Silesia files): its blocks are hardly ever larger anyway, and a match that would go on in the next segment does so at the start of it. The tables of the match finders have positions in the stream, modulo 64 KB, so they are still right when the last 32 KB move to the front of the buffer. A preset dictionary is a history that is there from the start: the match finder goes through it, and nothing is encoded.
+
+**Output** goes right to the caller if there is enough room for the worst case. Otherwise, it goes into a buffer of 64 KB, from which the caller gets it in as many pieces as it takes, or reads it where it is. Only the bits of an incomplete byte have to go on in the next segment.
+
+**A flush** ends the segment, and puts an empty stored block behind it, like zlib. So everything so far comes out in whole bytes. After a full flush, the next segment has no history.
+
+**Memory** comes when it is first needed. A stream of up to 14 KB waits in 16 KB, any other one in 98 KB. If the caller always has enough room for the output, there is no buffer for it. All memory is zeros from the system, and what nobody writes to takes no room there.
 
 ## Steps
 
@@ -263,7 +275,7 @@ Each step ends with tests, fuzzing and an updated results table.
 5. Level 1 pipeline: plain code, then AVX2 and NEON, then AVX-512.
 6. Levels 2 to 10.
 7. Levels 11 and up.
-8. Streaming both ways, then the full benchmark on all machines.
+8. Decompression in pieces, then the full benchmark on all machines. Compression in pieces is done.
 
 If a step doesn't beat the best other library, the results table says so, and the best known method is used instead.
 

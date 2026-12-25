@@ -28,7 +28,9 @@ typedef struct library {
 	void   (*d_free)(void *d);
 
 	/* Streaming: input arrives in pieces of `ic` bytes and output space in
-	 * pieces of `oc` bytes. The library is not told that they are adjacent. */
+	 * pieces of `oc` bytes. The library is not told that they are adjacent.
+	 * For cs_run, oc = 0 means that each piece is a message: there is a sync
+	 * flush behind it, and all the room that is left for its output. */
 	size_t (*cs_run)(void *c, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc);
 	size_t (*ds_run)(void *d, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t outlen, size_t oc);
 

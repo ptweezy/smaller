@@ -1,10 +1,8 @@
 //! A simple match finder that takes the first match it finds, in a hash table with one position per entry.
 //! It only stands in for the real one of the fast levels.
 use super::NoSpace;
-use super::block::{Matches, Scratch, Stream};
+use super::block::{Matches, Segment, Stream};
 use crate::common::*;
-use crate::mem::zeroed;
-use alloc::boxed::Box;
 
 const BLOCK: usize = 65535;
 const HASH_BITS: u32 = 14;
@@ -18,27 +16,25 @@ zeroable! {
         start: [u32; LIST],
         end: [u32; LIST],
         offset: [u32; LIST],
-        scratch: Scratch,
     }
 }
 
 impl Greedy {
-    pub(crate) fn new() -> Option<Box<Greedy>> {
-        zeroed()
-    }
-
-    pub(crate) fn compress(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, NoSpace> {
-        let mut stream = Stream::new(input, output, &mut self.scratch);
-        self.table.fill(0);
-        let (mut at, mut from) = (0, 0);
+    pub(crate) fn compress(&mut self, stream: &mut Stream) -> Result<(), NoSpace> {
+        let Segment { input, mut from, base, .. } = stream.segment;
+        if from == 0 {
+            self.table.fill(0);
+        }
+        let mut at = from;
         loop {
             let to = input.len().min(from + BLOCK);
             let mut count = 0;
             while at + 8 <= to {
                 let bytes = load32(input, at);
                 let entry = &mut self.table[(bytes.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize];
-                let offset = (at as u32).wrapping_sub(*entry) as usize;
-                *entry = at as u32;
+                let position = (base + at) as u32;
+                let offset = position.wrapping_sub(*entry) as usize;
+                *entry = position;
                 if !(1..=WINDOW_SIZE.min(at)).contains(&offset) || load32(input, at - offset) != bytes {
                     at += 1;
                     continue;
@@ -60,7 +56,7 @@ impl Greedy {
             let (start, end, offset) = (&self.start, &self.end, &self.offset);
             stream.block(to, &Matches { base: from, count, start, end, offset })?;
             if to == input.len() {
-                return Ok(stream.finish());
+                return Ok(());
             }
             (from, at) = (to, to);
         }

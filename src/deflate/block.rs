@@ -87,35 +87,74 @@ pub(crate) const STORED_MAX: usize = 65535;
 /// The largest block, so that all counts fit in the mantissa of a float. More blocks hardly cost anything at this size.
 pub(crate) const BLOCK_MAX: usize = 1 << 24;
 
-/// One input on its way into one output
-pub(crate) struct Stream<'a> {
-    input: &'a [u8],
-    out: BitWriter<'a>,
+/// The part of a stream that gets compressed in one go. If all of it is there from the start, that's the only one.
+#[derive(Clone, Copy)]
+pub(crate) struct Segment<'a> {
+    /// The bytes to compress are those from `from` on. Matches can refer to the ones in front of them, too: that's either the
+    /// last [`HISTORY`] bytes of the stream so far, or more, or else all that there are.
+    pub(crate) input: &'a [u8],
+    /// The same bytes, and then as many zeros as there are for sure behind them in memory. This is for the match finders of the
+    /// fast levels, which aren't in here yet.
+    #[allow(dead_code)]
+    pub(crate) padded: &'a [u8],
+    /// If this is 0, then nothing may be left of what a match finder knows. Otherwise, it has seen everything before.
+    pub(crate) from: usize,
+    /// The position of `input` in the stream. Tables have positions in the stream, so that they stay right when the input
+    /// comes from somewhere else in the next segment.
+    pub(crate) base: usize,
+    /// Whether the stream ends here
+    pub(crate) last: bool,
+    /// Whoever decompresses the stream has these bytes already: they only have to get known to the match finder.
+    pub(crate) known: bool,
+}
+
+impl<'a> Segment<'a> {
+    /// A stream that is there from the start to the end
+    pub(crate) fn whole(input: &'a [u8]) -> Segment<'a> {
+        Segment { input, padded: input, from: 0, base: 0, last: true, known: false }
+    }
+}
+
+/// More than the largest offset, so that match finders can also compare some bytes in front of a match
+pub(crate) const HISTORY: usize = WINDOW_SIZE + 16;
+
+/// A segment on its way into the output
+pub(crate) struct Stream<'a, 'o> {
+    pub(crate) segment: Segment<'a>,
+    pub(crate) out: BitWriter<'o>,
     scratch: &'a mut Scratch,
     /// Whether to try several codes for each block, which takes some ten thousand cycles more. It makes blocks of 1 KB
     /// 0.2% smaller, those of 4 KB 0.1%, and those of 64 KB 0.01%.
     pub(crate) best: bool,
+    /// The segment begins behind so many bits of the output.
+    start: u64,
     /// How much of the input is in blocks that are written
     written: usize,
     /// How much has been handed over. What is between the two is going to be stored, in blocks as large as possible.
     seen: usize,
 }
 
-impl<'a> Stream<'a> {
-    pub(crate) fn new(input: &'a [u8], out: &'a mut [u8], scratch: &'a mut Scratch) -> Stream<'a> {
-        Stream { input, out: BitWriter::new(out), scratch, best: false, written: 0, seen: 0 }
+impl<'a, 'o> Stream<'a, 'o> {
+    pub(crate) fn go_on(segment: Segment<'a>, out: BitWriter<'o>, scratch: &'a mut Scratch) -> Stream<'a, 'o> {
+        let (start, from) = (out.position(), segment.from);
+        Stream { segment, out, scratch, best: false, start, written: from, seen: from }
     }
 
     /// Goes on with the next block, which is everything up to `end`. It can have up to [`BLOCK_MAX`] bytes, but it takes
-    /// some hundred matches to make up for its header. The block that ends where the input does is the last one.
+    /// some hundred matches to make up for its header. The last one ends where the input does.
     ///
-    /// The stream never gets larger than if the whole input were stored, however the blocks are cut.
+    /// The output never gets larger than if the whole segment were stored, however the blocks are cut.
     pub(crate) fn block(&mut self, end: usize, matches: &Matches) -> Result<(), NoSpace> {
-        let (from, last) = (self.seen, end == self.input.len());
+        let (from, done) = (self.seen, end == self.segment.input.len());
+        let last = done && self.segment.last;
         debug_assert!(end - from <= BLOCK_MAX);
         self.seen = end;
+        if self.segment.known {
+            self.written = end;
+            return Ok(());
+        }
         let Scratch { list, batch, counts, .. } = &mut *self.scratch;
-        let input = &self.input[..end];
+        let input = &self.segment.input[..end];
         counts.clear();
         let (mut maker, mut pieces) = (Maker::new(input, from, matches), 0);
         let words = loop {
@@ -152,8 +191,9 @@ impl<'a> Stream<'a> {
         let coded = start + self.stored_size(from, false) + bits;
         let stored = start + self.stored_size(end, last);
         // Even if everything after this block gets stored, it all has to stay below the limit.
-        if coded >= stored || coded > end as u64 * 8 && !last {
-            return if last { self.store(end, true) } else { Ok(()) };
+        let limit = self.start + (end - self.segment.from) as u64 * 8;
+        if coded >= stored || coded > limit && !done {
+            return if done { self.store(end, last) } else { Ok(()) };
         }
         self.store(from, false)?;
         self.out.reserve(bits)?;
@@ -189,14 +229,9 @@ impl<'a> Stream<'a> {
 
     /// Stores what isn't written yet up to `end`.
     pub(crate) fn store(&mut self, end: usize, last: bool) -> Result<(), NoSpace> {
-        let bytes = &self.input[self.written..end];
+        let bytes = &self.segment.input[self.written..end];
         self.written = end;
         store(bytes, last, &mut self.out)
-    }
-
-    /// The size of the output in bytes
-    pub(crate) fn finish(self) -> usize {
-        self.out.finish()
     }
 }
 
@@ -208,7 +243,8 @@ fn stored_size(position: u64, len: usize, last: bool) -> u64 {
     len as u64 * 8 + if blocks == 0 { 0 } else { 3 + to_whole_byte + 32 + (blocks - 1) * 40 }
 }
 
-fn store(mut bytes: &[u8], last: bool, out: &mut BitWriter) -> Result<(), NoSpace> {
+/// Appends stored blocks.
+pub(super) fn store(mut bytes: &[u8], last: bool, out: &mut BitWriter) -> Result<(), NoSpace> {
     out.reserve(stored_size(out.position(), bytes.len(), last))?;
     while !bytes.is_empty() || last {
         let (now, rest) = bytes.split_at(bytes.len().min(STORED_MAX));
@@ -222,11 +258,4 @@ fn store(mut bytes: &[u8], last: bool, out: &mut BitWriter) -> Result<(), NoSpac
         }
     }
     Ok(())
-}
-
-/// Stores a whole input and returns the size of the output in bytes.
-pub(crate) fn store_all(input: &[u8], out: &mut [u8]) -> Result<usize, NoSpace> {
-    let mut out = BitWriter::new(out);
-    store(input, true, &mut out)?;
-    Ok(out.finish())
 }

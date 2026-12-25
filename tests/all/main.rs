@@ -13,6 +13,8 @@ mod decompress;
 mod exhaustive;
 #[cfg(not(miri))]
 mod files;
+#[cfg(not(miri))]
+mod flushes;
 mod interface;
 mod plain;
 #[cfg(not(miri))]

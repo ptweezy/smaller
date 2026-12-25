@@ -8,9 +8,9 @@ use crate::util::memory::Guarded;
 use crate::util::random::{Filler, all_symbols};
 use crate::util::rng::Rng;
 use crate::util::stream::*;
-use crate::util::subject::{self, Compressor, Decompressor};
+use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor};
 use std::io::Write;
-use zmash::{Decompressed, Format};
+use zmash::{Decompressed, Flush, Format};
 
 /// Pages can be as large as this.
 const PAGE: usize = 1 << 16;
@@ -221,14 +221,19 @@ fn fill_pages(r: &mut Rng, s: &mut Stream, c: &Codes) {
     }
 }
 
-fn compress_with(t: &mut Tester, level: u32) {
-    // Data that compresses well
+/// A megabyte that compresses well
+fn compressible(r: &mut Rng) -> Vec<u8> {
     let mut unit = Vec::new();
     while unit.len() < MEGABYTE {
-        let (n, b) = (t.rng.skewed(3000), t.rng.byte());
+        let (n, b) = (r.skewed(3000), r.byte());
         unit.extend((0..n).map(|i| if i % 50 < 40 { b } else { i as u8 }));
     }
     unit.truncate(MEGABYTE);
+    unit
+}
+
+fn compress_with(t: &mut Tester, level: u32) {
+    let unit = compressible(&mut t.rng);
     let n = 4096 + 3;
     let size = n * MEGABYTE;
     let file = temporary_file(&unit);
@@ -254,6 +259,42 @@ fn compress_with(t: &mut Tester, level: u32) {
         let r = Decompressor::new().decompress(Format::Gzip, packed, back.bytes());
         assert_eq!(r, Ok(Decompressed { read: packed.len(), written: size }), "level {level}");
     }
+}
+
+/// The same in pieces of a megabyte
+fn compress_in_pieces(t: &mut Tester, level: u32) {
+    let Some(mut c) = StreamCompressor::new(level, Format::Gzip) else { return };
+    let unit = compressible(&mut t.rng);
+    let (n, mut packed) = (4096 + 3, Vec::new());
+    for i in 1..=n {
+        let mut rest = &unit[..];
+        while let Some(chunk) = c.next_chunk(&mut rest, if i == n { Flush::Finish } else { Flush::None }) {
+            packed.extend(chunk);
+        }
+    }
+    let (size, (crc, _)) = (n * MEGABYTE, sums(t, &[], &unit, n));
+    let trailer = [crc.to_le_bytes(), (size as u32).to_le_bytes()].concat();
+    assert!(packed.ends_with(&trailer), "level {level}: another checksum or size at the end");
+    let file = temporary_file(&unit);
+    // SAFETY: a decompressor only reads what it has written less than 64 KB before.
+    let mut back = unsafe { Guarded::with_file(size, Some(&file), MEGABYTE, 0..size) };
+    let r = Decompressor::new().decompress(Format::Gzip, &packed, back.bytes());
+    assert_eq!(r, Ok(Decompressed { read: packed.len(), written: size }), "level {level}");
+    // The matches of all segments are as good as those of the first ones.
+    let mut c = Compressor::new(level).unwrap();
+    let (few, mut out) = (unit.repeat(3), vec![0; 4 * MEGABYTE]);
+    let most = c.compress(Format::Gzip, &few, &mut out).unwrap() / 3 * n;
+    assert!(packed.len() < most + most / 50, "level {level}: {} bytes instead of {most}", packed.len());
+}
+
+#[test]
+fn compress_pieces() {
+    all_cases(1, |t| compress_in_pieces(t, *subject::levels().start() + 1));
+}
+#[test]
+#[ignore = "takes long"]
+fn compress_pieces_all_levels() {
+    all_cases(subject::levels().count() as u64 - 1, |t| compress_in_pieces(t, t.case as u32 + 1));
 }
 
 #[test]

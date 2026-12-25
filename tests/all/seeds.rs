@@ -48,6 +48,19 @@ fn compress() {
 
 #[test]
 #[ignore = "for the fuzzers"]
+fn flushes() {
+    let mut r = Rng::new(1);
+    for i in 0..300 {
+        let n = r.skewed(3000);
+        let mut input = vec![0; 34];
+        r.fill(&mut input);
+        input.extend(data::any(&mut r, n));
+        write(&format!("{i}"), &input);
+    }
+}
+
+#[test]
+#[ignore = "for the fuzzers"]
 fn checksum() {
     let mut r = Rng::new(1);
     for i in 0..100 {

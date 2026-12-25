@@ -9,12 +9,17 @@ decoder (`util/reference.rs`) say what has to come out: exactly how many bytes a
 (If the output is too small, and the input is also wrong or too short behind that, either error is right.) Both have to
 agree. zlib comes from the system (`libz.so.1`), at run time.
 
+Every input that is compressed also goes through in random pieces, down to one byte and with empty ones, on both sides, with
+random flushes between them (`util/flushes.rs`). At a flush, a decoder that has seen nothing more has to return everything so
+far, and it has to be able to start behind a full one.
+
 | Files | |
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
 | `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, the edges of the window |
 | `all/big.rs` | more than 4 GB, in little memory |
 | `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
+| `all/flushes.rs` | compression in pieces: small inputs that are cut everywhere, large ones, messages, preset dictionaries |
 | `all/checksum.rs` | all lengths, alignments and starting values |
 | `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
 | `all/plain.rs` | a bit of everything for Miri |
