@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """run.py [OPTION...] MACHINE[@HOST] [TEST...] - times zmash beside the best other libraries, test by test.
 
-MACHINE is a name for the computer whose baseline (run_baseline.sh) says which ones are the best, separately for each test:
-the three fastest decoders, and any other one that is the fastest for some file; and all compressors and levels that no
-other one beats on both speed and size, for all files together or for some file. libdeflate, ISA-L and zlib always take
-part. TEST can be a pattern such as 'd-*'. Default: all tests.
+MACHINE is a name for the computer, such as zen5. Its baseline (run_baseline.sh) says which ones are the best, separately
+for each test: the three fastest decoders, and any other one that is the fastest for some file; and all compressors and
+levels that no other one beats on both speed and size, for all files together or for some file. libdeflate, ISA-L and zlib
+always take part. TEST can be a pattern such as 'd-*'. Default: all tests.
 
 The tests are cut into parts of about a minute. If there is a ~/bin/bench-lock, each part waits there for its turn, so
 that other work gets in between. The results go to DIR/MACHINE/TEST.PART.tsv, and a part that has its file already is
@@ -36,15 +36,16 @@ SECONDS = 45  # for the rounds of a part, or of several small ones that share a 
 
 # For these, a first test says that clang makes the faster ones, and for all others gcc. Macs only have clang.
 CLANG = {
-    ("pc", "c"): "miniz 7zip ect",
-    ("pc", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488",
-    ("tc", "c"): "cloudflare dougallj miniz 7zip zopfli ect zultra",
-    ("tc", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488 chromium cloudflare",
+    ("zen5", "c"): "miniz 7zip ect",
+    ("zen5", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488",
+    ("alderlake", "c"): "cloudflare dougallj miniz 7zip zopfli ect zultra",
+    ("alderlake", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488 chromium cloudflare",
 }
-NOT_PLAIN = "cloudflare", "dougallj", "klauspost"  # their builds need SSE4.2, and the last one AVX2
-LIKE = {"air": "mini"}  # has no baseline of its own
+# The builds of the first two need SSE4.2, and the third one needs AVX2. The last one finds AVX-512 although bench -x hides it.
+NOT_PLAIN = "cloudflare", "dougallj", "klauspost", "chromium"
+LIKE = {"m1": "m4"}  # has no baseline of its own
 UNTIMED = "sizes", "memory"  # don't time anything, so they needn't have the machine alone
-SAME_SIZES = "tc", "air"  # have the architecture of another machine, so those two give the same there
+SAME_SIZES = "alderlake", "m1"  # have the architecture of another machine, so those two give the same there
 FILES = {  # of the libraries whose file has another name
     "isa-l": "isal", "libdeflate+488": "libdeflate488", "libdeflate+501": "libdeflate501", "qpl-sw": "qpl",
     "zune-inflate": "zune", "crc-fast": "crcfast", "crc32fast+simd-adler32": "crc32fast",
@@ -198,7 +199,7 @@ if [ -d $O/${{C}}n ]; then G=${{G}}n C=${{C}}n; fi
 
 
 def path_of(machine, lib, mode, plain=False):
-    lib, clang = FILES.get(lib, lib), CLANG.get((machine, mode)) or CLANG.get(("pc", mode), "")
+    lib, clang = FILES.get(lib, lib), CLANG.get((machine, mode)) or CLANG.get(("zen5", mode), "")
     tag = "C" if lib in clang.split() else "G"
     return f"$O/${{{tag}%n}}/{lib}.$X" if plain else f"$O/${tag}/{lib}.$X"
 
@@ -319,10 +320,15 @@ def commit():
 
 
 def machine_can(name, folder):
-    """Whether the machine has what a test needs. Only some x86 CPUs can pretend to be another one, and memory.c needs Linux."""
+    """Whether the machine has what a test needs. Only some x86 CPUs can pretend to be another one, memory.c needs Linux, and
+    sizes.py makes static programs there."""
     with open(f"{folder}/machine.txt") as f:
         about = f.read()
-    return "cpuid_fault" in about if "plain" in name else "Architecture:" in about if name == "memory" else True
+    if name == "sizes":
+        return "No static C library" not in about
+    if name == "memory":
+        return "Architecture:" in about
+    return "plain" not in name or "cpuid_fault" in about
 
 
 def levels_and_modes(folder, library="zmash"):

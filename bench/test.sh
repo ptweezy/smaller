@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test.sh - tests the benchmark: its judge beside zlib, every mode and format with this library, on unusual streams, too, and
 # all scripts together. It needs gcc and clang (on a Mac only clang), Rust and zlib's header, and downloads nothing. It takes
-# about a minute. The numbers mean nothing.
+# a minute or two. The numbers mean nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 to=$PWD/target/bench-test; mkdir -p "$to/data"
@@ -50,6 +50,8 @@ if grep -qv " exit 0 " "$to/out"; then echo "Not all could be timed:"; cat "$BEN
 run() { bench/run.py -q -o "$to/zmash/results" here '[!s]*'; } # all but the sizes, which need everybody's source code
 run | grep -v skipped; run | grep "^Everything .*is there"
 cut -f 1 "$to/zmash/results/here/libraries.tsv" >"$to/out"; [ "$(sort -u "$to/out" | xargs)" = "zlib zmash" ]; [ "$(grep -c zmash "$to/out")" = 1 ]
-page=$to/zmash/RESULTS.md; python3 bench/results.py -o "$page" "$to/zmash/results"; [ "$(grep -c "(zlib)" "$page")" -gt 50 ]
+bench/run.py -k -o "$to/zmash/results" here sizes | grep -v ^FAIL # only of this library: with -O2, -O3, its own settings, and in Rust
+sizes=$to/zmash/results/here/sizes.1.tsv; [ ! -e "$sizes" ] || [ "$(awk '$2 == "zmash" && $5 > 1000' "$sizes" | wc -l)" -eq 4 ]
+page=$to/zmash/RESULTS.md; python3 bench/results.py -o "$page" "$to/zmash/results"; [ "$(grep -c "(zlib)" "$page")" -gt 50 ]; grep -q "</svg>" "$to/zmash/docs/decompression.svg"
 sed -n 's/^Not measured: //p' "$page" | tr ';' '\n' >"$to/out"; no -vE "old x86 CPUs|Binary size|Memory" "$to/out" # not all machines can do these
 echo "All scripts work together."

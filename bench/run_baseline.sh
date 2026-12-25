@@ -9,8 +9,8 @@ PIN=; command -v taskset >/dev/null && PIN="taskset -c ${CPU:-2}"
 G=gccn C=clangn; [ -d gccn ] || [ -d clangn ] || G=gcc C=clang # setup.sh only makes the last two
 [ $X = dylib ] && G=$C
 have() { local r= f; for f in "$@"; do [ -f "$f.$X" ] && r=$r,$f.$X; done; echo "${r#,}"; }
-# The faster compiler for each library in a first test. TC=1 takes the choice made on Alder Lake.
-if [ -n "${TC:-}" ]; then
+# The faster compiler for each library in a first test, on a Zen 5, or on an Alder Lake with ALDERLAKE=1
+if [ -n "${ALDERLAKE:-}" ]; then
 	CF=$(have $G/{zlib,zlib-small,libdeflate,libdeflate501,isal,zlib-ng,chromium,aocl,libslz,qpl,klauspost,miniz_oxide,fdeflate} $C/{cloudflare,dougallj,miniz})
 	CS=$(have $G/{libdeflate,zlib-ng,isal,zlib} $C/{7zip,zopfli,ect,zultra})
 	DF=$(have $C/{7zip,aocl,miniz,zlib,isal,zlib-ng,zlib-rs,libdeflate,libdeflate488,chromium,cloudflare} $G/{dougallj,libslz,wuffs,qpl,klauspost,miniz_oxide,zune})

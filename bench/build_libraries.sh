@@ -28,10 +28,12 @@ whole() { :; }
 case $TAG in *-*)
 	if [ "$OS" = Darwin ]; then LD="-Wl,-dead_strip" WHOLE="-dynamiclib -Wl,-all_load" END=; else LD="-static -Wl,--gc-sections" WHOLE="-shared -Wl,--whole-archive" END=-Wl,--no-whole-archive; fi
 	programs() { # COMPILER NAME ARG...: what link would be called with
-		local c=$1 n=$2 k a rest=; shift 2
-		for k in 0 1 2 3; do $c $F $LD -DPROGRAM=$k -DNO_CSUM -o "$O/$n.$k" "$@" || return 1; done
-		for a; do case $a in "$AD"/*) ;; *) rest="$rest $a";; esac; done
-		$c $F $WHOLE -o "$O/$n.$SO" $rest $END || echo "no shared library of $n"
+		local c=$1 n=$2 k a rest= files=; shift 2
+		# The first one has no library at all, because parts of some stay in every program, such as what runs when it starts.
+		printf '#include "%s/library.h"\nR_EXPORT const library *library_get(void) { return 0; }\n' "$HERE" | $CC $F $LD -DPROGRAM=0 -o "$O/$n.0" -x c - || return 1
+		for k in 1 2 3; do $c $F $LD -DPROGRAM=$k -DNO_CSUM -o "$O/$n.$k" "$@" || return 1; done
+		for a; do case $a in "$AD"/*) ;; *) rest="$rest $a"; [ -f "$a" ] && files=1;; esac; done
+		rm -f "$O/$n.$SO"; [ -z "$files" ] || $c $F $WHOLE -o "$O/$n.$SO" $rest $END || echo "no shared library of $n"
 	}
 	link() { programs $CC "$@"; }
 	linkxx() { programs $CXX "$@"; }

@@ -8,7 +8,8 @@ with each project's own settings, never for a certain CPU. Prints a line for eac
 "whole" is the code and all other data that is never written to in the complete shared library. The other numbers are
 how much a small C program grows (static and without unused functions on Linux) that only compresses, only decompresses,
 or does both: everything that is loaded from its file, compared with the same program without the library. A dash means
-that the library doesn't have this part. Every program has to work before its size counts.
+that the library doesn't have this part. Every program has to work before its size counts. Static programs need a static
+C library, which is a package of its own on some systems, such as glibc-static on Fedora.
 
 Then the same for Rust ("rust" as the settings): a program with one of the Rust libraries (sizes-rs), as `cargo build
 --release` makes it if nobody changes its settings.
@@ -103,6 +104,7 @@ def main():
         data = f.read() * 5
     for settings in ("O2", "O3", "own") if libraries else ():
         tag = f"{'clang' if MAC else 'gcc'}-{settings}"
+        shutil.rmtree(f"{out}/{tag}", ignore_errors=True)  # what an earlier run has left would count as built now
         subprocess.run(["bash", f"{HERE}/build_libraries.sh", source, out, tag, *libraries], check=True, stdout=sys.stderr)
         for path in sorted(p[:-2] for p in (f"{out}/{tag}/{f}" for f in os.listdir(f"{out}/{tag}")) if p.endswith(".3")):
             name = os.path.basename(path)

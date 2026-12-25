@@ -2,9 +2,10 @@
 """test_results.py - checks with made-up numbers that results.py calls a loss a loss, and that run.py picks the right libraries.
 test.sh runs it."""
 import csv, os, sys, tempfile
+from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True
-import results, run
+import chart, results, run
 
 BYTES = 1 << 20
 
@@ -26,7 +27,7 @@ def page(folder, tests, levels="1,9"):
     write(f"{folder}/x/libraries.tsv", [["zmash", "1.0", levels, "raw", "c d"], ["libdeflate", "2.0", "1,2", "raw", "c d"]])
     for name, lines in tests.items():
         write(f"{folder}/x/{name}.1.tsv", lines)
-    return results.document("zmash", folder, folder)
+    return results.document("zmash", folder, folder)[0]
 
 
 def expect(text, *parts):
@@ -78,6 +79,16 @@ with tempfile.TemporaryDirectory() as folder:
     )
     others = {k: v for k, v in run.read(f"{folder}/x/c-1024.1.tsv").items() if k[0] != "zmash"}
     assert run.best_compressors(others) == [("isa-l", 1), ("libdeflate", 1), ("zlib", 1), ("libdeflate", 2)]
+
+    # Twice as fast is twice as high, faster is to the right, and every library has a line. The names of all others are there.
+    data = {name: {"x": results.load(f"{folder}/x", "d-1024" if name == "d-whole" else name)} for name in ("d-1024", "d-whole", "c-1024")}
+    lines = [line.get("points").split() for line in ElementTree.fromstring(results.decompression(data, "zmash")).findall(".//{*}polyline")]
+    best, zlib, isal, _, ours = [chart.HEIGHT - chart.BOTTOM - float(line[1].split(",")[1]) for line in lines]
+    assert len(lines[0]) == 2 and best == isal and abs(isal / zlib - 200 / 102) < 0.01 and abs(ours / zlib - 100 / 102) < 0.01
+    picture = ElementTree.fromstring(results.compression({"c-whole": data["c-1024"]}, "zmash"))
+    lines = [[float(p.split(",")[0]) for p in line.get("points").split()] for line in picture.findall(".//{*}polyline")]
+    assert [len(line) for line in lines] == [1, 1, 1, 2, 1] and lines[4][0] < lines[3][0] < lines[2][0]
+    assert {"-1", "miniz", "Test CPU"} <= {t.text for t in picture.findall(".//{*}text")}
 
     # A wrong result has no speed, and everybody gets to know about it
     unpacking[0] = line("zmash", 0, time="FAILED")

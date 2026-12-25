@@ -16,8 +16,9 @@
  *   -r ROUNDS        how often everything is timed (default 7)
  *   -T SECONDS       about how long all rounds may take together. Slow libraries then get fewer of them.
  *   -x 1|2|3|4       makes the libraries believe that the CPU only has this x86-64 level: SSE2, SSE4.2 and PCLMULQDQ,
- *                    AVX2 and BMI2, or AVX-512 without its newer extensions. That works for those that ask the CPU at run
- *                    time, on Linux and a CPU with the feature cpuid_fault. The C library's memcpy stays the same.
+ *                    AVX2 and BMI2, or AVX-512 without its newer extensions. That works for those that ask CPUID at run
+ *                    time (XGETBV still tells about AVX-512), on Linux and a CPU with the feature cpuid_fault. The C
+ *                    library's memcpy stays the same.
  *   -t NAME          a name for this machine
  *
  * Prints a line per library, level, stream maker, file and size, with tabs between:

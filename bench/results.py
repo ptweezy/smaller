@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""results.py [OPTION...] [DIR] - writes RESULTS.md from the numbers that run.py has collected in DIR.
+"""results.py [OPTION...] [DIR] - writes RESULTS.md and its pictures from the numbers that run.py has collected in DIR.
 
   -n NAME  the library that is compared with all others. Default: zmash
-  -o FILE  where to write. Default: RESULTS.md in this checkout
+  -o FILE  where to write the page. Default: RESULTS.md in this checkout. The pictures go to docs/ beside it.
   -s DIR   the sources of the other libraries, to count their unsafe code. Default: $BENCH_DATA/libraries/src
 
 DIR is $BENCH_DATA/results/COMMIT by default, like in run.py.
@@ -10,9 +10,9 @@ DIR is $BENCH_DATA/results/COMMIT by default, like in run.py.
 import csv, datetime, getopt, glob, math, os, re, sys
 from collections import defaultdict
 
-import run, unsafe
+import chart, run, unsafe
 
-MACHINES = {"pc": "Zen 5", "tc": "Alder Lake", "mini": "Apple M4", "air": "Apple M1"}  # others go by their CPU's name
+MACHINES = {"zen5": "Zen 5", "alderlake": "Alder Lake", "m4": "Apple M4", "m1": "Apple M1"}  # others go by their CPU's name
 MAIN = {"libdeflate": "libdeflate", "isa-l": "ISA-L", "zlib": "zlib"}  # the most similar ones have columns of their own
 BEST = "the best other"
 BY_FILE = "d-whole", "d-made", "c-whole", "c-kinds", "c-full"  # tests with a table that has every file in it
@@ -57,7 +57,11 @@ TESTS = {  # what they are called, and what one has to know about them
     "c-max-1024": ("the smallest output, pieces of 1 KB", "From all over the files of 1 MB."),
     "c-new": ("1 KB with a new compressor each time", "What it takes to make its context and to free it counts, too."),
     "cs-64k": ("in pieces of 64 KB", f"{PIECES} 64 KB."),
-    "c-stored": ("level 0", "It only stores the data, without compressing it."),
+    "c-stored": (
+        "level 0",
+        "It only stores the data, without compressing it. With small pieces, a call takes a few nanoseconds, and then it "
+        "matters where code and data happen to lie in memory: copies of the same library were up to a quarter apart.",
+    ),
     "k-0": ("CRC-32", ""),
     "k-1": ("Adler-32", ""),
     "d-plain": ("old x86 CPUs", f"{OLD} Pieces of the files of 1 MB, compressed by zlib -6."),
@@ -104,8 +108,8 @@ INTRO = {
     "Binary size": "What a library adds to a program, in KB of 1,000 bytes. A small static C program that only decompresses, only "
     "compresses, or does both gets larger by this much. What it can't reach is left out, but not the versions of the code for "
     'other CPUs, from which a library picks one at run time. "All of it" is the code and the read-only data in the complete '
-    "shared library. In a C program, zlib-rs brings Rust's standard library along. The Rust program is what `cargo build "
-    "--release` makes if nobody changes its settings, and its format is zlib.",
+    "shared library. In a C program, zlib-rs brings Rust's standard library along, and on Linux 7-Zip that of C++. The Rust "
+    "program is what `cargo build --release` makes if nobody changes its settings, and its format is zlib.",
     "Memory": "The most KB of 1,000 bytes that a library needs for a file, with its context, but without the file and the room "
     "for the output: for all of it at once, or in pieces of 64 KB. Measured with a file of 1 MB (`mozilla`) by "
     "`bench/memory.c`. The levels are in brackets.",
@@ -372,6 +376,47 @@ def small_sizes(data, us, rows):
     return text + beside_all("Size", {size: by for name in there for size, by in rows[name].items()}) + "\n"
 
 
+# ---- Pictures
+
+
+def decompression(data, us):
+    """How many times as fast as zlib they decompress pieces of all sizes, for each machine"""
+    sizes = {f"d-{s}": s for s in run.SMALL} | {"d-whole": 1 << 20}
+    panels = {}
+    for name, size in sizes.items():
+        for m, row in compare(data.get(name, {}), us, lambda c: "all").get("all", {}).items():
+            if "zlib" in row.against:
+                lines = panels.setdefault(MACHINES[m], {who: [] for who in (us, *MAIN, BEST)})
+                times_zlib = row.against["zlib"][0]
+                lines[us].append((size, times_zlib))
+                for who, (factor, _) in row.against.items():
+                    lines[who].append((size, times_zlib / factor))
+    title = f"Decompression with {us} and other libraries, compared with zlib"
+    names = [us, *MAIN.values(), BEST]
+    x_ticks = {s: size_text(s).replace(" bytes", " B") if s < 1 << 20 else "1 MB" for s in sizes.values()}
+    return panels and chart.draw(title, "size of the output", "times as fast as zlib", panels, names, x_ticks, start=0)
+
+
+def compression(data, us):
+    """How fast they compress and how well at all levels, for each machine"""
+    panels, labels = {}, {}
+    for m, d in data.get("c-whole", {}).items():
+        full = {k: run.total(v) for k, v in d.items() if len(v) == len(all_cases(d)) and k != (us, 0)}
+        libs = [us, *MAIN, *sorted({lib for lib, _ in full} - {us, *MAIN})]
+        levels = {lib: sorted(level for name, level in full if name == lib) for lib in libs}
+        points = {k: (bytes / time * 1000, bytes / size) for k, (time, bytes, size) in full.items()}
+        panels[MACHINES[m]] = {lib: [points[lib, level] for level in levels[lib]] for lib in libs}
+        labels[MACHINES[m]] = {lib: {0: lib} for lib in libs[4:]} | {us: {levels[us].index(q): f"-{q}" for q in levels[us][:1] + levels[us][-1:]}}
+    title = f"Speed and compression ratio of {us} and other libraries"
+    return panels and chart.draw(title, "MB/s", "compression ratio", panels, [us, *MAIN.values(), "others"], labels=labels)
+
+
+PICTURES = (
+    ("Decompression", decompression, "How many times as fast as zlib each library is with the files of 1 MB and with pieces of them."),
+    ("Compression", compression, "All levels with the files of 1 MB: the farther up and to the right, the better."),
+)
+
+
 # ---- Summaries
 
 
@@ -564,6 +609,7 @@ def method(us, about, data, failed, low, high):
 
 
 def document(us, folder, sources):
+    """The page, and its pictures: {path: SVG}"""
     machines = sorted((os.path.basename(os.path.dirname(p)) for p in glob.glob(f"{folder}/*/machine.txt")), key=lambda m: (*MACHINES, m).index(m))
     if not machines:
         sys.exit(f"There are no results in {folder}")
@@ -583,7 +629,12 @@ def document(us, folder, sources):
             missing.append(title_of(name) + f" ({', '.join(left)})" * bool(d))
     absent = [title for title, names in AREAS.items() if not any(map(able, names))]
 
-    sections = {"Decompression": "", "Compression": "", "Checksums": ""}
+    sections, pictures = {"Decompression": "", "Compression": "", "Checksums": ""}, {}
+    for title, draw, words in PICTURES:
+        path = f"docs/{title.lower()}.svg"
+        if picture := draw(data, us):
+            pictures[path] = picture
+            sections[title] = f"![{title}]({path})\n\n{words}\n\n"
     small = small_sizes(data, us, rows)
     for name, d in data.items():
         section = {"d": "Decompression", "c": "Compression", "k": "Checksums"}[name[0]]
@@ -624,7 +675,7 @@ The numbers say how many times as fast {us} is as another library that does the 
     for title, body in sections.items():
         why = NOTHING if title in test and not able(test[title]) else UNKNOWN
         text += f"## {title}\n\n{INTRO[title]}\n\n{body or f'{why.capitalize()}.' + chr(10)}\n"
-    return text + "## How this was measured\n\n" + method(us, about, data, failed, low, high)
+    return text + "## How this was measured\n\n" + method(us, about, data, failed, low, high), pictures
 
 
 def main():
@@ -634,9 +685,13 @@ def main():
         sys.exit(f"{e}\n\n{__doc__}")
     options = dict(options)
     folder = args[0].rstrip("/") if args else os.path.expanduser(f"{run.DATA}/results/{run.commit()}")
-    text = document(options.get("-n", "zmash"), folder, options.get("-s", os.path.expanduser(f"{run.DATA}/libraries/src")))
-    with open(options.get("-o", f"{run.ROOT}/RESULTS.md"), "w") as f:
-        f.write(text)
+    text, pictures = document(options.get("-n", "zmash"), folder, options.get("-s", os.path.expanduser(f"{run.DATA}/libraries/src")))
+    page = os.path.abspath(options.get("-o", f"{run.ROOT}/RESULTS.md"))
+    for path, content in {page: text, **pictures}.items():
+        path = os.path.join(os.path.dirname(page), path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
 
 
 if __name__ == "__main__":
