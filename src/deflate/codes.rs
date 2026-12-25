@@ -176,6 +176,7 @@ impl Code {
             }
             now -= 1;
         }
+        debug_assert!(longest <= limit);
         self.put_parts(longest as u16, step as u16)
     }
 
@@ -490,19 +491,34 @@ mod tests {
         lens.iter().filter(|&&l| l != 0).map(|&l| 1 << (15 - l)).sum()
     }
 
+    /// Makes a code and checks what is true for all of them. Returns its lengths and its size.
+    fn make(code: &mut Code, counts: &[u32; 328], limit: u32, smooth: u32) -> ([u8; 288], u64) {
+        let (mut lens, mut last) = ([0; 288], [0; 4]);
+        let bits = code.make(counts, 0..5, !0 >> 32, limit, smooth);
+        for &part in code.parts() {
+            let [start, end, len, _] = part;
+            // Neighbours of the same length are one part. Only if there is no other length, they can also be two.
+            assert!(last[1] < start || last[1] == start && last[2] != len || len == 1, "{last:?} {part:?}");
+            lens[start as usize..end as usize].fill(len as u8);
+            last = part;
+        }
+        assert!(space(&lens) == 1 << 15 && lens.iter().all(|&l| l as u32 <= limit), "limit {limit}, {lens:?}");
+        assert!(counts.iter().zip(&lens).all(|(&c, &l)| c == 0 || l != 0));
+        assert_eq!(cost(counts, &lens), bits);
+        (lens, bits)
+    }
+
     /// The lengths and the codewords of a good code, and its size
     fn good(counts: &[u32; 288], limit: u32) -> ([u8; 288], [u64; 288], u64) {
         let mut code = crate::mem::zeroed::<Code>().unwrap();
         let mut groups = [0; 328];
         groups[..288].copy_from_slice(counts);
-        let bits = code.make(&groups, 0..5, !0 >> 32, limit, 0);
-        let (mut lens, mut words, mut table) = ([0; 288], [0; 288], [0; 2048]);
+        let (lens, bits) = make(&mut code, &groups, limit, 0);
+        let (mut words, mut table) = ([0; 288], [0; 2048]);
         code.write_entries(&mut table);
-        for &[start, end, len, _] in code.parts() {
-            for i in start as usize..end as usize {
-                assert_eq!((lens[i], table[i] & 63), (0, len as u64));
-                (lens[i], words[i]) = (len as u8, table[i] & !63);
-            }
+        for i in (0..288).filter(|&i| lens[i] != 0) {
+            assert_eq!(table[i] & 63, lens[i] as u64);
+            words[i] = table[i] & !63;
         }
         (lens, words, bits)
     }
@@ -564,11 +580,7 @@ mod tests {
                 *c = (0..steep).fold(next(1 << bits) + 1, |c, _| next(c + 1) + 1) as u32;
             }
             let limit = 9 + round % 7;
-            let (mut lens, words, bits) = good(&counts, limit);
-            assert!(space(&lens) == 1 << 15 && lens.iter().all(|&l| l as u32 <= limit), "round {round}");
-            assert!(counts.iter().zip(&lens).all(|(&c, &l)| c == 0 || l != 0), "round {round}");
-            let good = cost(&counts, &lens);
-            assert_eq!(good, bits);
+            let (mut lens, words, good) = good(&counts, limit);
             // The codewords are what the standard asks for: sorted by length, then by symbol, they are consecutive.
             let mut next = 0;
             for len in 1..=15 {
@@ -591,6 +603,42 @@ mod tests {
         assert!(cfg!(miri) || all as f64 / (best as f64) < 1.002, "{all} instead of {best} bits");
     }
 
+    /// Powers of two take all of the code space, so if others that come only once are to get a codeword, too, something has
+    /// to get a longer one.
+    #[test]
+    fn full_space() {
+        let mut code = crate::mem::zeroed::<Code>().unwrap();
+        for case in (0..4 * 6 * 4).step_by(if cfg!(miri) { 19 } else { 1 }) {
+            let (limit, rare) = ([7, 9, 12, 15][case % 4], [0, 1, 2, 5, 18, 100][case / 4 % 6]);
+            let (shift, step) = [(0, 1), (0, 2), (1, 4), (4, 1)][case / 24];
+            let mut counts = [0; 328];
+            (0..limit).for_each(|i| counts[step * i] = 1 << (limit - 1 - i + shift));
+            counts[180..][..rare].fill(1);
+            for smooth in [0, 0, 8, 8, 16, 16, 32, 32] {
+                // Once from the largest count to the smallest one, and once the other way
+                counts[..288].reverse();
+                make(&mut code, &counts, limit as u32, smooth);
+            }
+        }
+    }
+
+    /// Up to 3 unused symbols between used ones get a codeword, also where two groups of 64 meet.
+    #[test]
+    fn holes() {
+        for pattern in (0..1u32 << 10).step_by(if cfg!(miri) { 341 } else { 1 }) {
+            for at in [59, 100, 123] {
+                let used = |i: usize| (at..at + 10).contains(&i) && pattern >> (i - at) & 1 != 0;
+                let [before, now, after] =
+                    [0, 64, 128].map(|g| (0..64).fold(0, |all, i| all | (used(g + i) as u64) << i));
+                let filled = fill_holes(before, now, after);
+                for i in 64..128 {
+                    let is_hole = (1..4).any(|a| (1..=4 - a).any(|b| used(i - a) && used(i + b)));
+                    assert_eq!(filled >> (i - 64) & 1 != 0, used(i) || is_hole, "{pattern:b} at {at}, symbol {i}");
+                }
+            }
+        }
+    }
+
     /// Fibonacci numbers as counts make the longest codewords.
     #[test]
     fn limits() {
@@ -602,8 +650,7 @@ mod tests {
         for limit in (6..=15).rev() {
             let mut all = [0; 288];
             all[..33].copy_from_slice(&counts);
-            let lens_ = good(&all, limit as u32).0;
-            assert!(space(&lens_) == 1 << 15 && lens_.iter().all(|&l| l as usize <= limit));
+            good(&all, limit as u32);
             optimal_lengths(&counts, limit, &mut lens);
             assert!(space(&lens) == 1 << 15 && lens.iter().all(|&l| l as usize <= limit));
             assert!(cost(&counts, &lens) >= before);
