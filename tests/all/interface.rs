@@ -160,7 +160,8 @@ fn no_memory() {
     }
     // A static block with the letter a
     const TINY: [u8; 3] = [0x4b, 4, 0];
-    const SIZES: [usize; 4] = [300_000, 0, 1, 1000];
+    // With and without the first one, the largest comes first.
+    const SIZES: [usize; 4] = [300_000, 1000, 0, 1];
     all_cases(1, |t| {
         let mut a = [0; 2];
         let n = needs("a tiny stream", || Decompressor::new().decompress(Format::Raw, &TINY, &mut a).ok());
