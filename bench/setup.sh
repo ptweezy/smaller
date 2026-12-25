@@ -52,5 +52,4 @@ if [ -n "${CI:-}" ] && [ "$(uname -sm)" = "Linux x86_64" ] && ! command -v nasm 
 wait $corpus; wait
 export NASM_DIR=${NASM_DIR:-$(dirname "$(command -v nasm || echo /usr/bin/nasm)")}
 [ "$(uname -s)" = Darwin ] && tags=clang || tags="gcc clang"
-cc -O2 -o "$O/bench" "$H/bench.c" -ldl
 for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done

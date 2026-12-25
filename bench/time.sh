@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# time.sh "VARIANT ..." "LIBRARY ..." BENCH_ARGS... - builds variants of zmash and times them beside other libraries on this machine.
+# time.sh "VARIANT ..." "LIBRARY ..." BENCH_ARGS... - builds variants of this library and times them beside others on this machine.
 #   VARIANT  NAME[@DIR][:RUSTC_FLAGS]    another checkout, flags joined by +, e.g. "now native:-Ctarget-cpu=native old@/tmp/old"
 #            NAME@DIR:c:COMPILER[:FLAGS] a checkout of the old C version
 #   LIBRARY  TAG/NAME, a library that build_libraries.sh has built, e.g. clangn/libdeflate
-# Example: time.sh now "clangn/libdeflate clangn/isal" -m d -r 25 -S gccn/zlib:6 -- ~/bench-work/zmash/corpus/s1/*
-#   (-S and the libraries are relative to $OUT, by default ~/bench-work/zmash/libraries/out.)
+# Example: time.sh now "clang/libdeflate clang/isal" -m d -r 25 -S gcc/zlib:6 -- ~/bench-data/corpus/s1/*
+#   (-S and the libraries are relative to $OUT, by default ~/bench-data/libraries/out, which "setup.sh ~/bench-data" makes.)
 # SHOW=file.tsv keeps the raw numbers. BUILD_ONLY=1 stops after building.
 set -u
-R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-work/zmash/libraries/out}; D=$R/target/time; mkdir -p "$D"
+R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-data/libraries/out}; D=$R/target/time; mkdir -p "$D"
 if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip" PIN=
 else X=so LINK="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections" PIN="taskset -c ${CPU:-2}"; fi
 # Timings wait until the machine is ours alone, builds only until nobody else is timing.
