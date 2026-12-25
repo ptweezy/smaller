@@ -175,6 +175,42 @@ fn dictionaries() {
 }
 
 #[test]
+fn window_borders() {
+    // Runs that go on across every multiple of 64 KB, each to another place, so the bytes from 64 KB before would make them
+    // longer. The compressor begins again somewhere, and most often shortly before a multiple of 8 KB.
+    random_cases(60 * levels(), |t| {
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = new(t, format) else { return };
+        let mut plain = vec![0; 200_000];
+        t.rng.fill(&mut plain);
+        let byte = t.rng.pick(&[0, b' ', 255]);
+        for border in (0..plain.len()).step_by(1 << 16) {
+            let from = border.saturating_sub(t.rng.below(600));
+            plain[from..border + t.rng.below(600)].fill(byte);
+        }
+        let before = t.rng.pick(&[300, 300, 8192]);
+        let first = 8192 * t.rng.range(1, 17) - t.rng.below(before);
+        let (dictionary, rest) = plain.split_at(first);
+        let mut packed = Packed { bytes: vec![0; c.compress_bound(first)], flushes: vec![] };
+        let p = c.compress(dictionary, &mut packed.bytes, Flush::Sync);
+        assert_eq!((p.read, p.status), (first, Status::NeedsInput));
+        packed.bytes.truncate(p.written);
+        packed.flushes.push((Flush::Sync, first, p.written));
+        packed.bytes.extend(at_once(&mut c, rest));
+        t.check(format, &packed.bytes, plain.len());
+        check_flushes(t, format, &plain, &packed, &format!("level {}, a flush at {first}", t.case % levels()));
+        // The same with a dictionary in front of it instead of a flush
+        c.reset(Format::Raw, Some(dictionary));
+        let mut whole = Stream::new();
+        for part in dictionary.chunks(65535) {
+            whole.stored(false, 0, part);
+        }
+        whole.bytes.extend(at_once(&mut c, rest));
+        t.check_valid(Format::Raw, &whole.bytes, &plain);
+    });
+}
+
+#[test]
 fn dictionaries_help() {
     // A small piece of it costs next to nothing.
     all_cases(20 * levels(), |t| {

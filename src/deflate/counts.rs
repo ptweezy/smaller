@@ -187,11 +187,11 @@ fn estimate(a: &Counts, b: &Counts, price: u32) -> [u32; 2] {
 /// Adds the counts of a piece with so many bytes, and forgets as many of the others that are the oldest.
 #[inline(never)]
 pub(crate) fn learn(recent: &mut Counts, counts: &Counts, bytes: usize) {
-    let part = (bytes.min(MEMORY) / (MEMORY / 4096)) as u32;
+    let part = (bytes.min(MEMORY) / (MEMORY / 1024)) as u32;
     for (recent, counts) in recent.as_chunks_mut::<8>().0.iter_mut().zip(counts.as_chunks::<8>().0) {
         no_unrolling();
         for i in 0..8 {
-            recent[i] = recent[i] - (recent[i] * part >> 12) + counts[i];
+            recent[i] = recent[i] - (recent[i] * part >> 10) + counts[i];
         }
     }
     recent[SYMBOLS] += bytes as u32;

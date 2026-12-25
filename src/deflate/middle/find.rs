@@ -83,7 +83,7 @@ impl Found {
         if first < AHEAD {
             self.window.copy_within(FRONT..FRONT + AHEAD, FRONT + WINDOW);
         }
-        if first + CHUNK >= WINDOW {
+        if first + CHUNK + AHEAD > WINDOW {
             self.window.copy_within(WINDOW..WINDOW + FRONT + AHEAD, 0);
         }
         if from + chunk.size <= useful {
