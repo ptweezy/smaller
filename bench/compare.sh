@@ -30,6 +30,8 @@ for s in 64 1024 16384; do
 	t $s "decompression, pieces of $s bytes" -m d -r 50 -T 15 -s $s -B 262144 -S $made -- "$data"/corpus/s1/*
 done
 t sums 'checksums' -m k -r 100 -T 5 -s 16,256,4096,0 -B 262144 -- "$data"/corpus/s1/mozilla
+libraries="$libraries $G/libslz"
+t new 'decompression, a new decompressor for each piece' -m d -n -r 50 -T 15 -s 64,1024,65536 -B 524288 -S $G/zlib:6 -- "$data"/corpus/s1/*
 if [ -n "$levels" ]; then
 	libraries="$G/libdeflate $G/isal $G/zlib $G/libdeflate501 $G/zlib-ng"
 	L=(); for lib in new old libdeflate zlib zlib-ng; do L+=(-L "$lib=$levels"); done; L+=(-L libdeflate+501=1 -L isa-l=1,2,3)

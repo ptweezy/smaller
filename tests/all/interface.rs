@@ -9,7 +9,7 @@ use crate::util::{data, subject};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
-use zmash::DecompressError::{BadData, NoSpace, Truncated};
+use zmash::DecompressError::{BadData, NoMemory, NoSpace, Truncated};
 use zmash::{Compressor, Decompressed, Decompressor, Format, MAX_LEVEL, MIN_LEVEL};
 
 /// The memory of this program. It can run out.
@@ -63,12 +63,12 @@ fn usual() {
     fn can_change_threads<T: Send + Sync>() {}
     can_change_threads::<Decompressor>();
     can_change_threads::<Compressor>();
-    assert!(Decompressor::try_new().is_some());
+    const NEW: Decompressor = Decompressor::new();
     let plain = b"This is a test. This is only a test.";
     for format in FORMATS {
         let packed = Compressor::new(MIN_LEVEL).unwrap().compress_to_vec(format, plain);
         let mut out = [0; 36];
-        let done = Decompressor::new().decompress(format, &packed, &mut out);
+        let done = { NEW }.decompress(format, &packed, &mut out);
         assert_eq!(done, Ok(Decompressed { read: packed.len(), written: 36 }));
         assert_eq!(&out, plain);
         // The largest size that a slice can have
@@ -84,7 +84,7 @@ fn usual() {
             assert!(c.compress_to_vec(format, &plain) == out[..size], "level {level}, {n} bytes");
         }
     }
-    for (a, b) in [(BadData, "invalid"), (Truncated, "too early"), (NoSpace, "too small")] {
+    for (a, b) in [(BadData, "invalid"), (Truncated, "too early"), (NoSpace, "too small"), (NoMemory, "memory")] {
         assert!(a.to_string().contains(b));
     }
     assert!(zmash::NoSpace.to_string().contains("too small"));
@@ -115,7 +115,7 @@ fn header_for_c() {
 }
 
 /// How many allocations `f` needs. With fewer, it has to return `None`, and give back what it got.
-fn needs<T>(what: &str, f: impl Fn() -> Option<T>) -> usize {
+fn needs<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> usize {
     for n in 0.. {
         let before = IN_USE.get();
         // The compiler can leave out an allocation that nobody uses.
@@ -128,16 +128,37 @@ fn needs<T>(what: &str, f: impl Fn() -> Option<T>) -> usize {
     unreachable!()
 }
 
-/// Without memory, the constructors return `None`. Everything else doesn't need any. (tests/capi.c does this for C.)
+/// Without memory, there is no compressor, and a decompressor says so when it needs some. Once they have theirs, they never need
+/// more. (tests/capi.c does this for C.)
 #[test]
 fn no_memory() {
     if !subject::is_crate() {
         return;
     }
+    // A static block with the letter a
+    const TINY: [u8; 3] = [0x4b, 4, 0];
     all_cases(1, |t| {
-        let n = needs("Decompressor::try_new()", Decompressor::try_new);
+        let mut a = [0; 2];
+        let n = needs("a tiny stream", || Decompressor::new().decompress(Format::Raw, &TINY, &mut a).ok());
+        assert_eq!((n, a[0]), (0, b'a'));
+        // This takes all there is: tables for a block with codes of its own, and buffers for a small output.
+        let s = random::large_block(&mut t.rng, if small() { 500 } else { 1500 });
+        let mut out = vec![0; s.out.len()];
+        let mut try_with = |d: &mut Decompressor, n| {
+            let result = with_allocations(n, || d.decompress(Format::Raw, &s.bytes, &mut out));
+            assert!(result == Err(NoMemory) || result.is_ok() && out == s.out);
+            result.ok()
+        };
+        let n = needs("a decompressor", || {
+            let left = LEFT.get();
+            try_with(&mut Decompressor::new(), left)
+        });
         assert!(n > 0, "this doesn't notice allocations");
+        // It keeps what it got.
         let mut d = Decompressor::new();
+        let tries = (0..).find(|_| try_with(&mut d, 1).is_some());
+        assert_eq!(tries, Some(n - 1));
+
         for level in MIN_LEVEL..=MAX_LEVEL {
             needs(&format!("Compressor::new({level})"), || Compressor::new(level));
             let mut c = Compressor::new(level).unwrap();

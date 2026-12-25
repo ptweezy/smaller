@@ -163,6 +163,7 @@ impl Decompressor {
             1 => Err(DecompressError::BadData),
             2 => Err(DecompressError::Truncated),
             3 => Err(DecompressError::NoSpace),
+            4 => Err(DecompressError::NoMemory),
             e => panic!("zmash_decompress returned {e}"),
         }
     }

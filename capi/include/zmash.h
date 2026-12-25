@@ -32,7 +32,8 @@ typedef enum {
 	ZMASH_BAD_DATA = 1,	/* the input is invalid, its checksum is wrong, or it
 				   needs a preset dictionary, which isn't supported */
 	ZMASH_TRUNCATED = 2,	/* the input ends before the stream does */
-	ZMASH_NO_SPACE = 3	/* the output buffer is too small */
+	ZMASH_NO_SPACE = 3,	/* the output buffer is too small */
+	ZMASH_NO_MEMORY = 4	/* a decompressor gets what it needs when it first needs it */
 } zmash_status;
 
 /*
@@ -61,7 +62,8 @@ ZMASH_API size_t zmash_compress_bound(zmash_format format, size_t in_size);
  */
 typedef struct zmash_decompressor zmash_decompressor;
 
-/* Returns NULL if memory runs out. */
+/* Returns NULL if memory runs out. A new one is small and costs next to nothing.
+ * It gets about 60 KB when it first needs them. */
 ZMASH_API zmash_decompressor *zmash_decompressor_new(void);
 ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
 

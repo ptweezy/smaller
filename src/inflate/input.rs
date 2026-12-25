@@ -2,12 +2,11 @@
 use super::header::HEADER_MAX;
 use crate::common::load64;
 
-/// The last bytes of the input are decoded from a copy with zeros behind it, so that nothing ever has to be read byte by
-/// byte. Small inputs are copied as a whole right away.
-const TAIL_MAX: usize = 1024;
+/// Up to so many of the input's last bytes are decoded from a copy with zeros behind it, so that nothing ever has to be read
+/// byte by byte. Small inputs are copied as a whole right away.
+pub(super) const TAIL_MAX: usize = 1024;
 /// So many zeros that whoever stops at the end of `data` has used some of them
-const TAIL_PAD: usize = 32;
-pub(super) type Tail = [u8; TAIL_MAX + TAIL_PAD];
+pub(super) const TAIL_PAD: usize = 32;
 
 pub(super) struct Input<'a> {
     pub(super) data: &'a [u8],
@@ -18,11 +17,13 @@ pub(super) struct Input<'a> {
     /// Bytes of the original input in front of `data`
     pub(super) skipped: usize,
     /// Space for the last bytes, as long as they aren't there yet
-    tail: Option<&'a mut Tail>,
+    tail: Option<&'a mut [u8]>,
 }
 
 impl<'a> Input<'a> {
-    pub(super) fn new(data: &'a [u8], tail: &'a mut Tail) -> Input<'a> {
+    /// `tail` is the space for the copy, with room for [`TAIL_PAD`] zeros. If the input is larger, that has to be at least
+    /// [`HEADER_MAX`] + 8 bytes, because a header is only read from the input itself if it can't end behind it.
+    pub(super) fn new(data: &'a [u8], tail: &'a mut [u8]) -> Input<'a> {
         let mut s = Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) };
         s.enter_tail();
         s
@@ -61,10 +62,7 @@ impl<'a> Input<'a> {
     /// Goes on in the copy if there are only a few bytes left. Returns false if there are more, or if it is there already.
     pub(super) fn enter_tail(&mut self) -> bool {
         let (at, left) = ((self.pos >> 3) as usize, self.bytes_left());
-        if left > TAIL_MAX {
-            return false;
-        }
-        let Some(tail) = self.tail.take() else { return false };
+        let Some(tail) = self.tail.take_if(|tail| left + TAIL_PAD <= tail.len()) else { return false };
         tail[..left].copy_from_slice(&self.data[at..at + left]);
         tail[left..left + TAIL_PAD].fill(0);
         self.data = &tail[..left + TAIL_PAD];

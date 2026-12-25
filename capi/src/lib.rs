@@ -123,7 +123,7 @@ pub extern "C" fn zmash_compress_bound(f: c_int, in_size: usize) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_decompressor_new() -> *mut Decompressor {
-    to_heap(Decompressor::try_new())
+    to_heap(Some(Decompressor::new()))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_decompressor_free(d: *mut Decompressor) {
@@ -156,6 +156,7 @@ pub unsafe extern "C" fn zmash_decompress(
             Err(DecompressError::BadData) => 1,
             Err(DecompressError::Truncated) => 2,
             Err(DecompressError::NoSpace) => 3,
+            Err(DecompressError::NoMemory) => 4,
         }
     }
 }

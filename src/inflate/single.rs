@@ -114,7 +114,10 @@ fn fast(t: View, s: &mut Input, out: &mut Output) -> Stop {
 }
 #[inline(always)]
 fn fast_loops(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
-    if let Some(t) = t.all { fast_loop(cpu, t, s, out) } else { static_loop(cpu, t, s, out) }
+    match t {
+        View::Static => static_loop(cpu, s, out),
+        View::Dynamic(t) => fast_loop(cpu, t, s, out),
+    }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
@@ -270,14 +273,13 @@ fn copy_patterns(
 /// [`fast`] for static blocks. Most of their literals have codes of 8 bits, so all of them up to the next other symbol are
 /// decoded at once.
 #[inline(always)]
-fn static_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
+fn static_loop(cpu: impl Cpu, s: &mut Input, out: &mut Output) -> Stop {
     let data = s.data;
     let Output { data: out, at: out_at, max } = out;
     let (Some(last), Some(limit)) = (data.len().checked_sub(16), out.len().checked_sub(ROUND)) else {
         return Stop::Limit;
     };
     let limit = limit.min(*max);
-    let litlen: &[u32; STATIC_SIZE] = t.litlen.first_chunk().unwrap();
     let (mut at, mut pos) = (*out_at, s.pos);
 
     let stop = loop {
@@ -300,25 +302,26 @@ fn static_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop 
         // Now one other symbol, or a literal if there were 7 already. That needs up to 8 + 5 + 5 + 13 bits.
         let skip = (pos & 7) as u32 + bits;
         let b = select_unpredictable(skip & 32 != 0, later, now) >> (skip & 31);
-        let e = litlen[b as usize % STATIC_SIZE];
-        let c = b >> (e & 63);
-        let o = t.offset[c as u8 as usize];
+        let e = STATIC_LITLEN[b as usize % 512];
+        let used = e as u32 & 15;
+        let c = b >> used;
+        let o = STATIC_OFFSET[c as usize % 32];
         let done = (bits / 8) as usize;
-        window[done] = (e >> 16) as u8;
-        if e & NO_OFFSET != 0 {
-            let special = e & SPECIAL == SPECIAL;
-            at += done + !special as usize;
+        window[done] = (e >> 8) as u8;
+        if e & STATIC_NO_OFFSET != 0 {
             pos += bits as u64;
-            if special && e & LONG != 0 {
+            at += done;
+            if e & STATIC_INVALID != 0 {
                 break Stop::Rare;
             }
-            pos += (e & 63) as u64;
-            if special {
+            pos += used as u64;
+            if e & STATIC_END != 0 {
                 break Stop::End;
             }
+            at += 1;
             continue;
         }
-        let len = (e >> 24) as usize + MIN_MATCH + cpu.extra(b, e) as usize;
+        let len = (e >> 8) as usize + MIN_MATCH + (cpu.low_bits(b, used) >> static_code_bits(e)) as usize;
         let offset = ((o >> 16) + cpu.extra(c, o)) as usize;
         let to = at + done;
         let from = to.wrapping_sub(offset); // too large if the offset is
@@ -329,7 +332,7 @@ fn static_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop 
             break Stop::Rare;
         }
         at = to + len;
-        pos += (bits + (e & 63) + (o & 63)) as u64;
+        pos += (bits + used + (o & 63)) as u64;
     };
     *out_at = at;
     s.pos = pos;

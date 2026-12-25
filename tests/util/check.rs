@@ -151,6 +151,10 @@ impl Tester {
         }
         set_run(self.variants[i], from, to);
         subject::limit_features(self.variants[i]);
+        if stream.len() < 300 && self.places.one_in(3) {
+            // The first call does something else with a few bytes.
+            self.decompressors[i] = Decompressor::new();
+        }
         let r = self.decompressors[i].decompress(format, input, output);
         super::harness::CHECKS.fetch_add(1, Relaxed);
         let allowed = r == v.result || v.or.is_some_and(|e| r == Err(e));

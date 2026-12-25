@@ -139,17 +139,62 @@ zeroable! {
         pub(super) lanes_fit: bool,
     }
 }
-zeroable! {
-    /// The tables of static blocks for the loop that decodes one position at a time. They are only built once.
-    #[repr(C, align(64))]
-    pub(super) struct StaticTables {
-        litlen: [u32; STATIC_SIZE],
-        offset: [u32; 1 << OFFSET_BITS],
-        ready: bool,
+/// The litlen table of static blocks, for the loop that decodes one position at a time. The longest code has 9 bits. This and
+/// [`STATIC_OFFSET`] are constants, so that a decompressor that is only used for a few bytes costs next to nothing. An entry has
+/// only 16 bits:
+///
+/// | Bits | Contents |
+/// |------|----------|
+/// | 0–3  | the input bits that it uses, including the extra bits of a length |
+/// | 4    | the code of the length has 8 bits, not 7 |
+/// | 5    | [`STATIC_NO_OFFSET`]: a literal, or one of the next two |
+/// | 6    | [`STATIC_END`]: the end of the block |
+/// | 7    | [`STATIC_INVALID`]: no symbol has this code |
+/// | 8–15 | the literal, or the length - 3 without the value of its extra bits |
+pub(super) static STATIC_LITLEN: [u16; 512] = {
+    let mut t = [0; 512];
+    let mut i = 0;
+    while i < 512 {
+        // The next 9 bits as a number: codes are in the order of these.
+        let next = (i as u16).reverse_bits() >> 7;
+        t[i] = match next {
+            0..4 => 7 | STATIC_NO_OFFSET | STATIC_END,
+            4..0x60 => 7 + static_length((next >> 2) - 1),
+            0x60..0x180 => 8 | STATIC_NO_OFFSET | ((next >> 1) - 0x30) << 8,
+            0x180..0x18c => 8 + (1 << 4 | static_length((next >> 1) - 0xc0 + 23)),
+            0x18c..0x190 => STATIC_NO_OFFSET | STATIC_INVALID,
+            _ => 9 | STATIC_NO_OFFSET | (next - 0x190 + 144) << 8,
+        };
+        i += 1;
+    }
+    t
+};
+pub(super) const STATIC_NO_OFFSET: u16 = 1 << 5;
+pub(super) const STATIC_END: u16 = 1 << 6;
+pub(super) const STATIC_INVALID: u16 = 1 << 7;
+/// The number of extra bits of a length symbol, counted from 257 on, and in bits 8–15 the length - 3
+const fn static_length(symbol: u16) -> u16 {
+    match symbol {
+        0..8 => symbol << 8,
+        28 => 255 << 8,
+        _ => {
+            let extra = symbol / 4 - 1;
+            extra | (4 + symbol % 4) << extra << 8
+        }
     }
 }
-/// Static litlen codes have up to 9 bits.
-pub(super) const STATIC_SIZE: usize = 512;
+/// The offset table of static blocks: like `offset`, but with 5 index bits. The last two codes are invalid.
+pub(super) static STATIC_OFFSET: [u32; 32] = {
+    let mut t = [LONG; 32];
+    let mut symbol = 0u32;
+    while symbol < 30 {
+        let extra = (symbol / 2).saturating_sub(1);
+        let base = if symbol < 2 { symbol } else { (2 + symbol % 2) << extra } + 1;
+        t[(symbol.reverse_bits() >> 27) as usize] = base << 16 | (uses(5) + extra);
+        symbol += 1;
+    }
+    t
+};
 
 zeroable! {
     /// Space for [`build_pairs`](Tables::build_pairs)
@@ -164,13 +209,12 @@ zeroable! {
     }
 }
 
-/// The tables for decoding one position at a time. The size of `litlen` is a power of two.
+/// The tables for decoding one position at a time
 #[derive(Clone, Copy)]
-pub(super) struct View<'a> {
-    pub(super) litlen: &'a [u32],
-    pub(super) offset: &'a [u32; 1 << OFFSET_BITS],
-    /// Not for static blocks. This is also where codes are that are longer than the index.
-    pub(super) all: Option<&'a Tables>,
+pub(super) enum View<'a> {
+    Static,
+    /// This is also where codes are that are longer than the index.
+    Dynamic(&'a Tables),
 }
 
 #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
@@ -243,14 +287,37 @@ pub(super) struct Step {
     pub(super) end: bool,
 }
 
+/// An entry of [`STATIC_LITLEN`] as `litlen` would have it
+fn widen(e: u16) -> u32 {
+    let (bits, value) = (e as u32 & 15, e as u32 >> 8);
+    if e & STATIC_INVALID != 0 {
+        UNKNOWN
+    } else if e & STATIC_END != 0 {
+        SPECIAL | NO_OFFSET | uses(7)
+    } else if e & STATIC_NO_OFFSET != 0 {
+        1 << 6 | NO_OFFSET | value << 16 | uses(bits)
+    } else {
+        SPECIAL | value << 24 | bits | static_code_bits(e) << 9
+    }
+}
+/// How many bits the code of a length has, without the extra bits
+#[inline(always)]
+pub(super) fn static_code_bits(e: u16) -> u32 {
+    7 + (e as u32 >> 4 & 1)
+}
+
 impl View<'_> {
     /// Decodes the step that starts at the lowest bit of `b`, which needs [`STEP_BITS_MAX`] bits. Codes can be of any
     /// length. If one is invalid, the result is the number of bits in front of it.
     pub(super) fn step(&self, b: u64) -> Result<Step, u32> {
-        let mut e = self.litlen[b as usize & (self.litlen.len() - 1)];
-        if e & UNKNOWN == UNKNOWN {
-            let find = |t: &Tables| t.codes.litlen(false).find(b);
-            e = self.all.and_then(find).filter(|e| e & UNKNOWN != UNKNOWN).ok_or(0u32)?;
+        let mut e = match self {
+            View::Static => widen(STATIC_LITLEN[b as usize % 512]),
+            View::Dynamic(t) => t.litlen[b as usize & ((1 << t.litlen_bits) - 1)],
+        };
+        let is_unknown = |e: u32| e & UNKNOWN == UNKNOWN;
+        if is_unknown(e) {
+            let View::Dynamic(t) = self else { return Err(0) };
+            e = t.codes.litlen(false).find(b).filter(|&e| !is_unknown(e)).ok_or(0u32)?;
         }
         let special = e & SPECIAL == SPECIAL;
         let mut s = Step {
@@ -272,26 +339,17 @@ impl View<'_> {
             s.bits = LITLEN_BITS as u32 + missing;
         }
         let b = b >> s.bits;
-        let mut o = self.offset[b as u8 as usize];
+        let mut o = match self {
+            View::Static => STATIC_OFFSET[b as usize % 32],
+            View::Dynamic(t) => t.offset[b as u8 as usize],
+        };
         if o & LONG != 0 {
-            let find = |t: &Tables| t.codes.offset().find(b);
-            o = self.all.and_then(find).filter(|o| o & LONG == 0).ok_or(s.bits)?;
+            let View::Dynamic(t) = self else { return Err(s.bits) };
+            o = t.codes.offset().find(b).filter(|o| o & LONG == 0).ok_or(s.bits)?;
         }
         s.offset = ((o >> 16) + extra(b, o)) as usize;
         s.bits += o & 63;
         Ok(s)
-    }
-}
-
-impl StaticTables {
-    pub(super) fn get(&mut self, codes: &mut Codes) -> View<'_> {
-        if !self.ready {
-            codes.set_static();
-            fill(&mut self.litlen, codes.litlen(false), uses(1), UNKNOWN);
-            fill(&mut self.offset, codes.offset(), uses(1), LONG);
-            self.ready = true;
-        }
-        View { litlen: &self.litlen, offset: &self.offset, all: None }
     }
 }
 
@@ -346,7 +404,7 @@ impl Tables {
     }
 
     pub(super) fn view(&self) -> View<'_> {
-        View { litlen: &self.litlen[..1 << self.litlen_bits], offset: &self.offset, all: Some(self) }
+        View::Dynamic(self)
     }
 
     /// Like [`View::step`]
@@ -607,7 +665,6 @@ mod tests {
         let mut r = Random(1);
         let mut t: Box<Tables> = zeroed().unwrap();
         let mut scratch: Box<Scratch> = zeroed().unwrap();
-        let mut fixed: Box<StaticTables> = zeroed().unwrap();
         // Miri is about a thousand times slower.
         let (rounds, step) = if cfg!(miri) { (6, 101) } else { (150, 1) };
         for round in 0..rounds {
@@ -650,7 +707,6 @@ mod tests {
                 }
             }
         }
-        let view = fixed.get(&mut t.codes);
         let litlen: Vec<usize> = (0..288)
             .map(|i| match i {
                 144..256 => 9,
@@ -659,7 +715,7 @@ mod tests {
             })
             .collect();
         for low in (0..1 << 14).step_by(step) {
-            check(view, &sorted(&litlen), &sorted(&[5; 32]), r.next() << 14 | low);
+            check(View::Static, &sorted(&litlen), &sorted(&[5; 32]), r.next() << 14 | low);
         }
     }
 }

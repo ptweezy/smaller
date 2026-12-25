@@ -108,16 +108,7 @@ impl Codes {
         Code { lists: &self.lists, start: &self.ends[1], end: &self.ends[2] }
     }
 
-    /// The codes of a static block
-    pub(super) fn set_static(&mut self) {
-        self.set(NUM_LITLEN, NUM_LITLEN + NUM_OFFSET, |sym| match sym {
-            0..144 | 280..288 => 8,
-            144..256 => 9,
-            256..280 => 7,
-            _ => 5,
-        });
-    }
-
+    #[cfg(test)]
     /// Sets the number of bits of each symbol. The offset symbols come after `num_litlen` others.
     pub(super) fn set(&mut self, num_litlen: usize, num_symbols: usize, bits: impl Fn(usize) -> usize) {
         set_info(&mut self.info);

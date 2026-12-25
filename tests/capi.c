@@ -45,6 +45,18 @@ static void test_memory(void)
 		CHECK(d || !in_use);
 	}
 	CHECK(n > 1);
+	/* The first few bytes need no memory (this is a static block with the letter a). Later, a decompressor says when there is
+	 * none, and gets it when there is. */
+	const unsigned char packed[] = { 0x4b, 4, 0 };
+	char out = 0;
+	left = 0;
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK && out == 'a');
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_NO_MEMORY);
+	left = -1;
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK);
+	left = 0;
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK);
+	left = -1;
 	zmash_decompressor_free(d);
 	CHECK(!in_use);
 	for (int level = ZMASH_MIN_LEVEL; level <= ZMASH_MAX_LEVEL; level++) {

@@ -2,13 +2,14 @@
 use crate::Format;
 use crate::checksum::{checksum, crc32};
 use crate::common::*;
-use crate::mem::zeroed;
-use DecompressError::{BadData, NoSpace, Truncated};
+use crate::mem::{Zeroable, zeroed};
+use DecompressError::{BadData, NoMemory, NoSpace, Truncated};
 use alloc::boxed::Box;
+use core::mem::replace;
 use header::PreTable;
-use input::{Input, Tail};
+use input::{Input, TAIL_MAX, TAIL_PAD};
 use single::Output;
-use tables::{Scratch, StaticTables, Tables};
+use tables::{Scratch, Tables, View};
 
 mod header;
 mod input;
@@ -25,6 +26,8 @@ pub enum DecompressError {
     Truncated,
     /// The output buffer is too small.
     NoSpace,
+    /// There isn't enough memory. A [`Decompressor`] gets what it needs when it first needs it.
+    NoMemory,
 }
 
 impl core::fmt::Display for DecompressError {
@@ -33,6 +36,7 @@ impl core::fmt::Display for DecompressError {
             DecompressError::BadData => "the compressed data is invalid",
             DecompressError::Truncated => "the compressed data ends too early",
             DecompressError::NoSpace => "the output buffer is too small",
+            DecompressError::NoMemory => "there isn't enough memory",
         })
     }
 }
@@ -48,32 +52,49 @@ pub struct Decompressed {
 }
 
 /// Decompresses any number of buffers.
+///
+/// It gets its memory, about 60 KB, when it first needs it, and keeps it for the next buffers. A new one costs nothing.
+#[derive(Default)]
 pub struct Decompressor {
-    state: Box<State>,
+    /// For blocks with codes of their own
+    state: Option<Box<State>>,
+    buffers: Option<Box<Buffers>>,
+    /// This isn't the first call.
+    used: bool,
 }
 zeroable! {
     #[repr(C, align(64))]
     struct State {
         tables: Tables,
-        static_tables: StaticTables,
         pre: PreTable,
         scratch: Scratch,
-        tail: Tail,
+    }
+}
+zeroable! {
+    struct Buffers {
+        /// For the end of the input
+        tail: [u8; TAIL_MAX + TAIL_PAD],
+        /// For small outputs
         small: [u8; SMALL_OUTPUT + single::ROOM],
     }
 }
 /// Up to this size, the output is made in a buffer of our own, where it doesn't matter if a copy goes past the end.
 const SMALL_OUTPUT: usize = 2048;
+/// Up to this size, the first call has its buffers on the stack, because it could be the only one.
+const TINY: usize = 256;
+
+/// The memory that is there already, or else new memory
+fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Result<&mut T, DecompressError> {
+    if memory.is_none() {
+        *memory = zeroed();
+    }
+    memory.as_deref_mut().ok_or(NoMemory)
+}
 
 impl Decompressor {
-    /// Allocates the memory for the tables.
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Decompressor {
-        Decompressor::try_new().expect("out of memory")
-    }
-    /// The same, but returns `None` if there isn't enough memory.
-    pub fn try_new() -> Option<Decompressor> {
-        Some(Decompressor { state: zeroed()? })
+    /// This doesn't allocate anything yet.
+    pub const fn new() -> Decompressor {
+        Decompressor { state: None, buffers: None, used: false }
     }
 
     /// Decompresses one stream (for gzip: one member) from the start of `input`. What is in `output` behind the bytes that
@@ -89,7 +110,7 @@ impl Decompressor {
             Format::Zlib => zlib_header(input)?,
             Format::Gzip => gzip_header(input)?,
         };
-        let (read, written) = self.state.inflate(&input[header..], output)?;
+        let (read, written) = self.inflate(&input[header..], output)?;
         let trailer = &input[header + read..];
         let sum = checksum(format, &output[..written]);
         let size = match format {
@@ -110,6 +131,29 @@ impl Decompressor {
             }
         };
         Ok(Decompressed { read: header + read + size, written })
+    }
+
+    /// Decodes DEFLATE data. Returns the number of bytes read and written.
+    fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
+        let max = out.len();
+        let is_tiny = input.len() <= TINY && (max <= TINY || max > SMALL_OUTPUT);
+        let (mut a, mut b);
+        let (tail, small): (&mut [u8], &mut [u8]) = if !replace(&mut self.used, true) && is_tiny {
+            (a, b) = ([0; TINY + TAIL_PAD], [0; TINY + single::ROOM]);
+            (&mut a, &mut b)
+        } else {
+            let buffers = get(&mut self.buffers)?;
+            (&mut buffers.tail, &mut buffers.small)
+        };
+        let mut s = Input::new(input, tail);
+        let is_small = max <= SMALL_OUTPUT;
+        let mut o = Output { data: if is_small { &mut *small } else { &mut *out }, at: 0, max };
+        blocks(&mut self.state, &mut s, &mut o)?;
+        let at = o.at;
+        if is_small {
+            out[..at].copy_from_slice(&small[..at]);
+        }
+        Ok((s.used(), at))
     }
 }
 
@@ -152,33 +196,8 @@ fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
     Ok(input.len() - rest.len())
 }
 
-impl State {
-    /// Decodes DEFLATE data. Returns the number of bytes read and written.
-    fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
-        let State { tables, static_tables, pre, scratch, tail, small } = self;
-        let mut s = Input::new(input, tail);
-        let max = out.len();
-        if max > SMALL_OUTPUT {
-            let mut out = Output { data: out, at: 0, max };
-            blocks(tables, static_tables, pre, scratch, &mut s, &mut out)?;
-            return Ok((s.used(), out.at));
-        }
-        let mut o = Output { data: small, at: 0, max };
-        blocks(tables, static_tables, pre, scratch, &mut s, &mut o)?;
-        out[..o.at].copy_from_slice(&o.data[..o.at]);
-        Ok((s.used(), o.at))
-    }
-}
-
 /// Decodes all blocks.
-fn blocks(
-    tables: &mut Tables,
-    static_tables: &mut StaticTables,
-    pre: &mut PreTable,
-    scratch: &mut Scratch,
-    s: &mut Input,
-    out: &mut Output,
-) -> Result<(), DecompressError> {
+fn blocks(state: &mut Option<Box<State>>, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
     let mut size = usize::MAX; // of the last dynamic block
     loop {
         s.prepare_header();
@@ -189,11 +208,9 @@ fn blocks(
         s.pos += 3;
         match b >> 1 & 3 {
             BLOCK_STORED => stored(s, out)?,
-            BLOCK_STATIC => {
-                let t = prof!(tables, static_tables.get(&mut tables.codes));
-                prof!(single, single::decode(t, s, out))?;
-            }
+            BLOCK_STATIC => prof!(single, single::decode(View::Static, s, out))?,
             BLOCK_DYNAMIC => {
+                let State { tables, pre, scratch } = get(state)?;
                 let ok = prof!(header, tables.codes.read(pre, s.data, &mut s.pos));
                 if s.pos > s.end {
                     return Err(Truncated);
