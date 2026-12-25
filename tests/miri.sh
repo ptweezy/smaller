@@ -20,11 +20,17 @@ command -v timeout >/dev/null || { timeout() { shift; "$@"; }; export -f timeout
 one() { # the name of a test, and the program that it is in
 	local out more r=0 start=$SECONDS name=$1; shift
 	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
-	if [ $r = 0 ] && grep -q "^test result: ok. 1 passed" <<<"$out"; then
+	case $r:$out in
+	0:*"test result: ok. 1 passed"*)
 		more=$(grep "^fingerprints" <<<"$out")
 		printf '%s\n' "ok $((SECONDS - start)) s  $name${more:+, $more}"
 		return
-	fi
+		;;
+	0:*"test result: ok. 0 passed; 0 failed; 1 ignored"*)
+		printf '%s\n' "ignored  $name"
+		return
+		;;
+	esac
 	[ $r != 124 ] || out+=$'\n'"It takes more than $MINUTES minutes."
 	printf '%s\n' "FAILED $name" "$out"
 	return 1
