@@ -1,0 +1,28 @@
+[workspace]
+members = ["capi"]
+default-members = ["."] # Build the C interface on its own (-p zmash-capi): together, both would get the "std" feature.
+exclude = ["bench", "fuzz", "lab"]
+
+[package]
+name = "zmash"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100" # the newest: every version needs less unsafe code than the one before
+description = "Fast DEFLATE, zlib and gzip"
+publish = false
+
+[features]
+default = ["std"]
+# Finds the features of ARM CPUs at run time (without it, only those that the target always has are used).
+std = []
+# Counters for lab/, not for use
+prof = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

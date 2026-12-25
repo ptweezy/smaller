@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# time.sh "VARIANT ..." "LIBRARY ..." BENCH_ARGS... - builds variants of zmash and times them beside other libraries on this machine.
+#   VARIANT  NAME[@DIR][:RUSTC_FLAGS]    another checkout, flags joined by +, e.g. "now native:-Ctarget-cpu=native old@/tmp/old"
+#            NAME@DIR:c:COMPILER[:FLAGS] a checkout of the old C version
+#   LIBRARY  TAG/NAME, a library that build_libraries.sh has built, e.g. clangn/libdeflate
+# Example: time.sh now "clangn/libdeflate clangn/isal" -m d -r 25 -S gccn/zlib:6 -- ~/bench-work/zmash/corpus/s1/*
+#   (-S and the libraries are relative to $OUT, by default ~/bench-work/zmash/libraries/out.)
+# SHOW=file.tsv keeps the raw numbers. BUILD_ONLY=1 stops after building.
+set -u
+R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-work/zmash/libraries/out}; D=$R/target/time; mkdir -p "$D"
+if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip" PIN=
+else X=so LINK="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections" PIN="taskset -c ${CPU:-2}"; fi
+LOCK=$HOME/bin/bench-lock; [ -x "$LOCK" ] && LOCK="$LOCK run" || LOCK=
+PATH=$HOME/.cargo/bin:$PATH
+[ $# -ge 2 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
+vs=$1 rv=$2; shift 2; l=
+for v in $vs; do
+	n=${v%%:*} f=; [[ $v == *:* ]] && f=${v#*:}; d=$R; [[ $n == *@* ]] && { d=$(cd "${n#*@}" && pwd) || exit 1; n=${n%%@*}; }
+	if [[ $f == c:* ]]; then
+		IFS=: read -r _ cc cf <<<"$f"
+		$cc -std=gnu11 -O3 -fPIC ${cf//+/ } -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/include" "$R/bench/adapters/ad_zmash.c" "$d"/src/*.c -o "$D/$n.$X" || exit 1
+	else
+		RUSTFLAGS="${f//+/ }" CARGO_TARGET_DIR="$D/$n" cargo build -q --release --manifest-path "$d/Cargo.toml" -p zmash-capi || exit 1
+		cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/capi/include" "$R/bench/adapters/ad_zmash.c" "$D/$n/release/libzmash.a" -o "$D/$n.$X" || exit 1
+	fi
+	l=$l,$D/$n.$X
+done
+[ -n "${BUILD_ONLY:-}" ] && exit
+for r in $rv; do l=$l,$OUT/$r.$X; done
+a=(); while [ $# -gt 0 ]; do [ "$1" = -S ] && { s=; for x in ${2//,/ }; do s=$s,${x%:*}.$X:${x##*:}; done; a+=(-S "${s#,}"); shift 2; continue; }; a+=("$1"); shift; done
+cd "$OUT" && $LOCK ${LOCK:+"$(hostname -s)/zmash: timing, ~1 min"} $PIN ./bench -R "${l#,}" "${a[@]}" >"$D/last.tsv" 2>"$D/last.err" || { cat "$D/last.err"; exit 1; }
+sort -u "$D/last.err" | head -5; [ -n "${SHOW:-}" ] && cp "$D/last.tsv" "$SHOW"
+python3 "$R/bench/quick.py" "$D/last.tsv"

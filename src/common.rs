@@ -1,0 +1,54 @@
+//! What every module needs: little-endian numbers in byte slices, branch hints, and the constants of the format.
+#![allow(dead_code)]
+
+/// The little-endian number at `s[at..]`
+#[inline(always)]
+pub(crate) fn load16(s: &[u8], at: usize) -> u32 {
+    u16::from_le_bytes(*s[at..].first_chunk().unwrap()) as u32
+}
+#[inline(always)]
+pub(crate) fn load32(s: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(*s[at..].first_chunk().unwrap())
+}
+#[inline(always)]
+pub(crate) fn load64(s: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(*s[at..].first_chunk().unwrap())
+}
+/// Writes N bytes to `s[at..]`, for example `put(s, at, v.to_le_bytes())`.
+#[inline(always)]
+pub(crate) fn put<const N: usize>(s: &mut [u8], at: usize, bytes: [u8; N]) {
+    *s[at..].first_chunk_mut().unwrap() = bytes;
+}
+
+/// Tells the compiler which way a branch usually goes.
+#[inline(always)]
+pub(crate) fn likely(b: bool) -> bool {
+    if !b {
+        core::hint::cold_path();
+    }
+    b
+}
+#[inline(always)]
+pub(crate) fn unlikely(b: bool) -> bool {
+    if b {
+        core::hint::cold_path();
+    }
+    b
+}
+
+pub(crate) const BLOCK_STORED: u32 = 0;
+pub(crate) const BLOCK_STATIC: u32 = 1;
+pub(crate) const BLOCK_DYNAMIC: u32 = 2;
+pub(crate) const MIN_MATCH: u32 = 3;
+pub(crate) const MAX_MATCH: u32 = 258;
+pub(crate) const WINDOW_SIZE: usize = 32768;
+pub(crate) const NUM_LITLEN: usize = 288;
+pub(crate) const NUM_OFFSET: usize = 32;
+pub(crate) const NUM_PRECODE: usize = 19;
+pub(crate) const EOB: usize = 256;
+pub(crate) const MAX_CODELEN: usize = 15;
+pub(crate) const MAX_PRE_CODELEN: usize = 7;
+
+/// Bytes that a zlib or gzip wrapper adds (without optional gzip fields)
+pub(crate) const ZLIB_OVERHEAD: usize = 6;
+pub(crate) const GZIP_OVERHEAD: usize = 18;

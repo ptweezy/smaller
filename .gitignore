@@ -1,7 +1,7 @@
+target/
 build/
 *.o
 *.so
 *.a
 *.dylib
 __pycache__/
-target/
