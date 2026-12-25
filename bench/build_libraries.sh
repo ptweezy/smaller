@@ -38,8 +38,8 @@ case $TAG in *-*)
 	whole() { cp "$2" "$O/$1.$SO"; } # Rust makes it by itself
 esac
 
-# zmash from this checkout, by way of its C library
-b_zmash() { ( cd "$HERE/.." && RUSTFLAGS="$RUSTOPT ${NAT:+-Ctarget-cpu=native}" CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a" && whole zmash "$B/zmash/release/libzmash.$SO"; }
+# zmash from this checkout, by way of its C library. With the same flags for everybody, it loses its own settings, as all others do.
+b_zmash() { ( cd "$HERE/.." && if [ -n "$RUSTOPT" ]; then export RUSTFLAGS=$RUSTOPT; else unset RUSTFLAGS; fi && CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi --config "build.rustflags=[${NAT:+'-Ctarget-cpu=native'}]" ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a" && whole zmash "$B/zmash/release/libzmash.$SO"; }
 b_libdeflate() { cm ld "$SRC/libdeflate" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate -I"$SRC/libdeflate" "$AD/ad_libdeflate.c" "$B/ld/libdeflate.a"; }
 b_libdeflate488() { cm ld488 "$SRC/libdeflate488" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate488 -DRNAME='"libdeflate+488"' -I"$SRC/libdeflate488" "$AD/ad_libdeflate.c" "$B/ld488/libdeflate.a"; }
 b_libdeflate501() { cm ld501 "$SRC/libdeflate501" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate501 -DRNAME='"libdeflate+501"' -I"$SRC/libdeflate501" "$AD/ad_libdeflate.c" "$B/ld501/libdeflate.a"; }

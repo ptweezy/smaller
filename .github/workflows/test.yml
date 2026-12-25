@@ -81,7 +81,7 @@ jobs:
           cargo build --release -p zmash-capi
           old=$(git rev-parse --verify --quiet "$OLD^{commit}" || git rev-parse HEAD^)
           git worktree add ../old "$old"
-          cargo build --release --manifest-path ../old/capi/Cargo.toml
+          cd ../old && cargo build --release -p zmash-capi
       - name: Compare
         shell: bash
         run: bench/symbols.py target/release/libzmash.so ../old/target/release/lib*.so | tee -a "$GITHUB_STEP_SUMMARY"
