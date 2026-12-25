@@ -1,51 +1,46 @@
-/*
- * The loop over chunks of records. Included once per CPU type, with REPLAY_NAME, REPLAY_TARGET,
- * REPLAY_PREPARE (which fills a struct chunk) and COPY64 defined.
- */
-static NOINLINE REPLAY_TARGET u8 *REPLAY_NAME(REPLAY_ARGS)
+/* The loop over chunks of records for AVX-512, see inflate_replay.h. */
+static NOINLINE TARGET_AVX512 u8 *replay_avx512(REPLAY_ARGS)
 {
 	struct chunk ch;
 	const u32 *rec = *recp;
 
 	*why = REPLAY_DONE;
 	while (rec < end) {
-		long n = MIN(end - rec, CHUNK);
-		size_t done = (size_t)(out - out_begin);
+		const int n = (int)MIN(end - rec, CHUNK);
+		const size_t done = (size_t)(out - out_begin);
+		u8 *const base = out - WINDOW_SIZE;
+		bool fits = false;
 
 		if (likely(done >= DUMMY_OFFSET + 64)) {
-			u8 *base = out - CHUNK_BIAS;
-			REPLAY_PREPARE(&ch, t, rec, rest, n, done >= WINDOW_SIZE ? 0 : (u32)(CHUNK_BIAS - done + 1));
-			if (likely((size_t)(out_end - out) >= ch.at[(n + 15) & ~15] - CHUNK_BIAS + REPLAY_MARGIN)) {
-				goto chunk;
-			}
-			(void)base;
+			prepare_avx512(&ch, t, rec, rest, n, done);
+			fits = out_end - out >= (u16)ch.run[ch.num] - WINDOW_SIZE + REPLAY_MARGIN;
 		}
-		/* Too close to the start or the end of the output */
-		*recp = rec;
-		out = replay_scalar(t, recp, rec + n, rest, out_begin, out, out_end, why);
-		rec = *recp;
-		if (*why != REPLAY_DONE)
-			return out;
-		continue;
-chunk:;
-		u8 *const base = out - CHUNK_BIAS;
+		if (unlikely(!fits)) {
+			/* Too close to the start or the end of the output */
+			*recp = rec;
+			out = replay_scalar(t, recp, rec + n, rest, out_begin, out, out_end, why);
+			rec = *recp;
+			if (*why != REPLAY_DONE)
+				return out;
+			continue;
+		}
+
+		/* If there are many matches over 32 bytes, always copy 64. */
 		const bool wide = __builtin_popcountll(ch.special) >= 6;
 		u64 m = wide ? ch.special64 : ch.special;
-		long i = 0;
-
-		if (n < CHUNK)
-			m = (m & (((u64)1 << n) - 1)) | (u64)1 << n;
-		for (;;) {
-			long stop = m ? (long)ctz64(m) : CHUNK;
+		for (int i = 0;;) {
+			const int stop = m ? (int)ctz64(m) : ch.num;
 			/*
-			 * This may go past 'stop', but does no harm there: it only writes behind
-			 * the output of the record at 'stop', and those records are done again.
+			 * This may go past 'stop', but does no harm there: it only writes behind the
+			 * output up to 'stop', and what comes after it is done again.
 			 */
 #define ONE(j, COPY) do {								\
-	store16(base + ch.at[j], (u16)ch.literals[j]);					\
-	COPY(base + ch.to[j], base + ch.from[j] - 1);					\
+	u32 run = ch.run[j], copy = ch.copy[j];						\
+	memcpy(base + (u16)run, ch.literals + (run >> 16), 16);				\
+	COPY(base + (u16)copy, base + (copy >> 16));					\
 } while (0)
 #define COPY32(d, s) STORE32(d, LOAD32(s))
+#define COPY64(d, s) _mm512_storeu_si512(d, _mm512_loadu_si512(s))
 			if (wide) {
 				for (; i < stop; i += 4) {
 					ONE(i, COPY64);
@@ -63,52 +58,44 @@ chunk:;
 			}
 #undef ONE
 #undef COPY32
+#undef COPY64
 			i = stop;
-			if (stop == n) {
+			if (stop == ch.num) {
 				rec += n;
-				out = base + ch.at[n];
+				out = base + (u16)ch.run[stop];
 				break;
 			}
 
-			u32 e = rec[i], literals = e >> 6 & 3, len;
-			u8 *at = base + ch.at[i];
-			if (literals == 3) {
-				if (replay_stop(e, why)) {
-					*recp = rec + i;
-					return at;
-				}
-				len = (e >> 18 & 0xff) + MIN_MATCH;
-				literals = 0;
-				if (e & ENTRY_LONG) {
-					u32 c = rec[rest + i], offset = (c >> 16) + 1;
-					literals = c >> 8 & 1;
-					*at = (u8)(e >> 10);
-					if (offset > (size_t)(at - out_begin) + literals)
-						goto invalid;
-					out = copy_long(at + literals, offset, len);
-					rec += i + 1;	/* the positions of the others may be wrong by one */
-					break;
-				}
-			} else {
-				len = e >> 18 & 0xff;
-				store16(at, (u16)(e >> 10));
+			const u32 run = ch.run[i], copy = ch.copy[i];
+			const u32 *r = rec + ctz64(_pdep_u64((u64)1 << i, ch.kept));
+			u8 *to = base + (u16)copy;
+			memcpy(base + (u16)run, ch.literals + (run >> 16), 16);
+			if (replay_stop(*r, why)) {
+				*recp = r;
+				return to;
 			}
-			if (unlikely(ch.far >> i & 1))
-				goto invalid;
-			copy_long(at + literals, ch.to[i] - ch.from[i] + 1, len);
+			u32 len = (u16)ch.run[i + 1] - (u16)copy, offset = (u16)copy - (copy >> 16);
+			if (*r & ENTRY_LONG) {
+				u32 c = r[rest], literals = c >> 8 & 1;
+				*to = (u8)(*r >> 10);
+				len -= literals;
+				offset = (c >> 16) + 1;
+				if (unlikely(offset > (size_t)(to - out_begin) + literals)) {
+					*why = REPLAY_INVALID;
+					*recp = r;
+					return to;
+				}
+				to += literals;
+			} else if (unlikely(ch.far >> i & 1)) {
+				*why = REPLAY_INVALID;
+				*recp = r;
+				return to;
+			}
+			copy_long(to, offset, len);
 			i++;
 			m &= m - 1;
-			continue;
-invalid:
-			*why = REPLAY_INVALID;
-			*recp = rec + i;
-			return at;
 		}
 	}
 	*recp = rec;
 	return out;
 }
-#undef REPLAY_NAME
-#undef REPLAY_TARGET
-#undef REPLAY_PREPARE
-#undef COPY64

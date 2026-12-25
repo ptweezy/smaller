@@ -1,12 +1,15 @@
-#!/bin/bash
-# prof.sh OUT_DIR FILE...: counters and hot functions per library and level (needs perf; run under bench-lock)
-O=$1; shift; B=~/bench-work/zmash/libraries/out/bench; D=~/bench-work/zmash/libraries/out/gccn; mkdir -p $O
-E=cpu_core/cycles/u,cpu_core/instructions/u,cpu_core/branch-misses/u,cpu_core/mem_load_retired.l1_miss/u,cpu_core/mem_load_retired.l2_miss/u,cpu_core/branches/u
-one() { # name so mode level rounds
-	taskset -c 2 perf record -q -o $O/$1.data -e cpu_core/cycles/u -c 2000003 $B -m $3 -f raw -r $5 -B 262144 -T 30 -L $2=$4 $6 -R $D/$2.so -- "${F[@]}" >/dev/null 2>&1
-	taskset -c 2 perf stat -x, -o $O/$1.stat -e $E $B -m $3 -f raw -r $5 -B 262144 -T 30 -L $2=$4 $6 -R $D/$2.so -- "${F[@]}" > $O/$1.tsv 2>/dev/null
-}
-F=("$@")
-one ld1 libdeflate c 1 200; one ld6 libdeflate c 6 100; one ld9 libdeflate c 9 40; one ld10 libdeflate c 10 20; one ld12 libdeflate c 12 12
-one isal1 isal c 1 300; one isal3 isal c 3 200; one zng1 zlib-ng c 1 200; one zng6 zlib-ng c 6 80; one z6 zlib c 6 40; one ld501 libdeflate501 c 1 300
-one dld libdeflate d 1 400 "-S $D/zlib.so:6"; one disal isal d 1 400 "-S $D/zlib.so:6"; one dzng zlib-ng d 1 400 "-S $D/zlib.so:6"
+#!/usr/bin/env bash
+# prof.sh [-s] LEVEL FILES... - profiles the library's decoder on this machine (CC, CFLAGS, ZLIB_CFLAGS, ZLIB_LIBS).
+# -s samples instead (Linux on x86 only) and lists the functions and source lines that take the most time.
+H=$(cd "$(dirname "$0")" && pwd); b=$(mktemp); PIN=; command -v taskset >/dev/null && PIN="taskset -c 2"
+S=; [ "$1" = -s ] && { S=$(mktemp); shift; }
+${CC:-clang} -std=gnu11 -O3 ${CFLAGS--march=native} -w $( [ -n "$S" ] && echo "-g -no-pie" || echo -DZMASH_PROFILE) $ZLIB_CFLAGS $H/../src/*.c $H/prof_decode.c ${ZLIB_LIBS:--lz} -o $b || exit 1
+export ROUNDS=${ROUNDS:-$([ -n "$S" ] && echo 1 || echo 25)}
+SAMPLE=$S; [ -n "$S" ] && export SAMPLE
+~/bin/bench-lock run "$HOSTNAME/zmash: decoder profile, <1 min" $PIN $b "$@"; r=$?
+if [ -n "$S" ]; then
+	n=$(wc -l <$S); echo "$n samples"; sort $S | uniq -c | awk '{print $2, $1}' >$S.u; cut -d' ' -f1 $S.u | addr2line -f -i -e $b | awk 'NR % 2 { f = $0; next } { print f "\t" $0 }' >/dev/null
+	cut -d' ' -f1 $S.u | addr2line -f -e $b | paste - - | paste - <(cut -d' ' -f2 $S.u) | awk -F'\t' -v n=$n '{ sub(".*/", "", $2); sub(" .*", "", $2); f[$1] += $3; l[$1 " " $2] += $3 } END { for (i in f) printf "F %5.1f%% %s\n", 100 * f[i] / n, i; for (i in l) printf "L %5.1f%% %s\n", 100 * l[i] / n, i }' | sort -k1,1 -k2,2nr | awk '$1 == "F" && a++ < 25 || $1 == "L" && b++ < '${LINES_:-40}
+	rm -f $S $S.u
+fi
+rm -f $b; exit $r

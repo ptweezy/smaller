@@ -18,8 +18,8 @@ static int check(int format, const uint8_t *stream, size_t n, size_t cap)
 	uint32_t all = zmash_detect_cpu();
 
 	memcpy(in, stream, n);
-	for (uint32_t f = all;; f &= f - 1) {	/* take away one feature after the other */
-		zmash_cpu_features = f | 1;
+	for (uint32_t f = all; f; f = fewer_features(f)) {
+		zmash_cpu_features = f;
 		zmash_status r = zmash_decompress(D, (zmash_format)format, in, n, out, cap, &u, &m);
 		checks++;
 		CHECK((r == ZMASH_OK) == (z == 0), "format %d, %zu bytes in, %zu out, cpu %x: status %d, zlib says %d", format, n, cap, f, r, z);
@@ -27,8 +27,6 @@ static int check(int format, const uint8_t *stream, size_t n, size_t cap)
 			CHECK(u == zu && m == zm, "used %zu, made %zu; zlib used %zu, made %zu", u, m, zu, zm);
 			CHECK(!memcmp(out, ref, m), "wrong output");
 		}
-		if (f <= 1)
-			break;
 	}
 	zmash_cpu_features = all;
 	return z;

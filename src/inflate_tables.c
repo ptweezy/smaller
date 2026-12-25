@@ -77,7 +77,7 @@ static bool build_pre(u32 *pre, const u8 *lens)
 	return true;
 }
 
-bool zmash_read_lengths(struct tables *t, const u8 *in, u64 *pos, unsigned *num_litlen, unsigned *num_offset)
+bool zmash_read_lengths(u8 *lens, u32 *pre, const u8 *in, u64 *pos, unsigned *num_litlen, unsigned *num_offset)
 {
 	static const u8 order[NUM_PRECODE] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 	u8 pre_lens[NUM_PRECODE] = { 0 };
@@ -94,7 +94,7 @@ bool zmash_read_lengths(struct tables *t, const u8 *in, u64 *pos, unsigned *num_
 		pre_lens[order[i]] = b & 7;
 	p += 3 * np;
 	*pos = p;
-	if (!build_pre(t->pre, pre_lens))
+	if (!build_pre(pre, pre_lens))
 		return false;
 
 	/*
@@ -109,7 +109,7 @@ bool zmash_read_lengths(struct tables *t, const u8 *in, u64 *pos, unsigned *num_
 	do {
 		b = load64(in + (p >> 3)) >> (p & 7);
 		for (int i = 0; i < 4; i++) {	/* at most 14 bits each */
-			u32 e = t->pre[b & 127];
+			u32 e = pre[b & 127];
 			u64 same = (u64)((s64)(int32_t)e >> 63);
 			unsigned count = (e >> 15 & 15) + ((unsigned)(b >> (e & 7)) & (e >> 8 & 127));
 
@@ -126,10 +126,10 @@ bool zmash_read_lengths(struct tables *t, const u8 *in, u64 *pos, unsigned *num_
 	if (l != end || buf[0] > MAX_CODELEN)
 		return false;
 
-	memcpy(t->lens, buf, nl + no);
+	memcpy(lens, buf, nl + no);
 	*num_litlen = nl;
 	*num_offset = no;
-	return t->lens[EOB] != 0;
+	return lens[EOB] != 0;
 }
 
 void zmash_static_lengths(struct tables *t)
@@ -202,7 +202,7 @@ u32 zmash_litlen_entry(unsigned sym, unsigned n, u32 bits, unsigned avail)
 		x = 0;
 	}
 	if (x || len + MIN_MATCH > SHORT_MATCH)
-		return e | ENTRY_SPECIAL | x << 10 | len << 18;
+		return e | ENTRY_SPECIAL | (x ? ENTRY_LONG : 0) | x << 10 | len << 18;
 	return e | (len + MIN_MATCH) << 18;
 }
 
@@ -222,28 +222,34 @@ static void build_offset(struct tables *t, const u16 *count)
 		t->offset_bits[i] = OFFSET_BITS_LONG;
 		t->offset_info[i] = 0;
 		t->offset_sym[i] = 0;
+		t->offset_x[i] = OFFSET_BITS_LONG;
 	}
 	for (unsigned n = 1; n <= OFFSET_BITS; n++) {
 		for (unsigned k = count[n]; k; k--, sym++) {
 			if (*sym < 30) {
 				u64 info = zmash_offset_info(*sym, n);
-				u8 bits = (u8)(n + offset_extra[*sym]);
 				unsigned x = offset_extra[*sym];
+				u8 bits = (u8)(n + x);
+				u32 ox = offset_x(offset_base[*sym], bits, x);
 				t->offset_shape[*sym] = bits | x << 8 | (*sym < 4 ? *sym : 2u | (*sym & 1)) << 30;
 				for (u32 i = code; i < 1u << OFFSET_BITS; i += 1u << n) {
 					t->offset_sym[i] = (u8)*sym;
 					t->offset_bits[i] = bits;
 					t->offset_info[i] = info;
+					t->offset_x[i] = ox;
 				}
 			}
 			code = next_reversed(code, n);
 		}
 	}
-	/* What entries without an offset find there (bit 8), and entries for long litlen codes (also bit 9) */
-	memset(t->offset_bits + OFFSET_DUMMY, 0, 3 << OFFSET_BITS);
-	memset(t->offset_bits + OFFSET_DUMMY * 3, OFFSET_BITS_LONG, 4);
-	memset(t->offset_info + OFFSET_DUMMY, 0, 4 * sizeof(u64));
-	memset(t->offset_info + OFFSET_DUMMY * 3, 0, 4 * sizeof(u64));
+	/* What entries without an offset find there (bit 8), and those that make the lanes stop (bit 9) */
+	memset(t->offset_bits + OFFSET_DUMMY, 0, 1 << OFFSET_BITS);
+	memset(t->offset_bits + OFFSET_DUMMY * 2, OFFSET_BITS_LONG, 2 << OFFSET_BITS);
+	for (unsigned i = 0; i < 1u << OFFSET_BITS; i++) {
+		t->offset_x[OFFSET_DUMMY + i] = offset_x(DUMMY_OFFSET, 0, 0);
+		t->offset_x[OFFSET_DUMMY * 2 + i] = OFFSET_BITS_LONG;
+		t->offset_x[OFFSET_DUMMY * 3 + i] = OFFSET_BITS_LONG;
+	}
 }
 
 /*

@@ -22,14 +22,12 @@ static void compare(int format, const uint8_t *in, size_t n, size_t cap)
 	memcpy(copy, in, n);
 	int z = zlib_inflate(format, copy, n, ref, cap, &zu, &zm);
 	uint32_t all = zmash_detect_cpu();
-	for (uint32_t f = all;; f &= f - 1) {
-		zmash_cpu_features = f | 1;
+	for (uint32_t f = all; f; f = fewer_features(f)) {
+		zmash_cpu_features = f;
 		zmash_status r = zmash_decompress(d, (zmash_format)format, copy, n, out, cap, &u, &m);
 		CHECK((r == ZMASH_OK) == (z == 0), "status %d, zlib says %d (cpu %x)", r, z, f);
 		if (z == 0)
 			CHECK(u == zu && m == zm && !memcmp(out, ref, m), "different output (cpu %x)", f);
-		if (f <= 1)
-			break;
 	}
 	zmash_cpu_features = all;
 	free(out); free(copy);

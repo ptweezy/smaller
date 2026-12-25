@@ -13,12 +13,6 @@
 #define TAIL_MAX	(DYNAMIC_HEADER_MAX + 64)
 #define TAIL_PAD	64
 
-struct zmash_decompressor {
-	struct tables t;
-	u8 tail[TAIL_MAX + TAIL_PAD];
-	struct lanes *lanes;	/* NULL until needed */
-};
-
 /* Where the decoder is in the input */
 struct input {
 	const u8 *in;
@@ -27,6 +21,7 @@ struct input {
 	u64 readable;		/* 8 bytes can be loaded from every bit before this one */
 	size_t skipped;		/* bytes of the original input before 'in' */
 	bool is_tail;
+	bool usual;		/* blocks so far had about the size that zlib's have */
 };
 
 enum { FAST_LIMIT, FAST_EOB, FAST_RARE };
@@ -73,23 +68,6 @@ INLINE u8 *copy_match(u8 *out, u32 offset, u32 len)
 #define FAST_TARGET
 #define FAST_COPY	copy_match
 #include "inflate_fast.h"
-
-static bool to_tail(struct zmash_decompressor *d, struct input *s)
-{
-	size_t at = (size_t)(s->pos >> 3), left = (size_t)(s->end >> 3) - at;
-
-	if (s->is_tail || left > TAIL_MAX)
-		return false;
-	memcpy(d->tail, s->in + at, left);
-	memset(d->tail + left, 0, TAIL_PAD);
-	s->in = d->tail;
-	s->pos &= 7;
-	s->end = (u64)left * 8;
-	s->readable = (u64)(left + TAIL_PAD - 7) * 8;
-	s->skipped += at;
-	s->is_tail = true;
-	return true;
-}
 
 /* What decoding symbols can lead to, besides the errors in zmash_status */
 enum { SYMBOL_OK = ZMASH_OK, SYMBOL_EOB = 100 };
@@ -162,13 +140,41 @@ done:
 
 #if ARCH_X86 || ARCH_ARM64
 #  define HAVE_LANES 1
+#  include "inflate_scan.h"
 #  include "inflate_replay.h"
 #  include "inflate_lanes.h"
+#else
+struct next_header { u64 pos; };
 #endif
 
+struct zmash_decompressor {
+	struct tables t;
+	u8 tail[TAIL_MAX + TAIL_PAD];
+	struct next_header next;
+	u32 pre[1 << MAX_PRE_CODELEN];
+	struct lanes *lanes;	/* NULL until needed */
+};
+
+static bool to_tail(struct zmash_decompressor *d, struct input *s)
+{
+	size_t at = (size_t)(s->pos >> 3), left = (size_t)(s->end >> 3) - at;
+
+	if (s->is_tail || left > TAIL_MAX)
+		return false;
+	memcpy(d->tail, s->in + at, left);
+	memset(d->tail + left, 0, TAIL_PAD);
+	s->in = d->tail;
+	s->pos &= 7;
+	s->end = (u64)left * 8;
+	s->readable = (u64)(left + TAIL_PAD - 7) * 8;
+	s->skipped += at;
+	s->is_tail = true;
+	return true;
+}
+
 /* Decodes the symbols of a block up to its end. */
-static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s, const u8 *out_begin, u8 **outp,
-				   u8 *out_end)
+static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s, bool final, const u8 *out_begin,
+				   u8 **outp, u8 *out_end)
 {
 	const struct tables *t = &d->t;
 	int r;
@@ -179,8 +185,7 @@ static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s
 		if (!d->lanes && posix_memalign((void **)&d->lanes, 64, sizeof(*d->lanes)))
 			d->lanes = NULL;
 		if (d->lanes) {
-			u64 expected = (u64)DEFAULT_SYMBOLS * t->symbol_bits >> 10;
-			r = decode_lanes(d->lanes, t, s, expected, out_begin, outp, out_end);
+			r = decode_lanes(d->lanes, t, s, final, &d->next, d->pre, out_begin, outp, out_end);
 			if (r != SYMBOL_OK)
 				return r == SYMBOL_EOB ? ZMASH_OK : (zmash_status)r;
 		}
@@ -191,8 +196,10 @@ static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s
 		s64 in_left = (s64)(MIN(s->end, s->readable) >> 3) - (s64)(s->pos >> 3);
 		if (in_left > FAST_IN_MARGIN && out_end - *outp > FAST_OUT_MARGIN) {
 			int why;
-			*outp = fast_generic(t, s->in, &s->pos, s->in + (s->pos >> 3) + in_left - FAST_IN_MARGIN,
-					     out_begin, *outp, out_end - FAST_OUT_MARGIN, &why);
+			PROF_ADD(single_out, -(*outp - out_begin));
+			PROF(single, *outp = fast_generic(t, s->in, &s->pos, s->in + (s->pos >> 3) + in_left -
+							  FAST_IN_MARGIN, out_begin, *outp, out_end - FAST_OUT_MARGIN, &why));
+			PROF_ADD(single_out, *outp - out_begin);
 			if (why == FAST_EOB)
 				return ZMASH_OK;
 		}
@@ -227,11 +234,12 @@ static zmash_status decode_stored(struct zmash_decompressor *d, struct input *s,
 static zmash_status inflate(struct zmash_decompressor *d, const u8 *in, size_t in_size, u8 *out, size_t out_size,
 			    size_t *in_used, size_t *out_used)
 {
-	struct input s = { in, 0, (u64)in_size * 8, 0, 0, false };
+	struct input s = { in, 0, (u64)in_size * 8, 0, 0, false, true };
 	u8 *next = out, *const out_end = out + out_size;
 	bool final;
 
 	s.readable = in_size >= 8 ? (u64)(in_size - 7) * 8 : 0;
+	d->next.pos = ~(u64)0;
 	do {
 		/* A block header has to be readable without checks. */
 		if ((s.end >> 3) - (s.pos >> 3) < DYNAMIC_HEADER_MAX + 8)
@@ -248,7 +256,15 @@ static zmash_status inflate(struct zmash_decompressor *d, const u8 *in, size_t i
 		} else {
 			unsigned num_litlen = NUM_LITLEN, num_offset = NUM_OFFSET;
 			if ((b >> 1 & 3) == BLOCK_DYNAMIC) {
-				if (!zmash_read_lengths(&d->t, s.in, &s.pos, &num_litlen, &num_offset))
+#if HAVE_LANES
+				if (s.skipped * 8 + s.pos - 3 == d->next.pos) {
+					num_litlen = d->next.num_litlen;
+					num_offset = d->next.num_offset;
+					memcpy(d->t.lens, d->next.lens, num_litlen + num_offset);
+					s.pos = d->next.end - s.skipped * 8;
+				} else
+#endif
+				if (!zmash_read_lengths(d->t.lens, d->pre, s.in, &s.pos, &num_litlen, &num_offset))
 					return s.pos > s.end ? ZMASH_TRUNCATED : ZMASH_BAD_DATA;
 				if (s.pos > s.end)
 					return ZMASH_TRUNCATED;
@@ -257,9 +273,12 @@ static zmash_status inflate(struct zmash_decompressor *d, const u8 *in, size_t i
 			} else {
 				return ZMASH_BAD_DATA;
 			}
-			if (!zmash_build_tables(&d->t, num_litlen, num_offset, LITLEN_BITS_MAX))
+			bool ok;
+			PROF(tables, ok = zmash_build_tables(&d->t, num_litlen, num_offset, LITLEN_BITS_MAX));
+			PROF_ADD(blocks, 1);
+			if (!ok)
 				return ZMASH_BAD_DATA;
-			r = decode_symbols(d, &s, out, &next, out_end);
+			r = decode_symbols(d, &s, final, out, &next, out_end);
 		}
 		if (r != ZMASH_OK)
 			return r;

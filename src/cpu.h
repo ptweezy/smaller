@@ -11,6 +11,8 @@
 #  define CPU_VPCLMUL	(1u << 4)	/* 256-bit VPCLMULQDQ, and AVX2 */
 #  define CPU_AVX512	(1u << 5)	/* F, BW, DQ, VL, VBMI, VBMI2, VNNI, VPCLMULQDQ */
 #  define CPU_ZMM_CRC	(1u << 6)	/* 512-bit carry-less multiplies are fast */
+#  define TARGET_AVX2 __attribute__((target("avx2,bmi,bmi2,lzcnt")))
+#  define TARGET_AVX512 __attribute__((target("avx2,bmi,bmi2,lzcnt,avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni")))
 #elif ARCH_ARM64
 #  define CPU_CRC32	(1u << 1)
 #  define CPU_PMULL	(1u << 2)

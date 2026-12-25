@@ -25,8 +25,21 @@ typedef int64_t s64;
 
 #if defined(__x86_64__)
 #  define ARCH_X86 1
+#  define ARCH_ARM64 0
 #elif defined(__aarch64__) && defined(__ARM_NEON)
+#  define ARCH_X86 0
 #  define ARCH_ARM64 1
+#else
+#  define ARCH_X86 0
+#  define ARCH_ARM64 0
+#endif
+
+/* For lab/prof_decode.c: PROF(name, statement) measures the time a statement takes, PROF_ADD() counts something. */
+#ifdef ZMASH_PROFILE
+#  include "../lab/prof.h"
+#else
+#  define PROF(name, ...) __VA_ARGS__
+#  define PROF_ADD(name, n) ((void)0)
 #endif
 
 /* Unaligned little-endian loads and stores */

@@ -13,6 +13,9 @@
 
 #define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "%s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); abort(); } } while (0)
 
+/* CPU features to pretend: all, then without the best one, and so on until only the plain C code is left (0 ends it) */
+static inline uint32_t fewer_features(uint32_t f) { return f & ~(1u << (31 - __builtin_clz(f))); }
+
 typedef struct { uint64_t s; } rng;
 static inline uint64_t rnd(rng *r) { uint64_t z = (r->s += 0x9E3779B97F4A7C15u); z = (z ^ z >> 30) * 0xBF58476D1CE4E5B9u; z = (z ^ z >> 27) * 0x94D049BB133111EBu; return z ^ z >> 31; }
 static inline uint32_t below(rng *r, uint32_t n) { return n ? (uint32_t)((rnd(r) >> 32) * n >> 32) : 0; }
