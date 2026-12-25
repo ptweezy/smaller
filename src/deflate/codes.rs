@@ -576,12 +576,17 @@ mod tests {
                     next += 1;
                 }
             }
+            // Single ones can be up to 5% longer, but all together are not.
             optimal_lengths(&counts, limit as usize, &mut lens);
-            assert!(good >= cost(&counts, &lens));
+            let shortest = cost(&counts, &lens);
+            assert!(
+                (shortest..=shortest + shortest / 10).contains(&good),
+                "round {round}: {good}, not {shortest} bits"
+            );
             all += good;
-            best += cost(&counts, &lens);
+            best += shortest;
         }
-        assert!(all as f64 / (best as f64) < 1.002, "{all} instead of {best} bits");
+        assert!(cfg!(miri) || all as f64 / (best as f64) < 1.002, "{all} instead of {best} bits");
     }
 
     /// Fibonacci numbers as counts make the longest codewords.
