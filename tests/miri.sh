@@ -55,7 +55,7 @@ for target in "$@"; do
 	all:x86_64-*)
 		round ""
 		round "$avx2"
-		round "$avx512" mem::tests # Miri doesn't know all instructions of the checksums that need this.
+		round "$avx512" mem::windows # Miri doesn't know all instructions of the checksums that need this.
 		;;
 	all:*) round "" ;;
 	*) round "$FEATURES" ;;
