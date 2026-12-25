@@ -165,10 +165,11 @@ impl<'a, 'o> Stream<'a, 'o> {
                 break words;
             }
         };
-        // If there are many tokens, a shorter header isn't worth longer codewords.
+        // If there are many tokens, a shorter header isn't worth longer codewords. `words` only has those of the last piece, but
+        // more than one piece is always many.
         let (mut best, others): (_, &[u32]) = match words {
             _ if self.best => ([16; 2], &[0, 8, 32]),
-            ..8192 => ([16; 2], &[]),
+            ..8192 if pieces == 1 => ([16; 2], &[]),
             _ => ([0; 2], &[]),
         };
         let (mut now, mut dynamic) = (best, self.scratch.make_codes(best));
