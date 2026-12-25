@@ -173,7 +173,9 @@ def libraries(machine, name, test, baseline):
     else:
         chosen = (best_compressors if name[0] == "c" else best_decoders)(d)
     cases = set().union(*d.values())
-    for lib in MAIN:  # with every level that is worth using
+    # With every level that is worth using. In c-new, that goes for everybody: contexts cost each library something else, so
+    # another level can be the best there than with one context for all pieces, which is all that the baseline knows about.
+    for lib in dict.fromkeys([*MAIN, *(lib for lib, _ in chosen if name == "c-new")]):
         own = {k: total(v) for k, v in d.items() if k[0] == lib and len(v) == len(cases)}
         chosen += frontier(own) if name[0] == "c" else own
     levels = defaultdict(set)
