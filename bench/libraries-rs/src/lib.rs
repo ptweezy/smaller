@@ -28,6 +28,14 @@ pub unsafe extern "C" fn mzo_cs_run(c: *mut c_void, i: *const u8, n: usize, ic: 
     c.reset();
     let (inp, out) = (sl(i, n), slm(o, cap));
     let (mut ip, mut op) = (0usize, 0usize);
+    if oc == 0 { // messages, and then the end of the stream
+        for (m, flush) in inp.chunks(ic).map(|m| (m, MZFlush::Sync)).chain([(&inp[n..], MZFlush::Finish)]) {
+            let r = miniz_oxide::deflate::stream::deflate(c, m, &mut out[op..], flush);
+            op += r.bytes_written;
+            match r.status { Ok(MZStatus::StreamEnd) => return op, Ok(_) if r.bytes_consumed == m.len() => {} _ => return FAIL }
+        }
+        return FAIL;
+    }
     loop {
         let ie = (ip / ic * ic + ic).min(n);
         let oe = (op / oc * oc + oc).min(cap);
