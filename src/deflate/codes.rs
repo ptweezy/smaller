@@ -184,7 +184,7 @@ impl Code {
     #[inline(always)]
     fn collect(&mut self, counts: &[u32], groups: Range<usize>, last: u64, holes: bool) -> usize {
         let mut used = [0; 8];
-        let mut n = 0;
+        let (mut n, mut end) = (0, usize::MAX);
         for group in groups.clone() {
             no_unrolling();
             let counts: &[u32; 64] = counts[64 * group..].first_chunk().unwrap();
@@ -205,7 +205,9 @@ impl Code {
                 let len = (!(rest >> start)).trailing_zeros() as usize;
                 // This removes the lowest bits that are set without a gap.
                 rest &= rest.wrapping_add(1 << start);
-                let (first, mut gap) = (64 * group + start as usize, 255u64);
+                let first = 64 * group + start as usize;
+                let mut gap = if first == end { 0 } else { 255u64 };
+                end = first + len;
                 for i in (0..len).step_by(8) {
                     no_unrolling();
                     let at = (n + i) % ROOM;
@@ -635,6 +637,26 @@ mod tests {
                     let is_hole = (1..4).any(|a| (1..=4 - a).any(|b| used(i - a) && used(i + b)));
                     assert_eq!(filled >> (i - 64) & 1 != 0, used(i) || is_hole, "{pattern:b} at {at}, symbol {i}");
                 }
+            }
+        }
+    }
+
+    /// Runs of any length end where the first symbol comes that isn't near all others.
+    #[test]
+    fn long_runs() {
+        let (mut code, mut seed) = (crate::mem::zeroed::<Code>().unwrap(), 1u64);
+        for _ in 0..if cfg!(miri) { 2 } else { 1000 } {
+            let (mut counts, mut level) = ([0; 328], 100);
+            for count in &mut counts[..288] {
+                seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                level = if seed >> 59 == 0 { 8 << (seed >> 50 & 7) } else { level };
+                *count = level + (seed >> 40) as u32 % (level / 4 + 1);
+            }
+            make(&mut code, &counts, 15, 16);
+            for run in &code.runs[1..][..code.run_count] {
+                let (n, start) = (run[1] as usize, run[5] as usize);
+                let is_near = |n| code.low[start..start + n].iter().max() <= code.high[start..start + n].iter().min();
+                assert!(is_near(n) && (start + n == 288 || !is_near(n + 1)), "{n} from {start} on");
             }
         }
     }
