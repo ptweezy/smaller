@@ -57,7 +57,10 @@ fn crc_update(s: u32, data: &[u8]) -> u32 {
     {
         use crate::cpu::{Crc, Features, Pmull};
         let f = Features::now();
-        if let Some(cpu) = Pmull::of(f) {
+        // Shorter inputs take the CRC32 instructions, which `Pmull` stands for, too.
+        if data.len() >= crc_arm::FOLD_MIN
+            && let Some(cpu) = Pmull::of(f)
+        {
             return crc_arm::crc_pmull(cpu, s, data);
         }
         if let Some(cpu) = Crc::of(f) {

@@ -69,7 +69,7 @@ fn fold(x: uint64x2_t, k: &[u64; 2]) -> uint8x16_t {
 }
 
 /// The shortest input for folding
-const FOLD_MIN: usize = 32;
+pub(super) const FOLD_MIN: usize = 32;
 
 /// The state `s` on the first four bytes of a chunk
 #[target_feature(enable = "neon")]
@@ -169,7 +169,7 @@ pub(super) fn crc_crc32(s: u32, data: &[u8]) -> u32 {
 } }
 
 simd_fn! { Pmull = "neon,aes,crc";
-/// Continues the CRC state `s`.
+/// Continues the CRC state `s`, for inputs of `FOLD_MIN` bytes or more.
 pub(super) fn crc_pmull(s: u32, data: &[u8]) -> u32 {
-    if data.len() < FOLD_MIN { words(s, data) } else { crc_fold(s, data) }
+    crc_fold(s, data)
 } }
