@@ -1,14 +1,26 @@
-//! Compression
+//! Compression: match finders, and [`block`], which turns their matches into bits
+mod bits;
+mod block;
+mod codes;
+mod greedy;
+mod header;
+mod tables;
+#[cfg(test)]
+mod tests;
+
 use crate::Format;
 use crate::checksum::checksum;
 use crate::common::*;
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use block::{STORED_MAX, Stream};
+use greedy::Greedy;
 
 /// Stores the data without compressing it
 pub const MIN_LEVEL: u32 = 0;
 /// The highest level
-pub const MAX_LEVEL: u32 = 0;
+pub const MAX_LEVEL: u32 = 1;
 
 /// The compressed data doesn't fit in the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,12 +36,18 @@ impl core::error::Error for NoSpace {}
 /// Compresses any number of buffers with one level.
 pub struct Compressor {
     level: u32,
+    /// For level 1
+    greedy: Option<Box<Greedy>>,
 }
 
 impl Compressor {
-    /// Returns `None` if there is no such level.
+    /// Returns `None` if there is no such level, or no memory.
     pub fn new(level: u32) -> Option<Compressor> {
-        (MIN_LEVEL..=MAX_LEVEL).contains(&level).then_some(Compressor { level })
+        match level {
+            0 => Some(Compressor { level, greedy: None }),
+            1 => Some(Compressor { level, greedy: Some(Greedy::new()?) }),
+            _ => None,
+        }
     }
 
     /// Compresses `input` as one complete stream and returns its size. It always fits if `output` has at least
@@ -41,7 +59,16 @@ impl Compressor {
             Format::Gzip => (10, GZIP_OVERHEAD - 10),
         };
         let room = output.len().checked_sub(tail).ok_or(NoSpace)?;
-        let end = head + compress_stored(input, output.get_mut(head..room).ok_or(NoSpace)?)?;
+        let out = output.get_mut(head..room).ok_or(NoSpace)?;
+        let end = head
+            + match &mut self.greedy {
+                Some(greedy) => greedy.compress(input, out)?,
+                None => {
+                    let mut stream = Stream::new(input, out);
+                    stream.store(input.len(), true)?;
+                    stream.finish()
+                }
+            };
         match format {
             Format::Raw => (),
             Format::Zlib => {
@@ -72,8 +99,6 @@ impl Compressor {
     }
 }
 
-const STORED_MAX: usize = 65535;
-
 /// The largest size that [`Compressor::compress`] can make out of `len` bytes, with any level
 pub fn compress_bound(format: Format, len: usize) -> usize {
     let wrapper = match format {
@@ -82,19 +107,4 @@ pub fn compress_bound(format: Format, len: usize) -> usize {
         Format::Gzip => GZIP_OVERHEAD,
     };
     len + 5 * len.div_ceil(STORED_MAX).max(1) + wrapper
-}
-
-fn compress_stored(input: &[u8], output: &mut [u8]) -> Result<usize, NoSpace> {
-    let size = compress_bound(Format::Raw, input.len());
-    let (mut out, mut left) = (output.get_mut(..size).ok_or(NoSpace)?, input);
-    loop {
-        let (now, rest) = left.split_at(left.len().min(STORED_MAX));
-        let n = now.len() as u16;
-        put(out, 0, [rest.is_empty() as u8, n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8]);
-        out[5..5 + now.len()].copy_from_slice(now);
-        if rest.is_empty() {
-            return Ok(size);
-        }
-        (out, left) = (&mut out[5 + now.len()..], rest);
-    }
 }
