@@ -94,6 +94,7 @@ fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decompress
         out.data.copy_within(at - x.offset..at - x.offset + x.len, at);
     } else {
         for i in at..at + x.len {
+            no_unrolling();
             out.data[i] = out.data[i - x.offset];
         }
     }

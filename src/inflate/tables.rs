@@ -46,7 +46,6 @@
 //!   the two bits in front of them which make them the offset - 1 (30–31).
 use super::header::{Code, Codes};
 use crate::common::*;
-use core::hint::black_box;
 
 pub(super) const LITLEN_BITS: usize = 12;
 pub(super) const OFFSET_BITS: usize = 8;
@@ -87,6 +86,7 @@ pub(super) const OFFSETS: usize = NUM_LITLEN + 8;
 #[inline(never)]
 pub(super) fn set_info(info: &mut Info) {
     for (sym, e) in info.iter_mut().enumerate() {
+        no_unrolling();
         *e = if sym < EOB { 1 << 6 | NO_OFFSET | (sym as u32) << 16 } else { UNKNOWN };
     }
     info[EOB] = SPECIAL | NO_OFFSET;
@@ -94,6 +94,7 @@ pub(super) fn set_info(info: &mut Info) {
     let set = |some: &mut [u32], in_a_row: usize, first: u32, field: u32| {
         let mut base = first;
         for (i, e) in some.iter_mut().enumerate() {
+            no_unrolling();
             let extra = (i / in_a_row).saturating_sub(1) as u32;
             *e = base | extra;
             base = base.wrapping_add(1 << (field + extra));
@@ -367,7 +368,8 @@ impl Tables {
         // How many bits the longest code has, and how many nearly all literals have, if they do. Shares are in 1/65536.
         const NEARLY_ALL: u32 = (1 << 16) / 10 * 9;
         let (mut longest, mut common) = (5, 0);
-        for n in 1..=black_box(MAX_CODELEN) {
+        for n in 1..=MAX_CODELEN {
+            no_unrolling();
             if litlen.count(n) != 0 {
                 longest = longest.max(n);
             }
@@ -386,7 +388,10 @@ impl Tables {
                 share(literals, common)
             } else {
                 let room = if pairs { LITLEN_BITS - common } else { 0 };
-                (1 << 16) - (1..=room).map(|n| share(litlen, n)).sum::<u32>()
+                (1..=room).fold(1 << 16, |left, n| {
+                    no_unrolling();
+                    left - share(litlen, n)
+                })
             };
             // Four entries are looked up at once then, which only pays off if they nearly always are what it expects.
             if share(literals, common) * (next >> 2) >> 14 >= NEARLY_ALL {
