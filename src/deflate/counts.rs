@@ -122,5 +122,10 @@ fn sum(counts: &[u32]) -> u64 {
 
 #[inline(never)]
 pub(crate) fn extra_bits(counts: &[u32], bits: &[u8]) -> u64 {
-    counts.iter().zip(bits).map(|(&c, &b)| c as u64 * b as u64).sum()
+    let mut sum = 0;
+    for (&count, &bits) in counts.iter().zip(bits) {
+        no_unrolling();
+        sum += count as u64 * bits as u64;
+    }
+    sum
 }

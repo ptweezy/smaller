@@ -38,8 +38,6 @@ zeroable! {
         /// What comes out, also from number 1 on
         parts: [Part; ROOM],
         part_count: usize,
-        /// How many codewords there are of each length
-        sizes: [u16; 16],
         /// The sum of the counts
         pub(crate) total: u32,
     }
@@ -264,14 +262,15 @@ impl Code {
             let (mut classes, mut limits) = ([0; 16], [0; 16]);
             for i in 0..16 {
                 let count = counts[i] >> (dropped & 31);
-                classes[i] = log(count, 1, 0).saturating_sub(lowest) as u8;
-                limits[i] = log(count, a, b).saturating_sub(lowest + 3 * STEPS as u16) as u8;
+                (classes[i], limits[i]) = (log(count, 1, 0), log(count, a, b));
             }
-            (*low, *high) = (classes, limits);
             for i in 0..16 {
-                classes[i] |= gaps[i];
+                low[i] = classes[i].saturating_sub(lowest) as u8;
+                high[i] = limits[i].saturating_sub(lowest + 3 * STEPS as u16) as u8;
             }
-            *next = classes;
+            for i in 0..16 {
+                next[i] = low[i] | gaps[i];
+            }
         }
 
         let to = most.as_chunks_mut::<16>().0.iter_mut().zip(limit.as_chunks_mut::<16>().0);
@@ -282,14 +281,16 @@ impl Code {
             let (Some(next), Some(high)) = (next[at..].first_chunk::<24>(), high[at..].first_chunk::<24>()) else {
                 return;
             };
-            for i in 0..16 {
-                let (mut a, mut b, mut n) = (low[i], high[i], 1);
-                for k in 1..8 {
-                    (a, b) = (a.max(next[i + k]), b.min(high[i + k]));
-                    n += (a <= b) as u8;
+            let (mut a, mut b, mut n) = (*low, *high.first_chunk::<16>().unwrap(), [1; 16]);
+            for k in 1..8 {
+                let next: &[u8; 16] = next[k..].first_chunk().unwrap();
+                let high: &[u8; 16] = high[k..].first_chunk().unwrap();
+                for i in 0..16 {
+                    (a[i], b[i]) = (a[i].max(next[i]), b[i].min(high[i]));
+                    n[i] += (a[i] <= b[i]) as u8;
                 }
-                (most[i], limit[i], near[i]) = (a, b, n);
             }
+            (*most, *limit, *near) = (a, b, n);
         }
     }
 
@@ -335,7 +336,6 @@ impl Code {
     fn put_parts(&mut self, longest: u16, step: u16) -> u64 {
         let (mut part, mut bits) = (0, 0);
         let [mut first, mut end, mut before] = [0; 3];
-        self.sizes = [0; 16];
         for &[mut symbol, n, class, _, shorter, start, low, high] in &self.runs[1..][..self.run_count % ROOM] {
             let mut len = longest - class / 16 - (class % 16 > step) as u16;
             bits += (low as u32 | (high as u32) << 16) * len as u32;
@@ -345,7 +345,6 @@ impl Code {
                 (now, len) = (shorter, len - 1);
             }
             loop {
-                self.sizes[len as usize % 16] += now;
                 // Neighbours of the same length become one part.
                 let same = (symbol == end) & (len == before);
                 part += !same as usize;
@@ -366,11 +365,7 @@ impl Code {
     #[cold]
     #[inline(never)]
     pub(crate) fn set(&mut self, parts: &[Part]) {
-        self.sizes = [0; 16];
-        for (to, &part) in self.parts[1..].iter_mut().zip(parts) {
-            *to = part;
-            self.sizes[part[2] as usize % 16] += part[1] - part[0];
-        }
+        self.parts[1..][..parts.len()].copy_from_slice(parts);
         self.part_count = parts.len();
     }
 
@@ -382,11 +377,16 @@ impl Code {
     /// Writes the entries of all symbols, and some more after them, to the table.
     #[inline(never)]
     pub(crate) fn write_entries(&self, table: &mut Table) {
-        // Codewords of the same length are consecutive numbers.
-        let (mut codes, mut code) = ([0; 16], 0);
-        for (next, size) in codes[1..].iter_mut().zip(&self.sizes) {
+        // Codewords of the same length are consecutive numbers. This list first has how many there are of the length before
+        // each one, and then the first codeword of each length.
+        let (mut codes, mut code) = ([0; 17], 0);
+        for &[start, end, len, _] in self.parts() {
             no_unrolling();
-            code = (code + size) << 1;
+            codes[len as usize % 16 + 1] += end - start;
+        }
+        for next in &mut codes {
+            no_unrolling();
+            code = (code + *next) << 1;
             *next = code;
         }
         for &[start, end, len, _] in self.parts() {
@@ -498,9 +498,6 @@ mod tests {
                 assert_eq!((lens[i], table[i] & 63), (0, len as u64));
                 (lens[i], words[i]) = (len as u8, table[i] & !63);
             }
-        }
-        for len in 1..16 {
-            assert_eq!(code.sizes[len] as usize, lens.iter().filter(|&&l| l as usize == len).count());
         }
         (lens, words, bits)
     }

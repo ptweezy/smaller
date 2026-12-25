@@ -66,7 +66,8 @@ impl Tail<'_> {
     #[inline(never)]
     fn append_each(window: &mut Window, at: u64, last: u64, entries: &[u64]) -> (u64, u64) {
         let mut tail = Tail { window, at, last, seven: 7 };
-        for &e in entries {
+        // The compiler knows that there are 3 or 6, and would write this down 6 times.
+        for &e in core::hint::black_box(entries) {
             tail.append(e, e);
         }
         (tail.at, tail.last)
