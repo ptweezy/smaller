@@ -208,7 +208,7 @@ Levels 11 and 12 keep binary trees, using the walk without unpredictable branche
 
 ### 5. CRC-32: add instead of multiply
 
-The CRC-32 polynomial has a multiple with only five terms. Sam Russell's [Chorba](https://arxiv.org/abs/2412.16398) uses such multiples to replace multiplications with XORs, and zlib-ng and crc32fast have it built in. The multiple's 64th power is also a multiple, and there all distances are whole 64-byte blocks. Folding then needs no shifting at all, only loads and XORs. Running it beside the usual multiplications uses both parts of the CPU at once.
+The CRC-32 polynomial has a multiple with only five terms, which other libraries already use to replace multiplications with XORs. Its 64th power is also a multiple, and there all distances are whole 64-byte blocks. Folding then needs no shifting at all, only loads and XORs. Running it beside the usual multiplications uses both parts of the CPU at once.
 
 | 512 KB, GB/s | Zen 5 | Alder Lake | M4 |
 |---|---|---|---|

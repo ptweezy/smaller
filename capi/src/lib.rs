@@ -80,12 +80,22 @@ unsafe fn space<'a>(p: *mut c_void, n: usize) -> &'a mut [u8] {
     if n == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(p.cast(), n) } }
 }
 
+/// Moves this to memory of its own, for [`Box::from_raw`]. `Box::new` would end the program if there is none left.
+fn to_heap<T>(v: Option<T>) -> *mut T {
+    const { assert!(size_of::<T>() > 0) }
+    let Some(v) = v else { return ptr::null_mut() };
+    // SAFETY: the size isn't 0.
+    let p = unsafe { alloc::alloc::alloc(Layout::new::<T>()) }.cast::<T>();
+    if !p.is_null() {
+        // SAFETY: this is memory for a `T`.
+        unsafe { p.write(v) };
+    }
+    p
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_compressor_new(level: c_int) -> *mut Compressor {
-    match u32::try_from(level).ok().and_then(Compressor::new) {
-        Some(c) => Box::into_raw(Box::new(c)),
-        None => ptr::null_mut(),
-    }
+    to_heap(u32::try_from(level).ok().and_then(Compressor::new))
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_compressor_free(c: *mut Compressor) {
@@ -111,7 +121,7 @@ pub extern "C" fn zmash_compress_bound(f: c_int, in_size: usize) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_decompressor_new() -> *mut Decompressor {
-    Decompressor::try_new().map_or(ptr::null_mut(), |d| Box::into_raw(Box::new(d)))
+    to_heap(Decompressor::try_new())
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_decompressor_free(d: *mut Decompressor) {

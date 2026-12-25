@@ -1,7 +1,7 @@
 [workspace]
 members = ["capi"]
 default-members = ["."] # Build the C interface on its own (-p zmash-capi): together, both would get the "std" feature.
-exclude = ["bench"]
+exclude = ["bench", "fuzz"]
 
 [package]
 name = "zmash"
@@ -34,3 +34,7 @@ panic = "abort"
 
 [profile.dev]
 panic = "abort"
+
+# So that cargo test takes about as long as with --release, but with debug assertions
+[profile.test]
+opt-level = 2

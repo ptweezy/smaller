@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -99,15 +100,19 @@ jobs:
 
   # Finds undefined behaviour, and stands in for a big-endian and a 32-bit CPU. It is slow, so only small tests run in it.
   miri:
-    name: Miri
+    name: Miri, ${{ matrix.cpu }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86_64, s390x, i686]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal -c miri -c rust-src
-      - run: tests/miri.sh
+      - run: tests/miri.sh ${{ matrix.cpu }}-unknown-linux-gnu
 
   # A short run finds what is easy to find. Long ones need a computer of your own: fuzz/run.sh explains itself.
   fuzz:

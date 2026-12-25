@@ -71,7 +71,7 @@ const ALWAYS: u32 = CRC32 * cfg!(target_feature = "crc") as u32
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const ALWAYS: u32 = 0;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 fn detect() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count as id, _xgetbv};
     #[target_feature(enable = "xsave")]
@@ -107,7 +107,7 @@ fn detect() -> u32 {
         | SHA3 * is!("sha3") as u32
         | DOTPROD * is!("dotprod") as u32
 }
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "std"))))]
+#[cfg(not(any(all(target_arch = "x86_64", not(miri)), all(target_arch = "aarch64", feature = "std"))))]
 fn detect() -> u32 {
     0
 }

@@ -1,0 +1,60 @@
+# Tests
+
+`cargo test --release` takes less than a minute, `cargo test` a bit longer: it also checks the debug assertions.
+
+Every stream goes through all variants of the code, one after the other: with all features of the CPU, without the newest,
+and so on. Input and output lie right in front of memory that can't be accessed, right behind such memory, or between bytes
+that are checked afterwards. The output contains wrong bytes before, so what isn't written is noticed. zlib and a simple
+decoder (`util/reference.rs`) say what has to come out: exactly how many bytes are read and written, and which error it is.
+(If the output is too small, and the input is also wrong or too short behind that, either error is right.) Both have to
+agree. zlib comes from the system (`libz.so.1`), at run time.
+
+| Files | |
+|---|---|
+| `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
+| `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, the edges of the window |
+| `all/huge.rs` | more than 4 GB, in little memory |
+| `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
+| `all/checksum.rs` | all lengths, alignments and starting values |
+| `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
+| `all/plain.rs` | a bit of everything for Miri |
+| `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams that take long |
+| `capi.c`, `capi.sh` | the C interface, used from C |
+| `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
+| `util/harness.rs` | runs the cases in several processes |
+| `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600` |
+
+## Settings
+
+Environment variables:
+
+| | |
+|---|---|
+| `SEED=2` | other random numbers |
+| `WORK=100` | 100 times as many random cases |
+| `CASE=17` | only this case. A failure prints the command that repeats it, and leaves the stream in a file. |
+| `JOBS=4` | so many processes at a time; `0`: everything in one process, for a debugger |
+| `SMALL=1` | as little work as in Miri |
+| `ZLIB=/path/libz.so` | another zlib; `none`: the simple decoder is the only judge |
+| `JUDGES="a.so b.so"` | more libraries that have to decode what the compressor makes, and whose streams are tried, too. They are built with `bench/library.h`. |
+| `CORPUS="folder file"` | real files for the ignored test `files` |
+| `LIBRARY=/path/libzmash.so` | tests a library with the C interface instead of the crate |
+
+## Tests of the tests
+
+`tests/coverage.py` lists the lines of the library, or parts of them, that no test reaches.
+
+`tests/mutants.py` puts one small mistake at a time into the library, such as `<` instead of `<=`, and shows those that no
+test finds. Many of these make no difference: a loop that is left a bit earlier for one that does the same more slowly, or a
+wrong guess that is noticed. The others are gaps in the tests.
+
+## Other computers
+
+On Apple's CPUs, the compiler may use everything that an M1 has, so there is only one variant of the code.
+`RUSTFLAGS=-Ctarget-cpu=generic cargo test --release` tests those for other ARM CPUs, too.
+
+`cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer: the
+compressor's output doesn't depend on the CPU.
+
+`tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. `tests/i686.sh` runs all
+tests as a 32-bit program.

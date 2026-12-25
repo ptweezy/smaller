@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# run.sh TARGET [SECONDS [JOBS]] - builds a fuzzer and runs so many of it at a time, with nightly Rust and libFuzzer from clang.
+#   TARGET: decompress, compress or checksum. The inputs that it finds stay in fuzz/build/TARGET/corpus and are used again.
+#   What fails ends up in fuzz/build/TARGET/ as crash-* or similar. To repeat it: fuzz/build/TARGET/fuzz FILE
+#   FUZZER_LIB: libclang_rt.fuzzer.a, if it isn't found. JOBS=0 only builds.
+set -eu
+cd "$(dirname "$0")"
+target=${1:?which target?} seconds=${2:-60} jobs=${3:-$(nproc)}
+arch=$(uname -m)
+lib=${FUZZER_LIB:-$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.fuzzer-$arch.a /usr/lib*/clang/*/lib/*/libclang_rt.fuzzer*.a 2>/dev/null | grep -v no_main | tail -1)}
+[ -n "$lib" ] || { echo "there is no libFuzzer" >&2; exit 1; }
+flags="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters"
+flags+=" -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares"
+flags+=" -Zsanitizer=address -Clink-arg=$lib -Clink-arg=-lstdc++"
+RUSTFLAGS="$flags" CARGO_TARGET_DIR=build/target cargo +nightly build -q --release --bin "$target" --target "$arch-unknown-linux-gnu"
+mkdir -p "build/$target/corpus"
+cp "build/target/$arch-unknown-linux-gnu/release/$target" "build/$target/fuzz"
+[ "$jobs" != 0 ] || exit 0
+if [ -z "$(ls "build/$target/corpus")" ]; then
+	SEEDS=$PWD/build/$target/corpus cargo test -q --release --manifest-path ../Cargo.toml --test all "seeds::$target" -- --ignored
+fi
+cd "build/$target"
+./fuzz -fork="$jobs" -max_total_time="$seconds" -max_len=5000 -timeout=20 -rss_limit_mb=4000 -print_final_stats=1 corpus
