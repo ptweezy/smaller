@@ -534,28 +534,30 @@ impl Large {
             // The lengths, with all values of the extra bits
             let mut some = lengths_with[bits];
             while some != 0 {
-                let [code, e] = lengths[some.trailing_zeros() as usize & 31];
+                let [mut at, e] = lengths[some.trailing_zeros() as usize & 31];
                 some &= some - 1;
-                let known = bits - code_bits(e);
+                let step = 1 << code_bits(e);
                 let missing = (e & 63) - bits as u32;
-                for value in 0..1 << known {
-                    let at = code as usize | value << code_bits(e);
-                    let e = SPECIAL | (e >> 24 << 24) + ((value as u32) << 24);
-                    if missing != 0 {
-                        let used = OPEN | bits as u32 | (bits as u32 + missing) << 9;
-                        let e = e | LONG | missing << 16 | (known as u32) << 19;
-                        table[at & MASK] = if missing <= MISSING_MAX { e | used } else { e };
-                        continue;
-                    }
-                    table[at & MASK] = e | uses(bits as u32);
-                    let len = (e >> 24) + MIN_MATCH as u32;
-                    if len <= SHORT_MATCH as u32 {
-                        let e = len << 24 | uses(bits as u32);
-                        table[at & MASK] = e;
-                        places[num & 511] = at as u32;
+                // The entry of the first length, and up to where they can come second, too
+                let (mut e, short) = if missing == 0 {
+                    (e >> 24 << 24 | uses(bits as u32), ((SHORT_MATCH + 1 - MIN_MATCH) as u32) << 24)
+                } else {
+                    let used = OPEN | bits as u32 | (bits as u32 + missing) << 9;
+                    let known = (bits - code_bits(e)) as u32;
+                    let more = LONG | missing << 16 | known << 19 | if missing <= MISSING_MAX { used } else { 0 };
+                    (e >> 24 << 24 | more, 0)
+                };
+                while at >> bits == 0 {
+                    table[at as usize & MASK] = e | SPECIAL;
+                    if e < short {
+                        let e = e + ((MIN_MATCH as u32) << 24);
+                        table[at as usize & MASK] = e;
+                        places[num & 511] = at;
                         adds[num & 511] = e.wrapping_sub(NO_OFFSET);
                         num += 1;
                     }
+                    at += step;
+                    e = e.wrapping_add(1 << 24);
                 }
             }
             starts[bits + 1] = num as u32;
