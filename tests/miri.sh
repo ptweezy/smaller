@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # miri.sh [TARGET...] - runs the small tests in Miri, which finds undefined behaviour and can stand in for other computers:
-# this one, a big-endian one and a 32-bit one by default. It needs nightly Rust with the components miri and rust-src.
+# x86-64, a big-endian one and a 32-bit one by default. It needs nightly Rust with the components miri and rust-src.
+# Miri doesn't know enough of NEON for 64-bit ARM.
 # Miri only uses one core, so each test gets a process of its own, and JOBS=4 of them run at a time (default: one per core).
 # One that takes more than MINUTES=10 has failed. It should do less work in Miri: see small() in tests/util/harness.rs.
 # Another way to choose tests: ONLY=plain::copies miri.sh s390x-unknown-linux-gnu
@@ -8,8 +9,7 @@
 # stores of its own. FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt is a single round with these CPU features.
 set -u
 cd "$(dirname "$0")/.."
-here=$(rustc -vV | sed -n 's/^host: //p')
-[ $# -gt 0 ] || set -- "$here" s390x-unknown-linux-gnu i686-unknown-linux-gnu
+[ $# -gt 0 ] || set -- x86_64-unknown-linux-gnu s390x-unknown-linux-gnu i686-unknown-linux-gnu
 avx2=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt,+pclmulqdq,+sse4.1,+vpclmulqdq
 avx512=$avx2,+avx512f,+avx512bw,+avx512dq,+avx512vl,+avx512vbmi,+avx512vbmi2,+avx512vnni
 flags=${MIRIFLAGS:-} count=0 failed=0
@@ -52,7 +52,7 @@ round() { # the CPU features, and what the names of the tests contain
 
 for target in "$@"; do
 	case $target in
-	"$here" | x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
+	x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
 	# These are there to compare results. They have no unsafe code of their own, and Miri is faster without checking what
 	# the code may do with memory.
 	*) MIRIFLAGS="$flags -Zmiri-disable-stacked-borrows -Zmiri-disable-validation" ;;
@@ -61,7 +61,9 @@ for target in "$@"; do
 	all:x86_64-*)
 		round ""
 		round "$avx2"
-		round "$avx512" mem::windows # Miri doesn't know all instructions of the checksums that need this.
+		round +pclmulqdq,+sse4.1 checksum
+		round "$avx2,+avxvnni,+avx512f,+avx512vl,+avx512vnni" checksum # Miri wants the last ones for AVX-VNNI, too.
+		round "$avx512" 'mem::ends\|adler_alone' # It doesn't know all instructions of CRC-32 with AVX-512.
 		;;
 	all:*) round "" ;;
 	*) round "$FEATURES" ;;

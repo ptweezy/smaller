@@ -12,7 +12,10 @@ fn fuzz(t: &mut Tester, input: &[u8]) {
     let mut r = Rng::scripted(script);
     // Large inputs are rare otherwise.
     let data = data.repeat(1 + r.skewed(100));
-    let start = (r.next64() as u32, (r.below(65521) << 16 | r.below(65521)) as u32);
+    // Sums overflow first from the largest numbers on. zlib also takes some that no Adler-32 can be.
+    let any = (r.below(65521) << 16 | r.below(65521)) as u32;
+    let adler = r.pick(&[any, 65520 << 16 | 65520, if data.is_empty() { 1 } else { !0 }]);
+    let start = (r.next64() as u32, adler);
     let expected = t.sums(start, &data);
     let middle = Place::Middle(r.below(64));
     let place = r.pick(&[Place::Start, Place::End, middle]);

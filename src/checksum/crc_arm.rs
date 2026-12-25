@@ -1,43 +1,37 @@
-//! CRC-32 on 64-bit ARM: the CRC32 instructions for short inputs, folding with PMULL for longer ones
+//! CRC-32 on 64-bit ARM, with the CRC32 instructions and by folding with PMULL
 //!
-//! The bytes before the first point from which a multiple of 16 is left go through the CRC32 instructions, and so
-//! does the last chunk after everything has been folded onto it. In between, eight chunks are folded at a time. The
-//! chunks after the last whole group of eight move all eight once more, by the same distance.
+//! ARM's own cores start one CRC32X and one PMULL per cycle, and each of the two ways takes eight bytes per cycle. So one
+//! loop does both at once: every other block of 64 bytes goes through the CRC32 instructions, the ones between are
+//! folded. The CRC of a block is the state before the next one, whose first four bytes take it. Since each block starts
+//! from zero, it doesn't matter either that some cores, like those of Apple and Qualcomm, take three cycles for a CRC32X.
+//!
+//! But Apple's also start four PMULLs per cycle. With Apple's systems, the loop has sixteen sums instead, and only folds.
 use super::keys;
 use super::plain;
 use crate::mem::load128;
 use core::arch::aarch64::*;
 
-/// `K[m]` moves a chunk by `16 m` bytes, `K[9]` by 256.
-static K: [[u64; 2]; 10] = {
-    let mut t = [[0; 2]; 10];
-    let mut m = 0;
-    while m < 9 {
-        t[m] = keys::fold64(128 * m as i64);
-        m += 1;
-    }
-    t[9] = keys::fold64(8 * 256);
-    t
-};
-
-/// The shortest input for sixteen sums: with fewer bytes, the eight that they are folded to in the end take longer than
-/// they save.
-const PAIRS_MIN: usize = 1024;
-
-/// Continues the CRC state `s` with the CRC32 instructions, eight bytes at a time. The first 1 to 8 bytes go at the
-/// top of a word, with the state on their first four bytes; what is left of the state if they are fewer goes on after
-/// them.
+/// Continues the CRC state `s` with the CRC32 instructions, two words at a time. The first bytes, up to a multiple of
+/// eight, go at the top of a word, with the state on its first four bytes; what is left of the state if they are fewer
+/// goes on after them.
 #[target_feature(enable = "crc")]
-#[inline]
-fn words(s: u32, data: &[u8]) -> u32 {
-    let Some(r) = data.len().checked_sub(1).map(|n| n % 8 + 1) else { return s };
-    let first = match data.first_chunk::<8>() {
-        Some(&w) => u64::from_le_bytes(w),
-        None => plain::small(data),
-    } << (64 - 8 * r);
-    let mut s = __crc32d(0, first ^ (s as u64) << (64 - 8 * r)) ^ ((s as u64) >> (8 * r.min(4))) as u32;
-    for w in data[r..].as_chunks::<8>().0 {
+#[inline(never)]
+fn words(mut s: u32, data: &[u8]) -> u32 {
+    let (head, words) = data.as_rchunks::<8>();
+    if !head.is_empty() {
+        let bits = 8 * head.len() as u32;
+        let first = match data.first_chunk::<8>() {
+            Some(w) => u64::from_le_bytes(*w),
+            None => plain::small(head),
+        };
+        s = __crc32d(0, (first ^ s as u64).wrapping_shl(bits.wrapping_neg())) ^ (s as u64 >> bits) as u32;
+    }
+    let (single, pairs) = words.as_rchunks::<2>();
+    if let [w] = single {
         s = __crc32d(s, u64::from_le_bytes(*w));
+    }
+    for [v, w] in pairs {
+        s = __crc32d(__crc32d(s, u64::from_le_bytes(*v)), u64::from_le_bytes(*w));
     }
     s
 }
@@ -68,98 +62,148 @@ fn fold(x: uint64x2_t, k: &[u64; 2]) -> uint8x16_t {
     veorq_u8(vreinterpretq_u8_p128(lo), vreinterpretq_u8_p128(hi))
 }
 
-/// The shortest input for folding
-pub(super) const FOLD_MIN: usize = 32;
+#[cfg(not(target_vendor = "apple"))]
+use both::{MIN, long};
+#[cfg(target_vendor = "apple")]
+use sums::{MIN, long};
 
-/// The state `s` on the first four bytes of a chunk
-#[target_feature(enable = "neon")]
-#[inline]
-fn with_state(c: &[u8; 16], s: u32) -> uint64x2_t {
-    veorq_u64(load(c), vsetq_lane_u64::<0>(s as u64, vdupq_n_u64(0)))
-}
+/// Both units at once
+#[cfg(not(target_vendor = "apple"))]
+mod both {
+    use super::*;
 
-/// The CRC state from a last chunk with everything before it folded in
-#[target_feature(enable = "neon,crc")]
-#[inline]
-fn reduce(x: uint64x2_t) -> u32 {
-    __crc32d(__crc32d(0, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x))
-}
+    /// The shortest input for both: with fewer bytes, the CRC32 instructions alone are as fast on a Neoverse N2.
+    pub(super) const MIN: usize = 256;
 
-/// Continues the CRC state `s`, for inputs of `FOLD_MIN` bytes or more. It is a function of its own, so that shorter
-/// ones don't wait for it to save the registers that it uses.
-#[target_feature(enable = "neon,aes,crc")]
-#[inline(never)]
-fn crc_fold(s: u32, data: &[u8]) -> u32 {
-    let (head, rest) = data.split_at(data.len() % 16);
-    let s = words(s, head);
-    let (chunks, _) = rest.as_chunks::<16>();
-    let (groups, tail) = chunks.as_chunks::<8>();
-    let Some((g, groups)) = groups.split_first() else {
-        // Fewer than eight chunks, two at least: all move onto the last one at once, each by its own distance.
-        let Some(((first, chunks), last)) = chunks.split_last().and_then(|(l, c)| Some((c.split_first()?, l))) else {
-            return plain::crc(s, rest);
-        };
-        let n = chunks.len() + 1;
-        let mut x = xor(load(last), fold(with_state(first, s), &K[n]));
-        for (i, c) in chunks.iter().enumerate() {
-            x = xor(x, fold(load(c), &K[n - 1 - i]));
+    /// Moves a chunk by two blocks of 64 bytes.
+    static K: [u64; 2] = keys::fold64(1024);
+    /// The product with this is the lower half of the last sum, for sums whose CRC is a given state: the CRC32
+    /// instructions multiply by x^33, and the upper half after it is worth another x^64.
+    const BACK: u32 = keys::xpow(-33 - 64);
+
+    /// Continues the CRC state `s`, for inputs of `MIN` bytes or more.
+    #[target_feature(enable = "neon,aes,crc")]
+    #[inline(never)]
+    pub(super) fn long(s: u32, data: &[u8]) -> u32 {
+        let (head, pairs) = data.as_rchunks::<128>();
+        // Four sums whose CRC is the state after the first bytes
+        let zero = vdupq_n_u64(0);
+        let s = vmull_p64(words(s, head) as u64, BACK as u64);
+        let mut x = [zero, zero, zero, vreinterpretq_u64_p128(s)];
+        for pair in pairs {
+            let [a, b] = pair.as_chunks::<64>().0 else { continue };
+            let mut s = 0;
+            for w in a.as_chunks::<8>().0 {
+                s = __crc32d(s, u64::from_le_bytes(*w));
+            }
+            for (x, c) in x.iter_mut().zip(b.as_chunks::<16>().0) {
+                *x = xor(load(c), fold(*x, &K));
+            }
+            // As a float, it goes over with one FMOV instead of two instructions.
+            let s = vreinterpretq_u64_f64(vcombine_f64(vcreate_f64(s as u64), vcreate_f64(0)));
+            x[0] = veorq_u64(x[0], s);
         }
-        return reduce(x);
+        let mut s = 0;
+        for x in x {
+            s = __crc32d(__crc32d(s, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x));
+        }
+        s
+    }
+}
+
+/// Folding alone
+#[cfg(target_vendor = "apple")]
+mod sums {
+    use super::*;
+
+    /// The shortest input for folding: eight chunks
+    pub(super) const MIN: usize = 128;
+
+    /// `K[m]` moves a chunk by `16 m` bytes, `K[9]` by 256.
+    static K: [[u64; 2]; 10] = {
+        let mut t = [[0; 2]; 10];
+        let mut m = 0;
+        while m < 9 {
+            t[m] = keys::fold64(128 * m as i64);
+            m += 1;
+        }
+        t[9] = keys::fold64(8 * 256);
+        t
     };
-    let mut a = g.map(|c| load(&c));
-    a[0] = with_state(&g[0], s);
-    // From `PAIRS_MIN` bytes on, sixteen sums take the groups in pairs, since eight would wait for their
-    // multiplications. The second eight start with the group after the first.
-    let mut groups = groups;
-    if rest.len() >= PAIRS_MIN
-        && let Some((g, more)) = groups.split_first()
-    {
-        let mut b = g.map(|c| load(&c));
-        let (pairs, single) = more.as_chunks::<2>();
-        for [g, h] in pairs {
-            for (a, c) in a.iter_mut().zip(g) {
-                *a = xor(load(c), fold(*a, &K[9]));
+
+    /// The shortest input for sixteen sums: with fewer bytes, the eight that they are folded to in the end take longer
+    /// than they save.
+    const PAIRS_MIN: usize = 1024;
+
+    /// Continues the CRC state `s`, for inputs of `MIN` bytes or more: eight chunks at a time, or sixteen. The chunks
+    /// after the last whole group of eight move all eight once more, by the same distance, and everything moves onto the
+    /// last chunk in the end, which goes through the CRC32 instructions.
+    ///
+    /// The loops load all their chunks first. The CPU runs a PMULL and an EOR as one instruction if the EOR writes the
+    /// same register, and with a chunk at a time, the compiler takes the chunk's register for one in four of them.
+    #[target_feature(enable = "neon,aes,crc")]
+    pub(super) fn long(s: u32, data: &[u8]) -> u32 {
+        let (head, chunks) = data.as_rchunks::<16>();
+        let s = words(s, head);
+        let (groups, tail) = chunks.as_chunks::<8>();
+        let Some((g, groups)) = groups.split_first() else { return words(s, chunks.as_flattened()) };
+        let mut a = g.map(|c| load(&c));
+        a[0] = veorq_u64(a[0], vsetq_lane_u64::<0>(s as u64, vdupq_n_u64(0)));
+        // From `PAIRS_MIN` bytes on, sixteen sums take the groups in pairs, since eight would wait for their
+        // multiplications. The second eight start with the group after the first.
+        let mut groups = groups;
+        if data.len() >= PAIRS_MIN
+            && let Some((g, more)) = groups.split_first()
+        {
+            let mut b = g.map(|c| load(&c));
+            let (pairs, single) = more.as_chunks::<2>();
+            for [g, h] in pairs {
+                let (g, h) = (g.map(|c| load(&c)), h.map(|c| load(&c)));
+                for (a, c) in a.iter_mut().zip(g) {
+                    *a = xor(c, fold(*a, &K[9]));
+                }
+                for (b, c) in b.iter_mut().zip(h) {
+                    *b = xor(c, fold(*b, &K[9]));
+                }
             }
-            for (b, c) in b.iter_mut().zip(h) {
-                *b = xor(load(c), fold(*b, &K[9]));
+            for (a, b) in a.iter_mut().zip(b) {
+                *a = xor(b, fold(*a, &K[8]));
+            }
+            groups = single;
+        }
+        for g in groups {
+            for (a, c) in a.iter_mut().zip(g.map(|c| load(&c))) {
+                *a = xor(c, fold(*a, &K[8]));
             }
         }
-        for (a, b) in a.iter_mut().zip(b) {
-            *a = xor(b, fold(*a, &K[8]));
+        // The r chunks after the last group are the last r of the last eight chunks. The eight sums move over them, and
+        // take them.
+        let r = tail.len();
+        if let Some(last) = chunks.last_chunk::<8>()
+            && r != 0
+        {
+            let keep = vcreate_u8(!(u64::MAX >> (8 * r)));
+            let k = &K[r];
+            let m = [
+                vdupq_lane_u8::<0>(keep),
+                vdupq_lane_u8::<1>(keep),
+                vdupq_lane_u8::<2>(keep),
+                vdupq_lane_u8::<3>(keep),
+                vdupq_lane_u8::<4>(keep),
+                vdupq_lane_u8::<5>(keep),
+                vdupq_lane_u8::<6>(keep),
+                vdupq_lane_u8::<7>(keep),
+            ];
+            for ((a, c), m) in a.iter_mut().zip(last).zip(m) {
+                *a = xor(vreinterpretq_u64_u8(vandq_u8(load128(c), m)), fold(*a, k));
+            }
         }
-        groups = single;
+        // All onto the last chunk, the XORs in a tree
+        let f = |i: usize| fold(a[i], &K[7 - i]);
+        let x = veorq_u8(veorq_u8(f(0), f(1)), veorq_u8(f(2), f(3)));
+        let x = xor(a[7], veorq_u8(x, veorq_u8(veorq_u8(f(4), f(5)), f(6))));
+        __crc32d(__crc32d(0, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x))
     }
-    for g in groups {
-        for (a, c) in a.iter_mut().zip(g) {
-            *a = xor(load(c), fold(*a, &K[8]));
-        }
-    }
-    // The r chunks after the last group are the last r of the last eight chunks. The eight sums move over them, and
-    // take them.
-    let r = tail.len();
-    if let Some(last) = chunks.last_chunk::<8>()
-        && r != 0
-    {
-        let keep = vcreate_u8(!(u64::MAX >> (8 * r)));
-        let k = &K[r];
-        let m = [
-            vdupq_lane_u8::<0>(keep),
-            vdupq_lane_u8::<1>(keep),
-            vdupq_lane_u8::<2>(keep),
-            vdupq_lane_u8::<3>(keep),
-            vdupq_lane_u8::<4>(keep),
-            vdupq_lane_u8::<5>(keep),
-            vdupq_lane_u8::<6>(keep),
-            vdupq_lane_u8::<7>(keep),
-        ];
-        for ((a, c), m) in a.iter_mut().zip(last).zip(m) {
-            *a = xor(vreinterpretq_u64_u8(vandq_u8(load128(c), m)), fold(*a, k));
-        }
-    }
-    // All onto the last chunk, the XORs in a tree
-    let f = |i: usize| fold(a[i], &K[7 - i]);
-    let x = veorq_u8(veorq_u8(f(0), f(1)), veorq_u8(f(2), f(3)));
-    reduce(xor(a[7], veorq_u8(x, veorq_u8(veorq_u8(f(4), f(5)), f(6)))))
 }
 
 simd_fn! { Crc = "crc";
@@ -169,7 +213,7 @@ pub(super) fn crc_crc32(s: u32, data: &[u8]) -> u32 {
 } }
 
 simd_fn! { Pmull = "neon,aes,crc";
-/// Continues the CRC state `s`, for inputs of `FOLD_MIN` bytes or more.
+/// Continues the CRC state `s`.
 pub(super) fn crc_pmull(s: u32, data: &[u8]) -> u32 {
-    crc_fold(s, data)
+    if data.len() < MIN { words(s, data) } else { long(s, data) }
 } }

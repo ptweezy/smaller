@@ -104,6 +104,16 @@ fn known_values() {
     });
 }
 
+/// Adler-32 without CRC-32, for Miri, which doesn't know all instructions of CRC-32 with AVX-512
+#[test]
+fn adler_alone() {
+    let mut r = Rng::new(9);
+    for n in [0, 1, 15, 16, 31, 63, 64, 65, 127, 128, 200, 700, 1500] {
+        let (data, start) = (r.bytes(n), r.adler());
+        assert_eq!(adler32(start, &data), judge_adler(start, &data), "{n}");
+    }
+}
+
 /// Every length up to 1000 at every alignment, from random states
 #[test]
 fn short() {
@@ -126,7 +136,7 @@ fn short() {
 #[test]
 fn long() {
     let mut rng = Rng::new(3);
-    // Around the lengths where the x86 CRC-32 changes its parts (see `crc_x86::MIX_MIN`)
+    // Around the ends of chunks and blocks, and some more
     let lens: &[usize] = if cfg!(miri) {
         &[1000, 5553]
     } else {
@@ -160,6 +170,19 @@ fn long() {
                 assert_eq!(adler32(0xfff0_fff0, data), want.2, "adler32 {cpu:#x} {n} seed {}", seed());
             });
         }
+    }
+}
+
+/// AVX-VNNI only gets inputs of more than 256 bytes from `adler32`, but has to be right for all.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[test]
+fn vnni_short() {
+    let Some(cpu) = crate::cpu::Vnni::get() else { return };
+    let mut rng = Rng::new(8);
+    let data = rng.bytes(300);
+    for n in 0..=300 {
+        let a = rng.adler();
+        assert_eq!(super::adler_x86::adler_vnni(cpu, a, &data[..n]), judge_adler(a, &data[..n]), "{n} seed {}", seed());
     }
 }
 
@@ -200,6 +223,9 @@ fn plain_code() {
         let (c, a) = (rng.next() as u32, rng.adler());
         assert_eq!(!super::plain::crc(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
         assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
+        if n < 16 {
+            assert_eq!(super::plain::adler_short(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
+        }
     }
     let ones = std::vec![0xff; longest];
     assert_eq!(super::plain::adler(0xfff0_fff0, &ones), judge_adler(0xfff0_fff0, &ones));
@@ -277,14 +303,43 @@ fn guarded() {
     });
 }
 
-/// Any start, valid or not, gives a result without a panic.
+/// Any start, valid or not, gives a result without a panic, with each set of CPU features and in the plain code.
 #[test]
 fn any_start() {
-    let data = [0xff; 300];
-    for start in [0, 1, 0xffff, 0xffff_0000, 0xfff1_fff1, !0] {
-        for n in [0, 1, 15, 16, 17, 31, 64, 65, 100, 300] {
-            crc32(start, &data[..n]);
-            adler32(start, &data[..n]);
+    let data = std::vec![0xff; if cfg!(miri) { 300 } else { 9000 }];
+    let lens = [0, 1, 15, 16, 17, 31, 64, 65, 100, 129, 256, 257, 300, 1000, 5553, 9000].map(|n| n.min(data.len()));
+    let starts = [0, 1, 0xffff, 0xffff_0000, 0xfff1_fff1, !0];
+    each_variant(|_| {
+        for start in starts {
+            for n in lens {
+                crc32(start, &data[..n]);
+                adler32(start, &data[..n]);
+            }
         }
+    });
+    for start in starts {
+        for n in lens {
+            super::plain::crc(start, &data[..n]);
+            super::plain::adler(start, &data[..n]);
+        }
+    }
+}
+
+/// Every length up to 5000, and longer ones of all magnitudes: the code for ARM moves a CRC by a power of x that depends
+/// on the length.
+#[test]
+fn lengths() {
+    let mut rng = Rng::new(8);
+    let (short, long, most) = if cfg!(miri) { (0, 4, 14) } else { (5000, work(60), 22) };
+    let data = rng.bytes((1 << most) + 64);
+    for i in 0..=short + long {
+        let n = if i <= short { i } else { rng.next() as usize % (1 << most) >> rng.below(most - 11) };
+        let d = &data[rng.below(64)..][..n];
+        let (c, a) = (rng.next() as u32, rng.adler());
+        let want = (judge_crc(c, d), judge_adler(a, d));
+        each_variant(|cpu| {
+            assert_eq!(crc32(c, d), want.0, "crc32 {cpu:#x} {n} seed {}", seed());
+            assert_eq!(adler32(a, d), want.1, "adler32 {cpu:#x} {n} seed {}", seed());
+        });
     }
 }

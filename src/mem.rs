@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
+use core::ptr::slice_from_raw_parts_mut;
 
 /// Types for which any bytes are a valid value, and which have no padding
 ///
@@ -59,7 +60,16 @@ pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
         if p.is_null() { None } else { Some(Box::from_raw(p)) }
     }
 }
-/// The part of it that is the same for all types
+/// The same for so many bytes, at least one
+pub(crate) fn zeroed_bytes(len: usize) -> Option<Box<[u8]>> {
+    let layout = Layout::array::<u8>(len).ok().filter(|layout| layout.size() != 0)?;
+    // SAFETY: the memory has the size and alignment of the slice.
+    unsafe {
+        let p = zeros(layout);
+        if p.is_null() { None } else { Some(Box::from_raw(slice_from_raw_parts_mut(p, len))) }
+    }
+}
+/// The part of both that is always the same
 ///
 /// # Safety
 /// The size isn't 0.
@@ -205,36 +215,56 @@ mod vectors {
 #[allow(unused_imports)]
 pub(crate) use vectors::*;
 
-/// The bits for those of the `n <= 64` bytes from `at` on that lie in a slice of `len` bytes. `at` may lie before the
-/// start of the slice or after its end.
-#[inline(always)]
-pub(crate) fn inside(len: usize, at: isize, n: u32) -> u64 {
-    let n = n.min(64) as isize;
-    let lo = at.saturating_neg().clamp(0, n) as u32;
-    let hi = (len as isize).saturating_sub(at).clamp(0, n) as u32;
-    u64::MAX.checked_shr(64 - hi).unwrap_or(0) & u64::MAX.checked_shl(lo).unwrap_or(0)
-}
-
-/// Loads of the bytes of a slice from any place on, before its start or past its end, with zeros for those outside it
+/// Loads of the last bytes of a slice, with zeros before them if it is shorter than a vector
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-mod windows {
-    use super::inside;
+mod ends {
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx512f,avx512bw")]
     #[inline]
-    pub(crate) fn window512(s: &[u8], at: isize) -> __m512i {
-        let k = inside(s.len(), at, 64);
-        // SAFETY: the load reads only the bytes whose bits are set in `k`, and those lie in `s`.
-        unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_offset(at).cast()) }
+    pub(crate) fn last512(s: &[u8]) -> __m512i {
+        let n = s.len().min(64);
+        let k = u64::MAX.checked_shl(64 - n as u32).unwrap_or(0);
+        // SAFETY: the load reads only the bytes whose bits are set in `k`, the last n of `s`.
+        unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(64).cast()) }
+    }
+
+    /// Byte i is i
+    static IOTA: [u8; 64] = {
+        let mut t = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            t[i] = i as u8;
+            i += 1;
+        }
+        t
+    };
+
+    /// The last `min(s.len(), 256)` bytes of `s` at the end of four vectors, with zeros before them
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) fn last256(s: &[u8]) -> [__m512i; 4] {
+        let n = s.len().min(256);
+        let end = s.as_ptr().wrapping_add(s.len());
+        // Byte i of vector k is the one 256 - 64 k - i bytes before `end`. With 127 - 64 k - i for it, the last n are
+        // those up to n - 129, if n is not 0.
+        let bound = _mm512_set1_epi8((n as i32 - 129) as i8);
+        let some = if n == 0 { 0 } else { u64::MAX };
+        core::array::from_fn(|k| {
+            let at = _mm512_sub_epi8(_mm512_set1_epi8((127 - 64 * k as i32) as i8), super::load512(&IOTA));
+            let m = _mm512_mask_cmple_epi8_mask(some, at, bound);
+            // SAFETY: the load reads only the bytes whose bits are set in `m`, which are the last n of `s`.
+            unsafe { _mm512_maskz_loadu_epi8(m, end.wrapping_sub(256 - 64 * k).cast()) }
+        })
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     #[inline]
-    pub(crate) fn window128(s: &[u8], at: isize) -> __m128i {
-        let k = inside(s.len(), at, 16) as u16;
-        // SAFETY: as in `window512`
-        unsafe { _mm_maskz_loadu_epi8(k, s.as_ptr().wrapping_offset(at).cast()) }
+    pub(crate) fn last128(s: &[u8]) -> __m128i {
+        let n = s.len().min(16);
+        let k = u16::MAX.checked_shl(16 - n as u32).unwrap_or(0);
+        // SAFETY: as in `last512`
+        unsafe { _mm_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(16).cast()) }
     }
 
     /// CRC-32 with AVX-512 has instructions that Miri doesn't know. So this is what shows there that these loads read nothing
@@ -247,29 +277,31 @@ mod windows {
 
         simd_fn! {
             Avx512 = "avx512f,avx512bw,avx512vl";
-            fn load(s: &[u8], at: isize) -> ([u8; 64], [u8; 16]) {
-                let (mut long, mut short) = ([0; 64], [0; 16]);
-                store512(&mut long, window512(s, at));
-                store128(&mut short, window128(s, at));
-                (long, short)
+            fn load(s: &[u8]) -> ([u8; 256], [u8; 64], [u8; 16]) {
+                let (mut four, mut one, mut short) = ([0; 256], [0; 64], [0; 16]);
+                for (to, x) in four.as_chunks_mut::<64>().0.iter_mut().zip(last256(s)) {
+                    store512(to, x);
+                }
+                store512(&mut one, last512(s));
+                store128(&mut short, last128(s));
+                (four, one, short)
             }
         }
 
         #[test]
-        fn any_place() {
+        fn any_length() {
             let Some(cpu) = Avx512::get() else { return };
-            for len in [0, 1, 15, 16, 17, 63, 64, 65, 100] {
-                let s: Box<[u8]> = (1..=len).collect();
-                for at in -70..=len as isize + 6 {
-                    let byte = |i: usize| s.get((at + i as isize) as usize).copied().unwrap_or(0);
-                    assert_eq!(load(cpu, &s, at), (from_fn(byte), from_fn(byte)), "{len} {at}");
-                }
+            for len in [0, 1, 15, 16, 17, 63, 64, 65, 100, 127, 128, 129, 200, 255, 256, 257, 300] {
+                let s: Box<[u8]> = (0..len).map(|i| i as u8 | 1).collect();
+                let byte = |size: usize, i: usize| (len + i).checked_sub(size).map_or(0, |i| s[i]);
+                let expected = (from_fn(|i| byte(256, i)), from_fn(|i| byte(64, i)), from_fn(|i| byte(16, i)));
+                assert_eq!(load(cpu, &s), expected, "{len}");
             }
         }
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) use windows::*;
+pub(crate) use ends::*;
 
 #[cfg(all(test, target_has_atomic = "8"))]
 mod tests {

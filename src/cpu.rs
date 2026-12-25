@@ -28,7 +28,7 @@ mod features {
     pub const PCLMUL: u32 = 1 << 3;
     /// 256-bit VPCLMULQDQ, `PCLMUL` and `AVX2`
     pub const VPCLMUL: u32 = 1 << 4;
-    /// AVX-512 F, BW, DQ, VL, VBMI, VBMI2, VNNI, and `VPCLMUL`: Ice Lake, Zen 4 and later
+    /// AVX-512 F, BW, CD, DQ, VL, VBMI, VBMI2, VNNI, VPOPCNTDQ, GFNI, and `VPCLMUL`: Ice Lake, Zen 4 and later
     pub const AVX512: u32 = 1 << 5;
     /// AVX-VNNI (VEX-coded VPDPBUSD) and `AVX2`: Alder Lake, Zen 5 and later
     pub const VNNI: u32 = 1 << 6;
@@ -63,11 +63,14 @@ const ALWAYS: u32 = {
         && cfg!(all(
             target_feature = "avx512f",
             target_feature = "avx512bw",
+            target_feature = "avx512cd",
             target_feature = "avx512dq",
             target_feature = "avx512vl",
             target_feature = "avx512vbmi",
             target_feature = "avx512vbmi2",
-            target_feature = "avx512vnni"
+            target_feature = "avx512vnni",
+            target_feature = "avx512vpopcntdq",
+            target_feature = "gfni"
         ));
     let vnni = avx2 && cfg!(target_feature = "avxvnni");
     BMI2 * bmi2 as u32
@@ -122,8 +125,9 @@ fn detect() -> u32 {
     let avx2 = bmi2 && ymm && all(b7, &[5]);
     let pclmul = all(l1.ecx, &[1, 19]);
     let vpclmul = avx2 && pclmul && all(c7, &[10]);
-    // F, DQ, BW, VL; VBMI, VBMI2, VNNI; and FMA and F16C, which AVX-512 implies for the compiler
-    let avx512 = vpclmul && zmm && all(b7, &[16, 17, 30, 31]) && all(c7, &[1, 6, 11]) && all(l1.ecx, &[12, 29]);
+    // F, DQ, CD, BW, VL; VBMI, VBMI2, GFNI, VNNI, VPOPCNTDQ; and FMA and F16C, which AVX-512 implies for the compiler
+    let avx512 =
+        vpclmul && zmm && all(b7, &[16, 17, 28, 30, 31]) && all(c7, &[1, 6, 8, 11, 14]) && all(l1.ecx, &[12, 29]);
     let vnni = avx2 && all(a71, &[4]);
     BMI2 * bmi2 as u32
         | AVX2 * avx2 as u32
@@ -373,10 +377,12 @@ cpu_types! {
     Avx2 = AVX2, "avx2,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`PCLMUL`]
     Pclmul = PCLMUL, "pclmulqdq,sse4.1";
+    /// Proof that the CPU has SSE4.1
+    Sse41 = PCLMUL, "sse4.1";
     /// Proof that the CPU has the features of [`VPCLMUL`]
     Vpclmul = VPCLMUL, "avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`AVX512`]
-    Avx512 = AVX512, "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
+    Avx512 = AVX512, "avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,avx512vpopcntdq,gfni,avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
     /// Proof that the CPU has the features of [`VNNI`]
     Vnni = VNNI, "avx2,avxvnni,bmi1,bmi2,lzcnt,popcnt";
 }

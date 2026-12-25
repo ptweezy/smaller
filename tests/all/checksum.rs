@@ -6,9 +6,11 @@ use crate::util::{data, subject};
 
 /// The largest prime below 65536: both halves of an Adler-32 are less than this.
 const ADLER: usize = 65521;
+/// The largest one, and the largest number of 32 bits: zlib takes that, too.
+const LARGEST: [u32; 2] = [(ADLER as u32 - 1) * 0x1_0001, !0];
 
 /// Both checksums from these starting values on, by all variants of the code, with the data at each of these places
-fn check(t: &mut Tester, b: &mut Buffer, crc: u32, adler: u32, data: &[u8], places: &[Place]) {
+pub fn check(t: &mut Tester, b: &mut Buffer, crc: u32, adler: u32, data: &[u8], places: &[Place]) {
     let expected = t.sums((crc, adler), data);
     for &v in &t.variants {
         subject::limit_features(v);
@@ -22,7 +24,7 @@ fn check(t: &mut Tester, b: &mut Buffer, crc: u32, adler: u32, data: &[u8], plac
     }
     subject::limit_features(!0);
 }
-fn starts(t: &mut Tester) -> (u32, u32) {
+pub fn starts(t: &mut Tester) -> (u32, u32) {
     if t.rng.one_in(4) {
         return (0, 1);
     }
@@ -46,21 +48,35 @@ fn every_length() {
         let mut data = vec![0; t.case as usize];
         t.rng.fill(&mut data);
         let places = if small() { &places[..1] } else { &places };
-        check(t, &mut Buffer::new(4096), crc, adler, &data, places);
+        let b = &mut Buffer::new(4096);
+        check(t, b, crc, adler, &data, places);
+        // Bytes that are as different as possible, and the largest sums
+        data.iter_mut().for_each(|x| *x = if *x < 128 { 0 } else { 255 });
+        check(t, b, 0, LARGEST[0], &data, &places[..1]);
+        data.fill(255);
+        for &start in &LARGEST[..1 + !data.is_empty() as usize] {
+            check(t, b, 0, start, &data, &places[..1]);
+        }
     });
 }
 
 #[test]
 fn large_sums() {
-    // The sums of Adler-32 are as large as possible here. If they overflow, that is where.
-    all_cases(300, |t| {
-        let top = ADLER as u32 - 1;
-        let n = match t.case as usize {
-            n @ 0..200 => 5552 / 2 + 32 * n,
-            n => 4096 * (n - 199),
-        };
-        let start = t.rng.pick(&[top << 16 | top, 1, top, top << 16]);
-        check(t, &mut Buffer::new(n), 0, start, &vec![255; n], &[Place::End, Place::Middle(1)]);
+    // The sums of Adler-32 are as large as possible here. If they overflow, that is where. The code takes the remainder
+    // after a chunk of some size, and maybe the last bytes, which don't fill a vector, are added before that.
+    let chunks = [1024, 2032, 2048, 4096, 5504, 5552, 8192, 1 << 14, 1 << 15, 1 << 16, 1 << 17];
+    let tails = [0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256];
+    let mut sizes: Vec<usize> = (0..200).map(|i| 5552 / 2 + 32 * i).chain((1..=100).map(|i| 4096 * i)).collect();
+    sizes.extend(chunks.iter().flat_map(|chunk| tails.map(|tail| chunk + tail)));
+    all_cases(sizes.len() as u64, |t| {
+        let n = sizes[t.case as usize];
+        let b = &mut Buffer::new(n);
+        check(t, b, 0, LARGEST[0], &vec![255; n], &[Place::End]);
+        check(t, b, 0, LARGEST[1], &vec![255; n], &[Place::Middle(1)]);
+        // Some code gives negative weights to a part of the bytes.
+        let (start, period) = (t.rng.pick(&[1, LARGEST[0] >> 16, LARGEST[0] << 16]), 1 << t.rng.below(10));
+        let mixed: Vec<u8> = (0..n).map(|i| if i & period == 0 { 0 } else { 255 }).collect();
+        check(t, b, 0, start, &mixed, &[Place::End]);
     });
 }
 
