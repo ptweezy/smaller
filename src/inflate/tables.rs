@@ -366,11 +366,11 @@ const SHORT: usize = if ARM_SERVER {
 /// How many bits the longest litlen code has, [`View::flat`], and whether lanes may pay off. `pairs`: whether entries can have two
 /// symbols
 fn shape(code: Code, pairs: bool) -> (usize, u32, bool) {
-    let (mut longest, mut flat, mut short) = (5, 0, 0);
+    let (mut longest, mut same, mut short) = (0, 0, 0);
     for n in 1..=MAX_CODELEN {
         no_unrolling();
         if code.count(n) != 0 {
-            longest = longest.max(n);
+            longest = n;
         }
         let share = code.num_literals(n) << (16 - n);
         if n < SHORT {
@@ -379,11 +379,12 @@ fn shape(code: Code, pairs: bool) -> (usize, u32, bool) {
         // If 39 of 40 symbols are literals with n bits, then nearly every entry has one of them, or two if there is room. If there are
         // less, lanes are better.
         if share >= (1 << 16) / 40 * 39 {
-            let num = 1 + (pairs && 2 * n <= LITLEN_BITS) as u32;
-            flat = num * n as u32 | num << 6 | NO_OFFSET;
+            same = n;
         }
     }
-    (longest, flat, flat == 0 && short <= (1 << 16) / 20 * 19)
+    let num = 1 + (pairs && 2 * same <= LITLEN_BITS) as u32;
+    let flat = if same == 0 { 0 } else { num * same as u32 | num << 6 | NO_OFFSET };
+    (longest, flat, same == 0 && short <= (1 << 16) / 20 * 19)
 }
 
 impl Small {
@@ -394,7 +395,7 @@ impl Small {
         if let Some(more) = large {
             return self.with_pairs(more, flat, lanes_fit);
         }
-        let litlen = &mut self.litlen[..1 << longest.min(SMALL_BITS)];
+        let litlen = &mut self.litlen[..1 << longest.clamp(5, SMALL_BITS)];
         fill(litlen, self.codes.litlen());
         Built::Small(View { litlen, offset: &self.offset, codes: &self.codes, flat })
     }
