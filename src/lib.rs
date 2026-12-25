@@ -1,5 +1,5 @@
-//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: it isn't fast
-//! yet, and there are only two levels of compression, 0 (stored) and 1.
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: there are only two levels of
+//! compression, 0 (stored) and 1, and a simple match finder still stands in for the real one.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};

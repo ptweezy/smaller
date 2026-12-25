@@ -5,9 +5,10 @@ use crate::common::*;
 use crate::mem::zeroed;
 use DecompressError::{BadData, NoSpace, Truncated};
 use alloc::boxed::Box;
-use header::{HEADER_MAX, Lengths, PreTable};
+use header::PreTable;
 use input::{Input, Tail};
-use tables::Tables;
+use single::Output;
+use tables::{Scratch, StaticTables, Tables};
 
 mod header;
 mod input;
@@ -54,11 +55,15 @@ zeroable! {
     #[repr(C, align(64))]
     struct State {
         tables: Tables,
-        lengths: Lengths,
+        static_tables: StaticTables,
         pre: PreTable,
+        scratch: Scratch,
         tail: Tail,
+        small: [u8; SMALL_OUTPUT + single::ROOM],
     }
 }
+/// Up to this size, the output is made in a buffer of our own, where it doesn't matter if a copy goes past the end.
+const SMALL_OUTPUT: usize = 2048;
 
 impl Decompressor {
     /// Allocates the memory for the tables.
@@ -150,46 +155,63 @@ fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
 impl State {
     /// Decodes DEFLATE data. Returns the number of bytes read and written.
     fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
-        let State { tables, lengths, pre, tail } = self;
+        let State { tables, static_tables, pre, scratch, tail, small } = self;
         let mut s = Input::new(input, tail);
-        let mut at = 0;
-        loop {
-            // A block header has to be readable without checks.
-            if s.bytes_left() < HEADER_MAX + 8 {
-                s.enter_tail();
+        let max = out.len();
+        if max > SMALL_OUTPUT {
+            let mut out = Output { data: out, at: 0, max };
+            blocks(tables, static_tables, pre, scratch, &mut s, &mut out)?;
+            return Ok((s.used(), out.at));
+        }
+        let mut o = Output { data: small, at: 0, max };
+        blocks(tables, static_tables, pre, scratch, &mut s, &mut o)?;
+        out[..o.at].copy_from_slice(&o.data[..o.at]);
+        Ok((s.used(), o.at))
+    }
+}
+
+/// Decodes all blocks.
+fn blocks(
+    tables: &mut Tables,
+    static_tables: &mut StaticTables,
+    pre: &mut PreTable,
+    scratch: &mut Scratch,
+    s: &mut Input,
+    out: &mut Output,
+) -> Result<(), DecompressError> {
+    loop {
+        s.prepare_header();
+        if s.pos + 3 > s.end {
+            return Err(Truncated);
+        }
+        let b = s.peek() as u32;
+        s.pos += 3;
+        match b >> 1 & 3 {
+            BLOCK_STORED => stored(s, out)?,
+            BLOCK_STATIC => {
+                let t = prof!(tables, static_tables.get(&mut tables.codes));
+                prof!(single, single::decode(t, s, out))?;
             }
-            if s.pos + 3 > s.end {
-                return Err(Truncated);
-            }
-            let b = s.peek() as u32;
-            s.pos += 3;
-            match b >> 1 & 3 {
-                BLOCK_STORED => stored(&mut s, out, &mut at)?,
-                BLOCK_STATIC => {
-                    lengths.set_static();
-                    prof!(tables, tables.build(lengths.litlen(), lengths.offset()));
-                    prof!(single, single::decode(tables, &mut s, out, &mut at))?;
+            BLOCK_DYNAMIC => {
+                let ok = prof!(header, tables.codes.read(pre, s.data, &mut s.pos));
+                if s.pos > s.end {
+                    return Err(Truncated);
                 }
-                BLOCK_DYNAMIC => {
-                    let ok = prof!(header, lengths.read(pre, s.data, &mut s.pos));
-                    if s.pos > s.end {
-                        return Err(Truncated);
-                    }
-                    if !ok || !prof!(tables, tables.build(lengths.litlen(), lengths.offset())) {
-                        return Err(BadData);
-                    }
-                    prof!(single, single::decode(tables, &mut s, out, &mut at))?;
+                if !ok {
+                    return Err(BadData);
                 }
-                _ => return Err(BadData),
+                prof!(tables, tables.build(scratch, s.bytes_left()));
+                prof!(single, single::decode(tables.view(), s, out))?;
             }
-            if b & 1 != 0 {
-                return Ok((s.skipped + s.pos.div_ceil(8) as usize, at));
-            }
+            _ => return Err(BadData),
+        }
+        if b & 1 != 0 {
+            return Ok(());
         }
     }
 }
 
-fn stored(s: &mut Input, out: &mut [u8], at: &mut usize) -> Result<(), DecompressError> {
+fn stored(s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
     let start = s.pos.div_ceil(8) as usize;
     let data = &s.data[..(s.end >> 3) as usize];
     let ([a, b, c, d], rest) = data.get(start..).unwrap_or(&[]).split_first_chunk().ok_or(Truncated)?;
@@ -199,8 +221,8 @@ fn stored(s: &mut Input, out: &mut [u8], at: &mut usize) -> Result<(), Decompres
     }
     let len = len as usize;
     let from = rest.get(..len).ok_or(Truncated)?;
-    out.get_mut(*at..*at + len).ok_or(NoSpace)?.copy_from_slice(from);
-    *at += len;
+    out.data[..out.max].get_mut(out.at..out.at + len).ok_or(NoSpace)?.copy_from_slice(from);
+    out.at += len;
     s.pos = (start + 4 + len) as u64 * 8;
     Ok(())
 }

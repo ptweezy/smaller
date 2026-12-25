@@ -3,10 +3,10 @@ use super::header::HEADER_MAX;
 use crate::common::load64;
 
 /// The last bytes of the input are decoded from a copy with zeros behind it, so that nothing ever has to be read byte by
-/// byte.
-const TAIL_MAX: usize = HEADER_MAX + 64;
-/// Enough for a header that is cut off right at its start
-const TAIL_PAD: usize = HEADER_MAX + 8;
+/// byte. Small inputs are copied as a whole right away.
+const TAIL_MAX: usize = 1024;
+/// So many zeros that whoever stops at the end of `data` has used some of them
+const TAIL_PAD: usize = 32;
 pub(super) type Tail = [u8; TAIL_MAX + TAIL_PAD];
 
 pub(super) struct Input<'a> {
@@ -23,7 +23,9 @@ pub(super) struct Input<'a> {
 
 impl<'a> Input<'a> {
     pub(super) fn new(data: &'a [u8], tail: &'a mut Tail) -> Input<'a> {
-        Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) }
+        let mut s = Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) };
+        s.enter_tail();
+        s
     }
 
     /// The bytes from the next bit's on
@@ -31,13 +33,25 @@ impl<'a> Input<'a> {
         ((self.end >> 3) - (self.pos >> 3)) as usize
     }
 
-    /// Whether [`peek`](Self::peek) works
-    #[inline(always)]
-    pub(super) fn can_peek(&self) -> bool {
-        (self.pos >> 3) + 8 <= self.data.len() as u64
+    /// The bytes of the original input up to the next bit, which doesn't have to start a byte
+    pub(super) fn used(&self) -> usize {
+        self.skipped + self.pos.div_ceil(8) as usize
     }
 
-    /// The next 57 bits or more
+    /// Makes sure that a header can be read from here.
+    pub(super) fn prepare_header(&mut self) {
+        if self.bytes_left() < HEADER_MAX + 8 {
+            self.enter_tail();
+        }
+    }
+
+    /// Whether there may be less than 16 bytes left to load
+    pub(super) fn is_near_end(&self) -> bool {
+        (self.pos >> 3) + 16 > self.data.len() as u64
+    }
+
+    /// The next 57 bits or more. This works as long as `pos` isn't past the end and `is_near_end` is false, and always in
+    /// the copy.
     #[inline(always)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub(super) fn peek(&self) -> u64 {
@@ -45,8 +59,6 @@ impl<'a> Input<'a> {
     }
 
     /// Goes on in the copy if there are only a few bytes left. Returns false if there are more, or if it is there already.
-    #[cold]
-    #[inline(never)]
     pub(super) fn enter_tail(&mut self) -> bool {
         let (at, left) = ((self.pos >> 3) as usize, self.bytes_left());
         if left > TAIL_MAX {
@@ -54,7 +66,7 @@ impl<'a> Input<'a> {
         }
         let Some(tail) = self.tail.take() else { return false };
         tail[..left].copy_from_slice(&self.data[at..at + left]);
-        tail[left..].fill(0);
+        tail[left..left + TAIL_PAD].fill(0);
         self.data = &tail[..left + TAIL_PAD];
         self.pos &= 7;
         self.end = left as u64 * 8;
