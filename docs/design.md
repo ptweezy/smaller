@@ -1,25 +1,26 @@
 # zmash: design
 
-Status: being built. The measurements below are from before the first line of the library. A decoder in C came first, which is now being moved to Rust (see [The library](#the-library)). All experiments (`lab/`) and that decoder are in the Git history, at commit `4807407`.
+Status: being built. The [README](../README.md) says what works today. This document is the plan, with the experiments behind it. A decoder in C came first, which is now being moved to Rust (see [The library](#the-library)). All experiments (`lab/`) and that decoder are in the Git history, at commit `4807407`.
 
 zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing library by a clear margin, in both directions, at every level and size (see [the README](../README.md) for all goals). This document shows where today's best libraries spend their time, what limits them, which ideas should win, and in which order they will be built.
 
-Every number is marked as one of two kinds:
+There are three kinds of numbers:
 
 - **Measured**: timed on the machine named, with the output checked by another decoder.
+- **Prototype**: measured too, but with an experiment from `lab/` or with the decoder in C, not with the library. All speeds of zmash in this document are of this kind, because the library itself hasn't been timed yet.
 - **Estimate**: calculated from measured parts. It can be wrong, and several of my earlier estimates were (see [Ideas that lost](#ideas-that-lost)).
 
 ## Where zmash would win
 
-"Best other library" includes my own open libdeflate PRs [#488](https://github.com/ebiggers/libdeflate/pull/488) and [#501](https://github.com/ebiggers/libdeflate/pull/501), which are faster than any released library.
+"Best other library" includes two open pull requests for libdeflate: [#488](https://github.com/ebiggers/libdeflate/pull/488) for decoding, and [#501](https://github.com/ebiggers/libdeflate/pull/501) for level 1. I wrote both, and no release contains them yet. On whole files, nothing else that I measured is faster at the same output size. The tables below also show the released libdeflate.
 
-| Area | Best other library (Zen 5) | Prototype so far (measured) | Goal (estimate) |
+| Area | Best other library (Zen 5) | Prototype so far | Goal (estimate) |
 |---|---|---|---|
-| Decoding, whole files | 1.62 GB/s (#488), 1.39 (libdeflate) | 1.75 GB/s, 1.08× the best other library. Alder Lake 1.29×, M4 1.01× | 1.9× on Zen 5, 1.7× on Alder Lake, 1.3× on the M4 |
-| Decoding, up to 4 KB | 293 to 721 MB/s (libdeflate) | none | 1.5× |
+| Decoding, whole files | 1.62 GB/s (#488), 1.39 (libdeflate) | 2.39 GB/s in C, 1.44× the best other library. Alder Lake 1.40×, M4 1.10× | 1.9× on Zen 5, 1.7× on Alder Lake, 1.3× on the M4 |
+| Decoding, up to 4 KB | 293 to 721 MB/s (libdeflate; at 64 bytes zlib-ng, 328) | none | 1.5× |
 | Compression, up to 64 bytes | 140 MB/s (#501) | 717 MB/s, **5.1×**. Alder Lake 2.7×, M4 3.0× | keep it |
 | Compression, 65 bytes to 1 KB | 198 to 387 MB/s (#501) | none | 1.5× |
-| Level 1 | 922 MB/s (#501) | 908 MB/s at the same size, a tie | 1.3 to 1.5× on Zen 5 |
+| Level 1 | 922 MB/s (#501) | 908 MB/s with 0.4% bigger output, about a tie | 1.3 to 1.5× on Zen 5 |
 | One step above level 1 | 550 MB/s (ISA-L -3) | 649 MB/s at the same size, **1.18×** | 1.5× on Zen 5 |
 | Middle levels | 169 MB/s (libdeflate -6) | two attempts, both slower | 2× on Zen 5, 1.5× on Alder Lake, little on the M4 |
 | High levels | 84 to 25 MB/s (libdeflate -9 to -10) | 34 to 50 MB/s at sizes in between, a tie | 2× |
@@ -27,9 +28,7 @@ Every number is marked as one of two kinds:
 | CRC-32, 512 KB | 84 GB/s (libdeflate) | 126 GB/s, **1.5×** | keep it on Zen 5; a tie below 128 KB and on the other two |
 | Adler-32, 64 KB | 252 GB/s (libdeflate) | none | a tie |
 
-The decoder prototype leaves out reading block headers and building tables, which take 2 to 4% of the time on whole files.
-
-What this says plainly: tiny inputs and long CRCs already win. Decoding wins on Alder Lake and needs one more idea to win clearly elsewhere. Level 1 and the high levels are ties that need the listed improvements. The middle levels are the least certain part of the plan.
+In short: the prototypes for tiny inputs and long CRCs already win. So does the decoder in C, but only by 10% on the M4. Level 1 and the high levels are ties that need the listed improvements. The middle levels are the least certain part of the plan. None of this code is in the library yet.
 
 ## What was measured
 
@@ -41,18 +40,19 @@ What this says plainly: tiny inputs and long CRCs already win. Decoding wins on 
 | Alder Lake | Core i5-12400T | AVX2 | 4.2 GHz |
 | M4 | Apple M4 | NEON | 4.5 GHz |
 
-**Other libraries**, each at its newest commit and with the compiler that suits it best: libdeflate, ISA-L, zlib-ng, zlib-rs, zlib, Cloudflare zlib, Chromium zlib, miniz_oxide, libslz, Intel QPL (software path), 7-Zip, Zopfli and ECT. Also tested: miniz, zultra, klauspost/compress, Wuffs, zune-inflate, fdeflate, dougallj's zlib, AOCL-Compression, Apple's zlib and libcompression, crc32fast, simd-adler32 and crc-fast.
+**Other libraries**, each at its newest commit when the measurements were made ([bench/setup.sh](../bench/setup.sh) lists them), and built for the CPU at hand (`-march=native`) with gcc or clang, whichever was faster: libdeflate, ISA-L, zlib-ng, zlib-rs, zlib, Cloudflare zlib, Chromium zlib, miniz_oxide, libslz, Intel QPL (software path), 7-Zip, Zopfli and ECT. Also tested: miniz, zultra, klauspost/compress, Wuffs, zune-inflate, fdeflate, dougallj's zlib, AOCL-Compression, Apple's zlib and libcompression, crc32fast, simd-adler32 and crc-fast.
 
 **Data**: the Silesia files, 20 other kinds (JSON, CSV, logs, HTML, DNA, base64, executables, already compressed data and so on), and pieces of 64 bytes to 64 KB. "Whole files" below means 1 MiB from the middle of each of the 12 Silesia files. Speeds are total bytes divided by total time, so slow files count most.
 
 **Limits of the numbers**
 - QPL only supports a 4 KB window, so it can't read normal streams of whole files.
 - Other programs used about 3.5% of one core on the Zen 5 machine.
+- Tables with a prototype come from runs of their own, in which the prototype and the other libraries took turns. That is why a library can have two slightly different numbers.
 - The AVX-512 prototypes only ran on Zen 5. No Intel server was tested.
 
 ## Where today's best libraries stand
 
-**Compression, whole files** (measured, MB/s). Apart from libslz, which is about as fast as #501 but makes output 32% bigger, no library beats these on both speed and size.
+**Compression, whole files** (measured, MB/s). Nothing that I measured is faster than these at the same or a smaller size, with one exception: ECT beats Zopfli, which is listed because many people know it. libslz is up to 11% faster than #501, but its output is 32% bigger.
 
 | | Ratio | Zen 5 | Alder Lake | M4 |
 |---|---|---|---|---|
@@ -65,6 +65,7 @@ What this says plainly: tiny inputs and long CRCs already win. Decoding wins on 
 | libdeflate, level 9 | 2.844 | 85 | 63 | 76 |
 | libdeflate, level 10 | 2.928 | 25 | 18 | 25 |
 | libdeflate, level 12 | 2.934 | 16 | 11 | 16 |
+| ECT, level 5 | 2.938 | 6.7 | 4.7 | 5.7 |
 | Zopfli, 15 iterations | 2.940 | 0.49 | 0.37 | 0.54 |
 | ECT, level 9 | 2.943 | 0.92 | 0.62 | 0.75 |
 
@@ -74,9 +75,9 @@ There are two cliffs: speed drops to a third right after level 1, and to a third
 
 | | Zen 5 | Alder Lake | M4 |
 |---|---|---|---|
-| libdeflate + #488 | 1626 | 1123 | 2106 |
-| libdeflate | 1394 | 1122 | 1497 |
-| ISA-L | 1313 | 975 | 436 |
+| libdeflate + #488 | 1626 | 1123 | 2037 |
+| libdeflate | 1394 | 1122 | 1423 |
+| ISA-L | 1313 | 975 | 417 |
 
 #488 switches its lanes off on Alder Lake, so there it equals libdeflate. When streaming in 4 KB pieces, ISA-L leads on x86 (1239 MB/s on Zen 5), and zlib-ng on the M4 (866 MB/s).
 
@@ -85,7 +86,8 @@ There are two cliffs: speed drops to a third right after level 1, and to a third
 | | 64 B | 256 B | 1 KB | 4 KB |
 |---|---|---|---|---|
 | Compression, #501 -1 | 152 | 198 | 387 | 641 |
-| Decoding, libdeflate | 314 | 293 | 444 | 721 |
+| Decoding, libdeflate | 314 | 293 | 440 | 721 |
+| Decoding, zlib-ng | 328 | 274 | 375 | 657 |
 
 libslz compresses 256 bytes to 1 KB about twice as fast as #501, but its output is 14 to 26% bigger.
 
@@ -124,18 +126,28 @@ Lanes start at guessed bit positions in one block. DEFLATE decoders that start i
 
 #488 already works this way, in short rounds, with 5 lanes on x86 and 6 on the M4. The prototype estimates how long the block is and gives every lane one long stretch of it. Less work is repeated where lanes meet, and more lanes pay off: 7 on Zen 5 and the M4, 8 on Alder Lake.
 
-| GB/s, measured | Zen 5 | Alder Lake | M4 |
+| GB/s | Zen 5 | Alder Lake | M4 |
 |---|---|---|---|
 | Prototype | 1.75 | 1.45 | 2.14 |
-| Best other library | 1.62 | 1.12 | 2.11 |
+| Best other library, measured beside it | 1.62 | 1.12 | 2.11 |
 
-**Next step: find the block ends first.** 10 to 17% of the lanes' steps are wasted (30% on `samba`, 42% on `xml`), partly because no lane knows where the block ends. A SIMD scan can look for the end-of-block code followed by a valid block header, at an estimated 16 cycles per 64 compressed bytes. Lanes can then continue into the next block, each with its own tables, as one queue. Estimate: 3.0 GB/s on Zen 5, 1.95 on Alder Lake, 2.8 on the M4. This is the biggest untested step in the plan.
+The prototype left out reading block headers and building tables. In libdeflate and ISA-L, these take 2 to 4% of the time on whole files, but about 10% with this design's larger tables. The complete decoder in C that followed has all of that, and faster kernels:
+
+| GB/s | Zen 5 | Alder Lake | M4 |
+|---|---|---|---|
+| Decoder in C | 2.39 | 1.58 | 2.57 |
+| libdeflate + #488 | 1.66 | 1.13 | 2.34 |
+| libdeflate | 1.41 | 1.13 | 1.64 |
+
+It still lost to #488 on two of the 12 files on Alder Lake (`nci` and `xml`), and on three on the M4 (those and `mr`).
+
+**Find the block ends first.** In the prototype, 10 to 17% of the lanes' steps were wasted (30% on `samba`, 42% on `xml`), partly because no lane knew where the block ends. The decoder in C already does that search. A SIMD scan looks for the end-of-block code followed by a valid block header. **Next step:** lanes that continue into the next block, each with its own tables, as one queue. Estimate for both: 3.0 GB/s on Zen 5, 1.95 on Alder Lake, 2.8 on the M4.
 
 ### 2. Tiny inputs: compress inside the registers
 
 Up to 64 bytes fit in one to four registers, depending on the CPU. The prototype compares the block with all its shifted copies at once, so it needs no hash table at all, and then writes static Huffman codes.
 
-| 64 bytes, MB/s, measured | Prototype | #501 | ISA-L | libdeflate |
+| 64 bytes, MB/s | Prototype | #501 | ISA-L | libdeflate |
 |---|---|---|---|---|
 | Zen 5, AVX-512 | 717 | 140 | 52 | 28 |
 | Zen 5, AVX2 version | 522 | 140 | 52 | 28 |
@@ -155,7 +167,7 @@ Today's compressors handle one position at a time: look up, compare, decide, wri
 5. **Choose.** "Is enough left of this match?" and "is the next one better?" fold into one number per match, which leaves a loop of 2 cycles per match.
 6. **Write** the tokens.
 
-No step has an unpredictable branch. The first version, measured on Zen 5:
+No step has an unpredictable branch. The first prototype, measured on Zen 5:
 
 | | MB/s | Ratio |
 |---|---|---|
@@ -178,7 +190,7 @@ The AVX2 and NEON versions don't exist yet. An earlier version without SIMD list
 
 Hash chains and binary trees jump around in memory and mispredict. Instead, sort all positions of a block by the hash of their next 4 bytes, and keep the bytes beside them. The earlier candidates of a position are then its neighbours in memory, so 16 positions are compared with one plain load.
 
-Measured on Zen 5, all 12 files:
+The prototype, measured on Zen 5 with all 12 files:
 
 | | MB/s | Ratio |
 |---|---|---|
@@ -192,19 +204,21 @@ These sizes fill the gap between levels 9 and 10, but the speed is only what you
 
 For levels 5 to 8, the same sorted search with a simple choice of matches should give 300 to 350 MB/s at the size of libdeflate -6 to -7 (169 to 141 MB/s). That is an estimate without a prototype.
 
-Levels 11 and 12 keep binary trees, using #486's walk without unpredictable branches, with a faster choice of path. An extra level above them aims for ECT's size.
+Levels 11 and 12 keep binary trees, using the walk without unpredictable branches from [#486](https://github.com/ebiggers/libdeflate/pull/486), another open pull request of mine, with a faster choice of path. An extra level above them aims for ECT's size.
 
 ### 5. CRC-32: add instead of multiply
 
 The CRC-32 polynomial has a multiple with only five terms. Sam Russell's [Chorba](https://arxiv.org/abs/2412.16398) uses such multiples to replace multiplications with XORs, and zlib-ng and crc32fast have it built in. The multiple's 64th power is also a multiple, and there all distances are whole 64-byte blocks. Folding then needs no shifting at all, only loads and XORs. Running it beside the usual multiplications uses both parts of the CPU at once.
 
-| 512 KB, GB/s, measured | Zen 5 | Alder Lake | M4 |
+| 512 KB, GB/s | Zen 5 | Alder Lake | M4 |
 |---|---|---|---|
-| Both methods together | 126 | not tested | not tested |
-| XORs only | 108 | 38 | 37 |
+| Both methods together (prototype) | 126 | not tested | not tested |
+| XORs only (prototype) | 108 | 38 | 37 |
 | libdeflate | 84 | 67 | 95 |
 
-It only pays off from about 128 KB, because the last 19 KB must be processed the normal way. Shorter inputs use the best known methods, which would be a tie.
+On the M4, crc-fast and crc32fast are faster than libdeflate on long inputs: 117, 105 and 81 GB/s at 1 MB, in the run with all libraries.
+
+The new method only pays off from about 128 KB, because the last 19 KB must be processed the normal way. Shorter inputs use the best known methods, which would be a tie.
 
 ### 6. Smaller ideas
 
@@ -228,10 +242,12 @@ The last two were timed without reserving the machine, so those speeds are rough
 
 ## The library
 
-- **Language**: Rust, without dependencies and without its standard library. It needs the newest version (1.100), because each one can do more things without unsafe code. A thin layer (`capi/`) makes a C library out of it.
+This is the plan. The [README](../README.md) says what exists today.
+
+- **Language**: Rust, without dependencies and without its standard library. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. A thin layer (`capi/`) makes a C library out of it.
 - **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces. The results table will count it.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part gets a good version in plain code for all of them first, including 32-bit and big-endian ones, then SIMD versions for the instructions that most CPUs have (AVX2, NEON), and AVX-512 last. The best one is chosen at run time.
-- **Binary size** counts like speed and output size. The goal is to be smaller than every other library, with everything in it. The smallest one today is miniz with 35 KB of code and read-only data (gcc `-O2`, without its functions for zip files). libdeflate has 90 KB.
+- **Binary size** counts like speed and output size. The goal is to be smaller than every other library, with everything in it. Of the libraries compared here that both compress and decompress, miniz is the smallest: 35 KB of code and read-only data (gcc `-O2`, without its functions for zip files). Built the same way, libdeflate has 90 KB. Some tiny libraries that aren't made for speed are smaller still, but they haven't been measured.
 - **API**: one-shot compression and decompression first, like libdeflate, then streaming in both directions. A zlib-compatible layer can come last.
 - **Levels**: 0 stored, 1 to 4 pipeline, 5 to 10 sorted search, 11 and 12 binary trees, above that the smallest output.
 - **Safety**: the decoder never reads or writes outside its buffers, for any input. Compression output never exceeds a bound known in advance.
@@ -244,13 +260,13 @@ Each step ends with tests, fuzzing and an updated results table.
 2. Decoder: single lane, then lanes, then block ends and the queue across blocks. Small inputs get their own path.
 3. Checksums.
 4. Tiny and small inputs.
-5. Level 1 pipeline: AVX-512, then AVX2 and NEON.
+5. Level 1 pipeline: plain code, then AVX2 and NEON, then AVX-512.
 6. Levels 2 to 10.
 7. Levels 11 and up.
 8. Streaming both ways, then the full benchmark on all machines.
 
 If a step doesn't beat the best other library, the results table says so, and the best known method is used instead.
 
-**Checking.** Every compressed output is decoded by at least two other decoders. The zmash decoder is compared with zlib and libdeflate on valid, damaged and random streams, under the address and undefined-behaviour sanitizers, for every CPU version of the code. Inputs of 0 to 300 bytes are tested at every length and alignment.
+**Checking (planned).** Every compressed output will be decoded by at least two other decoders. The zmash decoder will be compared with zlib and libdeflate on valid, damaged and random streams, under the address and undefined-behaviour sanitizers, for every CPU version of the code. Inputs of 0 to 300 bytes will be tested at every length and alignment.
 
-**Results table.** It lists every area, size, level and machine with the best other library beside zmash, and marks each as a win (more than 3% faster at the same or smaller size), a tie or a loss.
+**Results table (planned).** It will list every area, size, level and machine with the best other library beside zmash, and mark each as a win (more than 3% faster at the same or smaller size), a tie or a loss.
