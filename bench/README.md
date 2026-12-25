@@ -46,7 +46,7 @@ The top of `bench.c` explains all of them. The most important ones:
 | `-s` | piece sizes in bytes, 0 for the whole file |
 | `-r`, `-T`, `-B` | rounds, seconds and bytes per measurement |
 | `-w DIR` | only writes the streams to files |
-| `-n` | makes a new context for every piece, instead of one for all, and counts that, too |
+| `-n` | times every piece as if it were the only one: with a new context, or without any if the library has a way to do that. Otherwise, one context does all pieces |
 | `-x 1` | hides from the libraries what an x86 CPU can do beyond SSE2, so that they use their code for old CPUs |
 | `-i` | only says what the libraries can do |
 
@@ -65,7 +65,7 @@ The baseline is needed only once for each machine. The results in this repositor
 
 Rules that both follow: a comparison is always between libraries that ran in turns in the same process. The best time counts, because everything that disturbs a run makes it slower. Differences below 3% can come from where the linker happens to put the code, so they are ties. zlib, libdeflate and ISA-L beside copies of themselves stayed within that limit in 97% of 972 comparisons, on an Alder Lake, an M1 and an M4. The exception is level 0 with small pieces, where a call only takes a few nanoseconds: copies of the same library were up to a quarter apart there.
 
-To add a library, write an adapter for it, with the functions that `library.h` lists, a function `b_NAME` in `build_libraries.sh`, and a line in `setup.sh`. The baseline then has to be measured again before `run.py` can pick it.
+To add a library, write an adapter for it, with the functions that `library.h` lists, a function `b_NAME` in `build_libraries.sh`, and a line in `setup.sh`. The adapter should do what a good programmer does who has read the library's documentation: use a context again where that is faster, take the function for a single call if there is one (`c_once` and `d_once`), and clear only what has to be cleared. The baseline then has to be measured again before `run.py` can pick it. When `library.h` or an adapter has changed, all libraries have to be built again.
 
 ## Streams for decoders
 

@@ -39,8 +39,14 @@ pub unsafe extern "C" fn mzo_cs_run(c: *mut c_void, i: *const u8, n: usize, ic: 
     }
 }
 #[no_mangle]
-pub extern "C" fn mzo_d_new() -> *mut c_void { Box::into_raw(Box::new((DecompressorOxide::new(), istream::InflateState::new(DataFormat::Raw)))) as *mut c_void }
-type MzD = (DecompressorOxide, istream::InflateState);
+pub unsafe extern "C" fn mzo_c_once(level: i32, fmt: i32, i: *const u8, n: usize, o: *mut u8, cap: usize) -> usize {
+    let mut c = CompressorOxide::new(create_comp_flags_from_zip_params(level, if fmt == 0 { -15 } else { 15 }, 0));
+    let (st, _, w) = compress(&mut c, sl(i, n), slm(o, cap), TDEFLFlush::Finish);
+    if st == TDEFLStatus::Done { w } else { FAIL }
+}
+type MzD = (DecompressorOxide, Option<Box<istream::InflateState>>); // the second one is for streams, when there is one
+#[no_mangle]
+pub extern "C" fn mzo_d_new() -> *mut c_void { Box::into_raw(Box::new((DecompressorOxide::new(), None)) as Box<MzD>) as *mut c_void }
 #[no_mangle]
 pub unsafe extern "C" fn mzo_d_free(d: *mut c_void) { drop(Box::from_raw(d as *mut MzD)); }
 #[no_mangle]
@@ -52,8 +58,12 @@ pub unsafe extern "C" fn mzo_d_run(d: *mut c_void, fmt: i32, i: *const u8, n: us
     if st == TINFLStatus::Done { w } else { FAIL }
 }
 #[no_mangle]
+pub unsafe extern "C" fn mzo_d_once(fmt: i32, i: *const u8, n: usize, o: *mut u8, outlen: usize) -> usize {
+    miniz_oxide::inflate::decompress_slice_iter_to_slice(slm(o, outlen), std::iter::once(sl(i, n)), fmt == 1, false).unwrap_or(FAIL)
+}
+#[no_mangle]
 pub unsafe extern "C" fn mzo_ds_run(d: *mut c_void, fmt: i32, i: *const u8, n: usize, ic: usize, o: *mut u8, outlen: usize, oc: usize) -> usize {
-    let s = &mut (*(d as *mut MzD)).1;
+    let s = (*(d as *mut MzD)).1.get_or_insert_with(|| istream::InflateState::new_boxed(DataFormat::Raw));
     s.reset(if fmt == 1 { DataFormat::Zlib } else { DataFormat::Raw });
     let (inp, out) = (sl(i, n), slm(o, outlen));
     let (mut ip, mut op) = (0usize, 0usize);

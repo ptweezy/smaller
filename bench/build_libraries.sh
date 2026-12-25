@@ -20,8 +20,9 @@ F="${OPT:--O3} -fPIC $NAT"
 if [ "$OS" = Darwin ]; then SO=dylib; LD="-dynamiclib -Wl,-exported_symbol,_library_get"; else SO=so; LD="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections"; fi
 CMK="cmake -DCMAKE_BUILD_TYPE=$([ -n "$OPT" ] && echo Plain || echo Release) -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 ver() { git -C "$SRC/$1" log -1 --format=%h 2>/dev/null || cat "$SRC/$1/.commit" 2>/dev/null || echo unknown; }
-link() { local n=$1; shift; $CC $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
-linkxx() { local n=$1; shift; $CXX $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
+# Ubuntu's gcc makes functions touch every page of a large structure on the stack, unless it is told not to.
+link() { local n=$1; shift; $CC $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
+linkxx() { local n=$1; shift; $CXX $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
 cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$OPT $NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$OPT $NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
 z() { local n=$1 inc=$2 lib=$3; shift 3; link "$n" -DRNAME="\"$n\"" "$@" -I"$inc" "$AD/ad_zlib.c" "$lib"; }
 whole() { :; }

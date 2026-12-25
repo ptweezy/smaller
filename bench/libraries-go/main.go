@@ -62,4 +62,18 @@ func KpDecompress(i unsafe.Pointer, n C.size_t, o unsafe.Pointer, outlen C.size_
 	return C.size_t(k)
 }
 
+// The same with a new writer or reader, as if nothing had been there before
+
+//export KpCompressOnce
+func KpCompressOnce(level C.int, i unsafe.Pointer, n C.size_t, o unsafe.Pointer, cap C.size_t) C.size_t {
+	delete(writers, int(level))
+	return KpCompress(level, i, n, o, cap)
+}
+
+//export KpDecompressOnce
+func KpDecompressOnce(i unsafe.Pointer, n C.size_t, o unsafe.Pointer, outlen C.size_t) C.size_t {
+	reader = nil
+	return KpDecompress(i, n, o, outlen)
+}
+
 func main() {}

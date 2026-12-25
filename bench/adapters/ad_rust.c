@@ -5,6 +5,7 @@ void *mzo_c_new(int, int); void mzo_c_free(void *); size_t mzo_c_run(void *, con
 size_t mzo_cs_run(void *, const uint8_t *, size_t, size_t, uint8_t *, size_t, size_t);
 void *mzo_d_new(void); void mzo_d_free(void *); size_t mzo_d_run(void *, int, const uint8_t *, size_t, uint8_t *, size_t);
 size_t mzo_ds_run(void *, int, const uint8_t *, size_t, size_t, uint8_t *, size_t, size_t);
+size_t mzo_c_once(int, int, const uint8_t *, size_t, uint8_t *, size_t); size_t mzo_d_once(int, const uint8_t *, size_t, uint8_t *, size_t);
 typedef struct { void *p; int fmt; } bx;
 static void *c_new(int l, int f, size_t h) { (void)h; return mzo_c_new(l, f); }
 static void *d_new(int f) { bx *b = malloc(sizeof *b); b->p = mzo_d_new(); b->fmt = f; return b; }
@@ -12,7 +13,7 @@ static void d_free(void *p) { bx *b = p; mzo_d_free(b->p); free(b); }
 static size_t d_run(void *p, const uint8_t *i, size_t n, uint8_t *o, size_t ol) { bx *b = p; return mzo_d_run(b->p, b->fmt, i, n, o, ol); }
 static size_t ds_run(void *p, const uint8_t *i, size_t n, size_t ic, uint8_t *o, size_t ol, size_t oc) { bx *b = p; return mzo_ds_run(b->p, b->fmt, i, n, ic, o, ol, oc); }
 static const int lv[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-static const library R = { "miniz_oxide", VER, lv, 10, 3u, c_new, mzo_c_run, mzo_c_free, d_new, d_run, d_free, mzo_cs_run, ds_run, 0, 0 };
+static const library R = { "miniz_oxide", VER, lv, 10, 3u, c_new, mzo_c_run, mzo_c_free, d_new, d_run, d_free, mzo_cs_run, ds_run, 0, 0, mzo_c_once, mzo_d_once };
 #elif defined(RS_FDEFLATE)
 size_t fd_c_run(int, int, const uint8_t *, size_t, uint8_t *, size_t); size_t fd_d_run(const uint8_t *, size_t, uint8_t *, size_t);
 typedef struct { int level, fmt; } bx;
@@ -20,13 +21,14 @@ static void *c_new(int l, int f, size_t h) { bx *b = malloc(sizeof *b); (void)h;
 static size_t c_run(void *p, const uint8_t *i, size_t n, uint8_t *o, size_t cap) { bx *b = p; return fd_c_run(b->level, b->fmt, i, n, o, cap); }
 static void *d_new(int f) { return f == R_ZLIB ? malloc(1) : NULL; }
 static size_t d_run(void *p, const uint8_t *i, size_t n, uint8_t *o, size_t ol) { (void)p; return fd_d_run(i, n, o, ol); }
+static size_t d_once(int f, const uint8_t *i, size_t n, uint8_t *o, size_t ol) { (void)f; return fd_d_run(i, n, o, ol); }
 static const int lv[] = { 1, 2, 3, 4, 5, 6, 7 };
-static const library R = { "fdeflate", VER, lv, 7, 3u, c_new, c_run, free, d_new, d_run, free, 0, 0, 0, 0 };
+static const library R = { "fdeflate", VER, lv, 7, 3u, c_new, c_run, free, d_new, d_run, free, 0, 0, 0, 0, fd_c_run, d_once };
 #elif defined(RS_ZUNE)
 size_t zu_d_run(int, const uint8_t *, size_t, uint8_t *, size_t);
 static void *d_new(int f) { int *p = malloc(sizeof *p); *p = f; return p; }
 static size_t d_run(void *p, const uint8_t *i, size_t n, uint8_t *o, size_t ol) { return zu_d_run(*(int *)p, i, n, o, ol); }
-static const library R = { "zune-inflate", VER, 0, 0, 7u, 0, 0, 0, d_new, d_run, free, 0, 0, 0, 0 };
+static const library R = { "zune-inflate", VER, 0, 0, 7u, 0, 0, 0, d_new, d_run, free, 0, 0, 0, 0, 0, zu_d_run };
 #elif defined(RS_CRC32FAST)
 uint32_t rs_crc32fast(uint32_t, const uint8_t *, size_t); uint32_t rs_simdadler(uint32_t, const uint8_t *, size_t);
 static const library R = { "crc32fast+simd-adler32", VER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, rs_crc32fast, rs_simdadler };

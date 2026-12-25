@@ -16,7 +16,8 @@ static size_t d_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t o
 	s = wuffs_deflate__decoder__transform_io(d, &dst, &src, wuffs_base__make_slice_u8(work, WUFFS_DEFLATE__DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE));
 	return wuffs_base__status__is_ok(&s) ? dst.meta.wi : R_FAIL;
 }
+static size_t d_once(int fmt, const uint8_t *in, size_t n, uint8_t *out, size_t outlen) { wuffs_deflate__decoder d; (void)fmt; return d_run(&d, in, n, out, outlen); }
 static uint32_t crc(uint32_t c, const uint8_t *p, size_t n) { wuffs_crc32__ieee_hasher h; if (c) return 0; wuffs_crc32__ieee_hasher__initialize(&h, sizeof h, WUFFS_VERSION, 0); return wuffs_crc32__ieee_hasher__update_u32(&h, wuffs_base__make_slice_u8((uint8_t *)p, n)); }
 static uint32_t adl(uint32_t c, const uint8_t *p, size_t n) { wuffs_adler32__hasher h; if (c != 1) return 0; wuffs_adler32__hasher__initialize(&h, sizeof h, WUFFS_VERSION, 0); return wuffs_adler32__hasher__update_u32(&h, wuffs_base__make_slice_u8((uint8_t *)p, n)); }
-static const library R = { "wuffs", "0.4", 0, 0, 1u, 0, 0, 0, d_new, d_run, free, 0, 0, crc, adl };
+static const library R = { "wuffs", "0.4", 0, 0, 1u, 0, 0, 0, d_new, d_run, free, 0, 0, crc, adl, 0, d_once };
 const library *library_get(void) { return &R; }

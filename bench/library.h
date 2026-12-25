@@ -36,6 +36,13 @@ typedef struct library {
 
 	uint32_t (*crc32)(uint32_t crc, const uint8_t *p, size_t n);
 	uint32_t (*adler32)(uint32_t adler, const uint8_t *p, size_t n);
+
+	/* One-shot, and there is no other call before or after this one (bench
+	 * -n): what the library's documentation recommends for that, such as a
+	 * function that needs no context, or a context on the stack. Without
+	 * these two, bench makes a context, uses it once, and frees it. */
+	size_t (*c_once)(int level, int fmt, const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+	size_t (*d_once)(int fmt, const uint8_t *in, size_t n, uint8_t *out, size_t outlen);
 } library;
 
 #ifdef PROGRAM

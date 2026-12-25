@@ -9,7 +9,8 @@
  *   -B BYTES         at most so many bytes of pieces per file, taken from all over it
  *   -k IN,OUT        cs, ds: the sizes of the pieces that input and room for output come in (default 65536,65536)
  *   -k IN,0          cs: every piece is a message, with a flush behind it, in one call with enough room
- *   -n               make a new context for every piece, and count that, too. Otherwise, one does all pieces
+ *   -n               every piece as if it were the only one: with a new context, or without any if the library has a way
+ *                    to do that, and with the time for that. Otherwise, one context does all pieces
  *   -L NAME=LEVEL,.. the levels to run, by the library's own name (such as isa-l=1,2). One -L per library. Default: all
  *   -S A.so:LEVEL,.. d, ds: who makes the streams. Or a folder that -w has made, for those of whole files
  *   -w DIR           only write the streams to DIR/MAKER-LEVEL/FILE.raw (.zlib, .gz), and FILE beside each
@@ -171,8 +172,10 @@ static uint64_t pass(const run *r, const piece *p, size_t n, size_t size)
 	if (sums && r->level) FOR_ALL(l->adler32(1, p[i].data, size));
 	else if (sums) FOR_ALL(l->crc32(0, p[i].data, size));
 	else if (compressing && streaming) IN_CONTEXT(l->cs_run(ctx, p[i].data, size, in_piece, out, out_cap, out_piece))
-	else if (compressing) IN_CONTEXT(l->c_run(ctx, p[i].data, size, out, out_cap))
 	else if (streaming) IN_CONTEXT(l->ds_run(ctx, p[i].packed, p[i].packed_size, in_piece, out, size, out_piece))
+	else if (compressing && new_contexts && l->c_once) FOR_ALL(l->c_once(r->level, fmt, p[i].data, size, out, out_cap));
+	else if (compressing) IN_CONTEXT(l->c_run(ctx, p[i].data, size, out, out_cap))
+	else if (new_contexts && l->d_once) FOR_ALL(l->d_once(fmt, p[i].packed, p[i].packed_size, out, size));
 	else IN_CONTEXT(l->d_run(ctx, p[i].packed, p[i].packed_size, out, size))
 	return sum;
 }
