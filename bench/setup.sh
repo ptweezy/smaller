@@ -7,7 +7,7 @@
 set -euo pipefail
 [ $# -ge 1 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 2; }
 mkdir -p "$1/corpus" "$1/libraries/src" "$1/libraries/out"; D=$(cd "$1" && pwd); shift; H=$(cd "$(dirname "$0")" && pwd); S=$D/libraries/src O=$D/libraries/out
-names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng}
+names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng slz}
 
 # name, folders, repository, commit
 sources='

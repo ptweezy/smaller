@@ -37,6 +37,7 @@ if [ -n "$levels" ]; then
 	L=(); for lib in new old libdeflate zlib zlib-ng; do L+=(-L "$lib=$levels"); done; L+=(-L libdeflate+501=1 -L isa-l=1,2,3)
 	t c-files 'compression, files of 1 MB' -m c -r 25 -T 45 "${L[@]}" -- "$data"/corpus/s1/*
 	t c-1024 'compression, pieces of 1 KB' -m c -r 25 -T 20 -s 1024 -B 65536 "${L[@]}" -- "$data"/corpus/s1/*
+	t c-new 'compression, a new compressor for each piece of 1 KB' -m c -n -r 25 -T 20 -s 1024 -B 65536 "${L[@]}" -- "$data"/corpus/s1/*
 fi
 printf '\n== All tests, each with everything in it added up\n'
 cd "$to"; python3 ../../bench/quick.py -s $(ls -tr ./*.tsv)
