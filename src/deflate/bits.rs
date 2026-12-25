@@ -177,24 +177,27 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// Words of all sizes at all positions in a byte, near both ends of the output and far from them
+    /// Words of all sizes at all positions in a byte. The first of these batches begins where the output does, and the last
+    /// one near its end. All others are far enough from both to be written right there.
     #[test]
     fn append() {
         let mut spare = [0xaa; size_of::<Window>()];
         let mut random = 1u64;
-        let (size, step) = if cfg!(miri) { (900, 5) } else { (9000, 1) };
+        let (batches, words, step) = if cfg!(miri) { (3, 50, 5) } else { (20, 100, 1) };
         for n in (0..=Tail::MOST).step_by(step) {
             for start in (0..8).step_by(step) {
-                let (mut out, mut want) = (vec![0x55; size + n as usize], Vec::new());
+                let room = size_of::<Window>() + (2 * batches - 3) * words * n as usize / 16;
+                let (mut out, mut want) = (vec![0x55; room], Vec::new());
                 let mut w = BitWriter::new(&mut out);
                 let mut add = |bits: u64, n: u64| want.extend((0..n).map(|i| (bits >> i & 1) as u8));
                 if start != 0 {
                     w.put(0x55 >> (8 - start), start);
                     add(0x55 >> (8 - start), start as u64);
                 }
-                for _ in 0..(size as u64 * 8) / (100 * n.max(6)) {
+                for batch in 0..batches {
+                    assert!(n < 2 || w.window().is_some() == (1..batches - 1).contains(&batch));
                     let mut tail = w.tail(&mut spare);
-                    for _ in 0..100 {
+                    for _ in 0..words {
                         random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
                         let word = random & !(!0 >> n);
                         tail.append(word | random >> 58, random << 16 | n);
