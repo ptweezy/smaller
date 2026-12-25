@@ -163,7 +163,7 @@ fn watch(name: &str) {
             since = if now == last { since + 1 } else { 0 };
             last = now;
             if since == 5 * patience {
-                super::check::crashed(&format!("nothing has happened for {patience} seconds in"));
+                super::check::crashed(&format!("nothing has happened for {patience} seconds"));
             }
         }
     });

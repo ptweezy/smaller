@@ -14,6 +14,7 @@ type Replay = fn(&Large, Records, &mut Output) -> (usize, End);
 
 /// All versions that this CPU can run
 fn versions() -> Vec<(&'static str, Replay)> {
+    #[allow(unused_mut)] // There may be only this one.
     let mut v: Vec<(&'static str, Replay)> = alloc::vec![("plain", plain::replay)];
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::cpu::Avx2::get().is_some() {
@@ -318,8 +319,11 @@ fn all_lengths() {
     let Some(block) = Block::flat(&mut r, &mut memory) else { return };
     let before: Vec<u8> = (0..33000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
     let literal = [1 << 6 | NO_OFFSET | 0x41 << 16, 0, offset_x(DUMMY_OFFSET as u32, 0, 0)];
-    for len in (3..=258).step_by(if cfg!(miri) { 51 } else { 1 }) {
-        for offset in (1..=70).chain([127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768]) {
+    // Miri would take 20 minutes for all of them.
+    let steps = if cfg!(miri) { [85, 7] } else { [1, 1] };
+    for len in (3..=258).step_by(steps[0]) {
+        let far = [127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768];
+        for offset in (1..=70).chain(far).step_by(steps[1]) {
             for (literals, stuck) in [(0, false), (1, false), (0, true), (1, true)] {
                 if literals != 0 && len > SHORT_MATCH {
                     continue;
@@ -350,7 +354,7 @@ fn exact_room() {
     let mut memory = Memory::new();
     let Some(block) = Block::flat(&mut r, &mut memory) else { return };
     let before: Vec<u8> = (0..70000u32).map(|i| (i.wrapping_mul(i) >> 9) as u8).collect();
-    for at in [0, 1, 1100, 40000, 70000] {
+    for at in [1100, 0, 1, 40000, 70000].into_iter().take(if cfg!(miri) { 1 } else { 5 }) {
         for len in [3, 31, 32, 33, 64, 258] {
             let mut list = Vec::new();
             for i in 0..70 {

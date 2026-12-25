@@ -1,28 +1,38 @@
-//! Looks for streams that take long: those where the newest code loses against the plain one, and those where it is slowest
-//! per byte. This measures time, so nothing else should run meanwhile:
-//! `JOBS=0 cargo test --release --test all slow::slowest -- --ignored --nocapture`
+//! Looks for what takes long: streams where the newest code loses against the plain one, or that are slowest per byte, and
+//! data that takes a level of the compressor much longer than most. And shows what each of the CPU's features gains: if fast
+//! code isn't used, no other test notices. This measures time, so nothing else should run meanwhile:
+//! `JOBS=0 cargo test --release --test all slow:: -- --ignored --nocapture --test-threads=1`
 use crate::util::check::Tester;
 use crate::util::harness::random_cases;
 use crate::util::native::Settings;
 use crate::util::random;
 use crate::util::stream::*;
-use crate::util::subject::{self, Decompressor};
+use crate::util::subject::{self, Compressor, Decompressor};
 use crate::util::{data, rng::Rng};
 use std::cell::RefCell;
+use std::hint::black_box;
 use std::time::Instant;
 use zmash::Format;
 
-/// The shortest times of several runs in nanoseconds: of the newest code and of the plain one. They take turns, so that both find
-/// the caches and the clock in the same state.
+/// The shortest of a few runs, in nanoseconds
+fn time<R>(runs: usize, mut f: impl FnMut() -> R) -> f64 {
+    let one = || {
+        let start = Instant::now();
+        black_box(f());
+        start.elapsed().as_nanos() as f64
+    };
+    std::iter::repeat_with(one).take(runs).fold(f64::MAX, f64::min)
+}
+
+/// The shortest times of several runs of the newest code and of the plain one. They take turns, so that both find the caches
+/// and the clock in the same state.
 fn times(t: &Tester, stream: &[u8], output: &mut [u8]) -> [f64; 2] {
     let mut d = Decompressor::new();
     let mut best = [f64::MAX; 2];
     for _ in 0..5 {
         for (best, variant) in best.iter_mut().zip([t.variants[0], *t.variants.last().unwrap()]) {
             subject::limit_features(variant);
-            let start = Instant::now();
-            d.decompress(Format::Raw, stream, output).unwrap();
-            *best = best.min(start.elapsed().as_nanos() as f64);
+            *best = best.min(time(1, || d.decompress(Format::Raw, stream, output).unwrap()));
         }
     }
     subject::limit_features(t.variants[0]);
@@ -91,12 +101,8 @@ fn slowest() {
         }
         let mut output = vec![0; size];
         let [new, plain] = times(t, &stream, &mut output);
-        let mut zlib = f64::MAX;
-        for _ in 0..3 {
-            let start = Instant::now();
-            t.zlib.as_mut().expect("this needs zlib").decompress(Format::Raw, &stream, &mut output);
-            zlib = zlib.min(start.elapsed().as_nanos() as f64);
-        }
+        let zlib = t.zlib.as_mut().expect("this needs zlib");
+        let zlib = time(3, || zlib.decompress(Format::Raw, &stream, &mut output));
         results.borrow_mut().push(Times { case: t.case, input: stream.len(), output: size, new, plain, zlib });
     });
     let mut results = results.into_inner();
@@ -111,4 +117,78 @@ fn slowest() {
     show("the newest code loses against the plain one:", |t| t.new / t.plain);
     show("it loses against zlib:", |t| t.new / t.zlib);
     show("it needs the most time per byte of input and output:", |t| t.new / (t.input + t.output) as f64);
+}
+
+#[test]
+#[ignore = "measures time"]
+fn slowest_to_compress() {
+    // By level: nanoseconds per byte, the same for zlib, the case, and the kind of data
+    let results = RefCell::new(vec![Vec::new(); subject::levels().count()]);
+    random_cases(10 * data::NUM_KINDS as u64, |t| {
+        let kind = t.case as usize % data::NUM_KINDS;
+        let size = t.rng.pick(&[20_000, 200_000, 1_000_000]);
+        let plain = data::make(&mut t.rng, kind, size);
+        let mut out = vec![0; subject::compress_bound(Format::Raw, size)];
+        for (level, results) in results.borrow_mut().iter_mut().enumerate() {
+            let mut c = Compressor::new(level as u32).unwrap();
+            let runs = if size < 100_000 { 20 } else { 3 };
+            let ours = time(runs, || c.compress(Format::Raw, &plain, &mut out).unwrap());
+            let set = Settings { level: level.min(9) as i32, strategy: 0, mem: 8, window_bits: 15 };
+            let zlib = t.zlib.as_ref().expect("this needs zlib");
+            let by_zlib = time(2, || zlib.compress(Format::Raw, set, &[(&plain, 0)]));
+            results.push(([ours, by_zlib].map(|ns| ns / size as f64), t.case, kind, size));
+        }
+    });
+    for (level, mut results) in results.into_inner().into_iter().enumerate() {
+        results.sort_by(|a, b| b.0[0].total_cmp(&a.0[0]));
+        let middle = results[results.len() / 2].0[0];
+        println!("level {level}: {middle:.2} ns per byte in the middle\ncase  data    size  ns per byte   zlib");
+        for ([ours, zlib], case, kind, size) in &results[..8] {
+            println!("{case:4} {kind:5} {size:7} {ours:12.2} {zlib:6.2}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "measures time"]
+fn features() {
+    random_cases(1, |t| {
+        // JSON, and noise in which some bytes are more common
+        let plain = [12, 16].map(|kind| data::make(&mut t.rng, kind, 300_000));
+        let zlib = t.zlib.as_ref().expect("this needs zlib");
+        let set = Settings { level: 6, strategy: 0, mem: 8, window_bits: 15 };
+        let streams = plain.each_ref().map(|plain| zlib.compress(Format::Raw, set, &[(plain, 0)]));
+        let mut out = vec![0; subject::compress_bound(Format::Raw, 300_000)];
+        println!(
+            "GB/s: CRC-32 of 100 and 100,000 bytes, Adler-32, two streams, the same data compressed with levels from 1 on"
+        );
+        // The CPU's clock takes a while to go up.
+        let start = Instant::now();
+        while start.elapsed().as_millis() < 200 {
+            black_box(subject::crc32(0, &plain[0]));
+        }
+        for &v in &t.variants {
+            subject::limit_features(v);
+            print!("features {v:#4x}:");
+            let show = |n: usize, ns: f64| print!(" {:5.2}", n as f64 / ns);
+            for sum in [subject::crc32, subject::adler32] {
+                for n in [100, 100_000] {
+                    let calls = 200_000 / n;
+                    show(
+                        n * calls,
+                        time(50, || (0..calls).for_each(|_| _ = black_box(sum(1, black_box(&plain[0][..n]))))),
+                    );
+                }
+            }
+            let mut d = Decompressor::new();
+            for (plain, stream) in plain.iter().zip(&streams) {
+                show(plain.len(), time(50, || d.decompress(Format::Raw, stream, &mut out).unwrap()));
+            }
+            for level in subject::levels().skip(1) {
+                let mut c = Compressor::new(level).unwrap();
+                plain.iter().for_each(|p| show(p.len(), time(20, || c.compress(Format::Raw, p, &mut out).unwrap())));
+            }
+            println!();
+        }
+    });
 }

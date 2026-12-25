@@ -50,9 +50,9 @@ const IN_STEP: u32 = 32;
 /// If a lane goes on for so many steps without meeting the next one, this counts as a failure, and again after every batch.
 const LATE: u32 = 200;
 const FAILURES_MAX: u32 = 2;
-/// Less input than this isn't worth it, in bits. If the lanes don't have their memory yet, it has to be more, because the first
-/// use of new memory takes time.
-const INPUT_MIN: u64 = 16384;
+/// Less input than this isn't worth it, in bits. If the lanes don't have their memory yet and this could be the only use of it, it
+/// has to be more, because new memory takes time.
+const INPUT_MIN: u64 = 8192;
 const INPUT_MIN_NEW: u64 = 65536;
 const OUTPUT_MIN: usize = 1024;
 /// Neither are blocks of less bits. After two of them, the next one starts without lanes. They take over if it turns out to be
@@ -344,12 +344,23 @@ pub(super) struct Parallel<'a> {
     last: [u64; 2],
     /// So much of a small output has been copied for the replay.
     copied: usize,
+    /// This is the first stream.
+    is_first: bool,
 }
 
 impl Parallel<'_> {
-    pub(super) fn new(lanes: &mut Option<Box<Lanes>>) -> Parallel<'_> {
+    pub(super) fn new(lanes: &mut Option<Box<Lanes>>, is_first: bool) -> Parallel<'_> {
         // the blocks of zlib and many others
-        Parallel { lanes, symbols: 16384, stuck: 150, pause: 0, next_pause: 0, last: [u64::MAX; 2], copied: 0 }
+        Parallel {
+            lanes,
+            symbols: 16384,
+            stuck: 150,
+            pause: 0,
+            next_pause: 0,
+            last: [u64::MAX; 2],
+            copied: 0,
+            is_first,
+        }
     }
 
     /// The bits that the next block will probably have at most
@@ -382,7 +393,7 @@ impl Parallel<'_> {
                 result = prof!(single, single::decode(t.view(), s, out));
             }
             out.max = max;
-            let min = if self.lanes.is_some() { INPUT_MIN } else { INPUT_MIN_NEW };
+            let min = if self.lanes.is_none() && self.is_first { INPUT_MIN_NEW } else { INPUT_MIN };
             if result == Err(NoSpace) && enough(s, out, min) && self.in_lanes(cpu, t, is_last, s, out) {
                 result = Ok(());
             }
@@ -724,7 +735,7 @@ mod tests {
                 let max = WINDOW_SIZE + room;
                 let mut out = alloc::vec![7; max];
                 let mut o = Output { data: &mut out, at: WINDOW_SIZE, max };
-                let mut parallel = Parallel::new(&mut lanes);
+                let mut parallel = Parallel::new(&mut lanes, true);
                 let mut result = Err(NoSpace);
                 if way == Way::AfterShortOnes {
                     parallel.last = [0; 2];

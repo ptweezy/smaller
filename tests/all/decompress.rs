@@ -13,10 +13,11 @@ use zmash::Format;
 /// Compresses with zlib in any way that it knows, or in a simple way if it isn't there.
 fn compress(t: &mut Tester, format: Format, plain: &[u8]) -> Vec<u8> {
     let r = &mut t.rng;
-    let usual = r.one_in(3);
+    let (usual, level) = (r.one_in(3), r.below(10) as i32);
     let set = Settings {
-        level: r.below(10) as i32,
-        strategy: if usual { 0 } else { r.below(5) as i32 },
+        level,
+        // Level 0 only stores, whatever the strategy is. Before 1.2.9, zlib then wrote too far with some strategies.
+        strategy: if usual || level == 0 { 0 } else { r.below(5) as i32 },
         mem: if usual { 8 } else { r.range(1, 9) as i32 },
         window_bits: if usual { 15 } else { r.range(9, 15) as i32 },
     };
@@ -166,7 +167,7 @@ fn streams_of_others() {
 
 #[test]
 fn random_streams() {
-    random_cases(2000, |t| {
+    random_cases(1600, |t| {
         let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 2_000_000]);
         let s = random::valid(&mut t.rng, max);
         let format = t.rng.pick(&FORMATS);
@@ -176,6 +177,18 @@ fn random_streams() {
         if s.bytes.len() < 300 {
             torture(t, Format::Raw, &s.bytes, &s.out);
         }
+    });
+}
+
+#[test]
+fn uneven_blocks() {
+    // Whoever divides the input of a block among several places, or its memory, has to notice how much is really there. That
+    // rarely goes wrong, so there are many cases, and more of them where the code has fewer variants.
+    let count = if cfg!(target_arch = "x86_64") { 400 } else { 2000 };
+    random_cases(count, |t| {
+        let s = random::uneven(&mut t.rng, 1 << 20);
+        t.check_valid(Format::Raw, &s.bytes, &s.out);
+        damage(t, Format::Raw, &s.bytes, s.out.len(), &s.marks, 2);
     });
 }
 

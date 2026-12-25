@@ -115,7 +115,8 @@ fn other(symbol: u16) -> u32 {
 /// The entry of any symbol, without what [`uses`] adds
 #[inline(always)]
 pub(super) fn entry(symbol: u16) -> u32 {
-    if symbol < EOB as u16 { LITERAL | (symbol as u32) << 16 } else { other(symbol) }
+    // Literals come first among the codes of one length, and the CPU couldn't guess where they end.
+    core::hint::select_unpredictable(symbol < EOB as u16, LITERAL | (symbol as u32) << 16, other(symbol))
 }
 
 /// How SIMD code gets an offset from an input in which it ends after `total` bits, and before that has `extra` bits: with
@@ -417,7 +418,7 @@ impl View<'_> {
 }
 
 /// Entries with two symbols, and with them [`Tables`], pay off for blocks of at least so many bytes.
-pub(super) const LARGE: usize = 2048;
+pub(super) const LARGE: usize = 1024;
 /// The most index bits for smaller ones
 const SMALL_BITS: usize = 11;
 
@@ -450,8 +451,10 @@ fn shape(codes: &Codes, pairs: bool) -> (usize, u32) {
                 left - (code.count(n) << (16 - n))
             })
         };
-        // Four entries are looked up at once then, which only pays off if they nearly always are what it expects.
-        if literals(common) * (next >> 2) >> 14 >= NEARLY_ALL {
+        // Four entries are looked up at once then, which only pays off if they nearly always are what it expects. If they have two
+        // literals, one after the other is fast, too, and so are lanes.
+        let least = if two { (1 << 16) / 20 * 19 } else { NEARLY_ALL };
+        if literals(common) * (next >> 2) >> 14 >= least {
             let num = 1 + two as u32;
             flat = num * common as u32 | num << 6 | NO_OFFSET;
         }

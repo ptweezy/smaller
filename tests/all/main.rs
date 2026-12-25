@@ -16,6 +16,7 @@ mod files;
 #[cfg(not(miri))]
 mod flushes;
 mod interface;
+mod itself;
 mod plain;
 #[cfg(not(miri))]
 mod seeds;

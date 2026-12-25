@@ -26,6 +26,8 @@ fn fuzz(t: &mut Tester, data: &[u8]) {
             random::invalid(r, mistake, max)
         }
         4 => random::fake_ends(r, 2),
+        // Some of the code only runs if there is much to do.
+        5 => random::uneven(r, 100_000),
         _ => random::valid(r, max),
     };
     for _ in 0..r.skewed(5) {

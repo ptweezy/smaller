@@ -59,6 +59,7 @@ mod map {
             let size = size.next_multiple_of(page());
             let whole_size = size + 2 * page();
             assert!([unit, at.start, at.end].iter().all(|n| n.is_multiple_of(page())) && at.end <= size);
+            assert!(at.len().is_multiple_of(unit.max(1)), "the last one doesn't fit");
             // SAFETY: the system chooses where the memory lies, and everything else stays inside of that.
             unsafe {
                 let whole = mmap(std::ptr::null_mut(), whole_size, NONE, PRIVATE | ANONYMOUS, -1, 0);
@@ -111,8 +112,9 @@ impl Guarded {
 
 /// A buffer that can be used for many sizes
 pub struct Buffer {
-    memory: Guarded,
-    now: std::ops::Range<usize>,
+    pub memory: Guarded,
+    /// Where the bytes lie that the last call of [`at`](Self::at) returned
+    pub now: std::ops::Range<usize>,
     canary: std::ops::Range<usize>,
 }
 

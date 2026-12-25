@@ -293,7 +293,9 @@ fn describe() {
         let [from, to] = [&CURRENT.places[0], &CURRENT.places[1]].map(place);
         eprintln!("with the CPU features {variant:#x} of {:#x}, input {from}, output {to}", subject::features());
     }
-    let folder = option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    // Cargo's folder, unless the tests were built on another computer
+    let folder = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from).filter(|p| p.is_dir());
+    let folder = folder.unwrap_or_else(std::env::temp_dir);
     let path = folder.join(format!("{}-{seed}-{case}.{format}", name.replace("::", "-")));
     match std::fs::write(&path, stream) {
         Ok(()) => eprintln!(

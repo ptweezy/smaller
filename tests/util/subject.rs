@@ -1,6 +1,5 @@
 //! What is tested: this crate, or, if the environment variable LIBRARY names one, a shared library with the same C
 //! interface (`capi/`, or the old version in C).
-use super::harness::small;
 use super::native::Library;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
@@ -91,6 +90,11 @@ pub fn is_crate() -> bool {
     foreign().is_none()
 }
 
+/// Whether [`features`] also says what [`limit_features`] has left. The C version doesn't.
+pub fn shows_limits() -> bool {
+    foreign().is_none_or(|f| matches!(f.limit, Some(Limit::Function(_))))
+}
+
 /// The CPU's features. Bit 0 has no meaning.
 pub fn features() -> u32 {
     match foreign() {
@@ -136,8 +140,8 @@ pub fn variants() -> Vec<u32> {
     if foreign().is_none() {
         sets.extend(more.map(|f| f & all));
     }
-    if small() {
-        sets = vec![0]; // Miri can't find out what the CPU has.
+    if cfg!(miri) {
+        sets = vec![0]; // It can't find out what the CPU has.
     }
     let mut distinct = Vec::new();
     for f in sets {

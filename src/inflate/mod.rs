@@ -83,8 +83,8 @@ pub struct Decompressed {
 
 /// Decompresses any number of buffers.
 ///
-/// It gets its memory when it first needs it, and keeps it for the next buffers, so a new one costs nothing. That is about 20 KB,
-/// and for blocks of more than a few KB up to 250 KB more. Without those, it works, too, just not as fast.
+/// It gets its memory when it first needs it, and keeps it for the next buffers, so a new one costs nothing. That is 16 KB, and
+/// for larger blocks up to 260 KB more, or 430 KB on 64-bit ARM. Without those, it works, too, just not as fast.
 #[derive(Default)]
 pub struct Decompressor {
     memory: Memory,
@@ -96,7 +96,7 @@ pub struct Decompressor {
 #[derive(Default)]
 struct Memory {
     small: Option<Box<Small>>,
-    /// For blocks of more than a few KB
+    /// For blocks of more than about 1 KB
     large: Option<Box<Large>>,
     lanes: Option<Box<Lanes>>,
     /// See [`Once::get`](crate::mem::Once::get).
@@ -165,8 +165,9 @@ impl Decompressor {
     fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
         let max = out.len();
         let is_tiny = input.len() <= TINY && (max <= TINY || max > SMALL_OUTPUT);
+        let is_first = !replace(&mut self.used, true);
         let (mut a, mut b);
-        let (tail, small): (&mut [u8], &mut [u8]) = if !replace(&mut self.used, true) && is_tiny {
+        let (tail, small): (&mut [u8], &mut [u8]) = if is_first && is_tiny {
             (a, b) = ([0; TINY + TAIL_PAD], [0; TINY + single::ROOM]);
             (&mut a, &mut b)
         } else {
@@ -177,7 +178,7 @@ impl Decompressor {
         s.enter_tail();
         let is_small = max <= SMALL_OUTPUT;
         let mut o = Output { data: if is_small { &mut *small } else { &mut *out }, at: 0, max };
-        blocks(&mut self.memory, &mut s, &mut o)?;
+        blocks(&mut self.memory, is_first, &mut s, &mut o)?;
         let at = o.at;
         if is_small {
             out[..at].copy_from_slice(&small[..at]);
@@ -226,9 +227,9 @@ fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
 }
 
 /// Decodes all blocks.
-fn blocks(memory: &mut Memory, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+fn blocks(memory: &mut Memory, is_first: bool, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
     let Memory { small, large, lanes, static_tables } = memory;
-    let mut parallel = Parallel::new(lanes);
+    let mut parallel = Parallel::new(lanes, is_first);
     loop {
         s.prepare_header();
         if s.pos + 3 > s.end {

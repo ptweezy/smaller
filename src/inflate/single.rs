@@ -492,17 +492,29 @@ fn fast_loop(cpu: impl Cpu, t: Dynamic, s: &mut Input, out: &mut Output) -> Stop
                 e = after_literal;
                 continue;
             }
-            let (o, d, after_match) = if EARLY { early } else { look_up_match() };
+            let (mut o, mut d, mut after_match) = if EARLY { early } else { look_up_match() };
             let (literals, min) = if literals == 3 { (0, MIN_MATCH) } else { (literals, 0) };
-            let len = (e >> 24) as usize + min + cpu.extra(buf, e) as usize;
+            let mut len = (e >> 24) as usize + min + cpu.extra(buf, e) as usize;
+            let (mut c, mut used) = (c, e);
+            if unlikely(e & LONG != 0) {
+                // Some extra bits of the length weren't in the index.
+                let missing = e >> 16 & 7;
+                len =
+                    (e >> 24) as usize + min + ((cpu.low_bits(buf >> LITLEN_BITS, missing) as usize) << (e >> 19 & 7));
+                used = LITLEN_BITS as u32 + missing;
+                c = buf >> used;
+                o = t.offset[c as u8 as usize];
+                d = c >> (o & 63);
+                after_match = look_up(d);
+            }
             let offset = ((o >> 16) + cpu.extra(c, o)) as usize;
             let to = at + literals;
             let from = to.wrapping_sub(offset); // too large if the offset is
-            let ok = (e | o) & LONG == 0 && from <= limit + 7;
+            let ok = o & LONG == 0 && from <= limit + 7;
             if unlikely(!ok || !cpu.copy(out, at, literals, offset, len)) {
                 break 'rounds Stop::Rare;
             }
-            left = left.wrapping_sub(e).wrapping_sub(o);
+            left = left.wrapping_sub(used).wrapping_sub(o);
             at = to + len;
             buf = d;
             e = after_match;

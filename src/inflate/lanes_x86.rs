@@ -8,6 +8,7 @@ pub(super) use crate::cpu::Avx2 as Cpu;
 use core::arch::asm;
 use core::hint::black_box;
 use core::mem::offset_of;
+use core::ptr::{from_mut, from_ref};
 
 /// The position of lane k (address * 8 + bit) goes into register p. That of the last lane is rdi, so it isn't needed any more then.
 macro_rules! enter {
@@ -66,7 +67,9 @@ macro_rules! lanes {
                 assert!(align_of::<Large>() >= 64 && offset_of!(Large, litlen) == 0);
                 assert!(offset_of!(State, pos) == 0);
             }
-            let mut stuck = -((n * 4) as isize);
+            // Everything has 64 bits, also where pointers have 32: the upper halves of these registers would be undefined otherwise.
+            let mut stuck = -((n * 4) as i64);
+            let end = from_mut(&mut store.lanes).expose_provenance() + 4 * ((LANES - 1) * PARTS * STRIDE + n);
             // SAFETY: it reads the input and writes records where the caller allows it, because `StepBits` has no larger number than
             // `STEP_MAX`. At the end, it reads the last of these records. An index of `litlen` has 12 bits and one of `step_bits` 13,
             // so they can't leave the tables. rbx, rbp and rsp get their old values back, and the other registers that it changes
@@ -113,10 +116,10 @@ macro_rules! lanes {
                     "mov rsp, [rsp + 16]",
                     "pop rbp",
                     "pop rbx",
-                    inout("rsi") core::ptr::from_ref(t).cast::<u8>().wrapping_add(3) => _,
+                    inout("rsi") from_ref(t).expose_provenance() as u64 + 3 => _,
                     inout("rdx") stuck,
-                    inout("rdi") lanes => _,
-                    inout("rax") core::ptr::from_mut(&mut store.lanes).cast::<u32>().wrapping_add((LANES - 1) * PARTS * STRIDE + n) => _,
+                    inout("rdi") from_mut(lanes).expose_provenance() as u64 => _,
+                    inout("rax") end as u64 => _,
                     inout("rcx") input => _,
                     out("r8") _, out("r9") _, out("r10") _, out("r11") _,
                     out("r12") _, out("r13") _, out("r14") _, out("r15") _,

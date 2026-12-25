@@ -16,6 +16,8 @@ enum Choice {
     Repeat,
     /// Those with the longest codes and the most extra bits, and a few others
     Longest,
+    /// One or two that take as little input as possible
+    Shortest,
 }
 
 /// Writes symbols of a block
@@ -35,24 +37,32 @@ pub struct Filler<'a> {
 
 impl<'a> Filler<'a> {
     pub fn new(r: &mut Rng, c: &'a Codes) -> Filler<'a> {
-        let choice = match r.below(11) {
+        let choice = match r.below(12) {
             0..4 => Choice::Fitting,
             4..6 => Choice::Any,
             6..8 => Choice::MatchEvery(r.pick(&[1, 1, 2, 3, 10, 100, 1000])),
             8..10 => Choice::Repeat,
-            _ => Choice::Longest,
+            10 => Choice::Longest,
+            _ => Choice::Shortest,
         };
+        Filler::with(r, c, choice)
+    }
+
+    fn with(r: &mut Rng, c: &'a Codes, choice: Choice) -> Filler<'a> {
         let fitting = matches!(choice, Choice::Fitting);
         let mut literals: Vec<usize> = c.litlen.symbols().filter(|&s| s < EOB).collect();
         let mut lengths: Vec<usize> = c.litlen.symbols().filter(|&s| s > EOB && s < 286).collect();
         let mut offsets: Vec<usize> = c.offset.symbols().filter(|&s| s < 30).collect();
-        if matches!(choice, Choice::Longest) {
-            literals.sort_by_key(|&s| !c.litlen.len[s]);
-            literals.truncate(r.range(0, 3));
-            lengths.sort_by_key(|&s| !(c.litlen.len[s] + LENGTHS[s - 257].1));
-            lengths.truncate(2);
-            offsets.sort_by_key(|&s| !(c.offset.len[s] + OFFSETS[s].1));
-            offsets.truncate(2);
+        if matches!(choice, Choice::Longest | Choice::Shortest) {
+            let longest = matches!(choice, Choice::Longest);
+            let order = |bits: u8| if longest { !bits } else { bits };
+            literals.sort_by_key(|&s| order(c.litlen.len[s]));
+            lengths.sort_by_key(|&s| order(c.litlen.len[s] + LENGTHS[s - 257].1));
+            offsets.sort_by_key(|&s| order(c.offset.len[s] + OFFSETS[s].1));
+            let num = if longest { 2 } else { 1 };
+            literals.truncate(r.range(0, num + 1));
+            lengths.truncate(num);
+            offsets.truncate(num);
         }
         Filler {
             c,
@@ -196,6 +206,33 @@ pub fn large_block(r: &mut Rng, size: usize) -> Stream {
     s.header(r, &c);
     fill(r, &mut s, &c, size, size);
     s.end(&c);
+    s.finish();
+    s
+}
+
+/// A valid stream with large blocks that have very short codes for a few symbols. In some of their parts there is nothing
+/// else, so the same amount of input holds many more symbols there than these codes let expect.
+pub fn uneven(r: &mut Rng, max_out: usize) -> Stream {
+    let mut s = Stream::new();
+    for last in [false, true] {
+        let c = loop {
+            let c = Codes::random(r);
+            if c.litlen.symbols().any(|s| s != EOB && c.litlen.len[s] <= 2) {
+                break c;
+            }
+        };
+        s.begin(last, 2);
+        s.header(r, &c);
+        for _ in 0..r.range(1, 8) {
+            let mut f = if r.one_in(2) { Filler::with(r, &c, Choice::Shortest) } else { Filler::new(r, &c) };
+            let (end, mut done) = (s.pos() + (1 << r.range(10, 17)), usize::MAX);
+            while s.pos() < end && s.out.len() != done {
+                done = s.out.len();
+                f.fill(r, &mut s, 100, max_out);
+            }
+        }
+        s.end(&c);
+    }
     s.finish();
     s
 }
