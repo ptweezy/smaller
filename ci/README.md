@@ -2,6 +2,10 @@
 
 Everything here runs on GitHub's machines, and most of it also on your own.
 
+**A part of this is still a plan.** What works today: `test.yml`, `benchmark.yml` (compares the speed of two versions, see
+[bench/README.md](../bench/README.md)), and `ci/package.sh` with `ci/test-package.sh`, for packages that only have the static
+library, except for testing those for MSVC.
+
 ## Workflows
 
 | | When | What |

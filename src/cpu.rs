@@ -258,6 +258,9 @@ mod found {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
     static FEATURES: AtomicU32 = AtomicU32::new(0);
+    // Unit tests run in several threads, and each one has a limit of its own.
+    #[cfg(test)]
+    std::thread_local!(static LIMIT: core::cell::Cell<u32> = const { core::cell::Cell::new(!0) });
 
     #[cold]
     #[inline(never)]
@@ -271,12 +274,18 @@ mod found {
     #[inline(always)]
     pub fn cpu_features() -> u32 {
         let f = FEATURES.load(Relaxed);
-        if f != 0 { f } else { detect_now() }
+        let f = if f != 0 { f } else { detect_now() };
+        #[cfg(test)]
+        let f = f & LIMIT.get() | ALWAYS | READY;
+        f
     }
 
     /// Pretends that the CPU only has those of its features that are also in `mask` (0 = plain code, !0 = everything).
     /// Features that the crate was compiled for can't be taken away.
     pub fn limit_cpu_features(mask: u32) {
+        #[cfg(test)]
+        LIMIT.set(mask);
+        #[cfg(not(test))]
         FEATURES.store((detect() & mask) | ALWAYS | READY, Relaxed);
     }
 }

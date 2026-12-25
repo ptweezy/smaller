@@ -48,15 +48,17 @@ def main():
            # The processes of a test add their numbers to one of a few files.
            "LLVM_PROFILE_FILE": str(FOLDER / "profiles/%8m.profraw")}
     cargo = ["cargo", *([f"+{a.toolchain}"] if a.toolchain else []), "test", "-q", "--release", "--ignore-rust-version"]
-    text = run([*cargo, "--test", "all", "--no-run", "--message-format=json"], env, stdout=subprocess.PIPE)
-    program = re.findall(r'"executable":"([^"]*/all-[^"]+)"', text)[0]
-    print(run([program, *arguments], env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).strip().splitlines()[-1])
+    text = run([*cargo, "--lib", "--test", "all", "--no-run", "--message-format=json"], env, stdout=subprocess.PIPE)
+    programs = re.findall(r'"executable":"([^"]+)"', text)  # the unit tests, and those in tests/
+    for program in programs:
+        print(run([program, *arguments], env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).strip().splitlines()[-1])
     run([profdata, "merge", "-sparse", *(FOLDER / "profiles").glob("*.profraw"), "-o", FOLDER / "all.profdata"])
-    text = run([cov, "export", program, f"-instr-profile={FOLDER / 'all.profdata'}"], stdout=subprocess.PIPE)
+    objects = [programs[0], *(f"-object={program}" for program in programs[1:])]
+    text = run([cov, "export", *objects, f"-instr-profile={FOLDER / 'all.profdata'}"], stdout=subprocess.PIPE)
 
     for file in sorted(json.loads(text)["data"][0]["files"], key=lambda f: f["filename"]):
         path = HERE / file["filename"]
-        if not path.is_relative_to(HERE / "src"):
+        if not path.is_relative_to(HERE / "src") or path.name == "tests.rs":
             continue
         regions, lines = file["summary"]["regions"], file["summary"]["lines"]
         print(f"\n{path.relative_to(HERE)}: {lines['percent']:.1f} % of the lines, {regions['percent']:.1f} % of the regions")

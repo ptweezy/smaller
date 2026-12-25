@@ -387,7 +387,7 @@ mod tests {
             seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
             (seed >> 40) % n
         };
-        for round in 0..3000 {
+        for round in 0..if cfg!(miri) { 14 } else { 3000 } {
             let mut counts = [0u32; 288];
             let (used, bits) = (next(289) as usize, next(22) + 1);
             let steep = next(4);

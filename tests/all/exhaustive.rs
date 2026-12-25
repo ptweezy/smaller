@@ -1,10 +1,16 @@
 //! Tests that go through all cases of something: copies, the edges of the window, stored blocks, headers
-use crate::util::check::Tester;
+use crate::util::check::{FORMATS, Tester};
 use crate::util::harness::all_cases;
-use crate::util::random::{self, Filler, block, literals, start};
+use crate::util::random::{self, Filler, all_symbols, block, literals, start};
+use crate::util::rng::Rng;
 use crate::util::stream::*;
 use zmash::DecompressError::{BadData, NoSpace, Truncated};
 use zmash::Format;
+
+/// Up to so many bytes of output go through a buffer of the decoder's own (`SMALL_OUTPUT` in src/inflate/mod.rs), and so do
+/// the last bytes of the input (`TAIL_MAX` in src/inflate/input.rs).
+const OWN_OUTPUT: usize = 2048;
+const OWN_INPUT: usize = 1024;
 
 /// Small offsets, and the first and the last one of every symbol
 fn offsets() -> Vec<usize> {
@@ -45,15 +51,16 @@ fn copies() {
 
 #[test]
 fn copies_at_the_end() {
-    // The output ends at every distance behind a copy, and everywhere in it.
+    // The output ends at every distance behind a copy, and everywhere in it. A small one goes through a buffer of the
+    // decoder's own, and a large one right into the caller's.
     let offsets: Vec<usize> = offsets().into_iter().filter(|&o| o < 600).collect();
-    all_cases(offsets.len() as u64, |t| {
-        let offset = offsets[t.case as usize];
+    all_cases(2 * offsets.len() as u64, |t| {
+        let (offset, more) = (offsets[t.case as usize / 2], t.case as usize % 2 * OWN_OUTPUT);
         let lens = (3..=40)
             .chain([47, 48, 49, 63, 64, 65, 66, 95, 96, 97, 127, 128, 129, 130, 191, 192, 193, 255, 256, 257, 258]);
         for len in lens {
             let r = &mut t.rng;
-            let before = offset + r.skewed(100);
+            let before = more + offset + r.skewed(100);
             let behind = if r.one_in(8) { r.below(500) } else { r.below(70) };
             let (mut s, c) = start(r, before);
             s.matched(&c, Match::new(len, offset));
@@ -66,6 +73,45 @@ fn copies_at_the_end() {
                     t.check_error(Format::Raw, &s.bytes, room, NoSpace);
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn around_own_buffers() {
+    // Streams with exactly so many bytes of output or of input that a buffer of the decoder's own is just large enough for
+    // them, and a few more or fewer
+    all_cases(40 * 17, |t| {
+        let (near, r) = (t.case as usize % 17, &mut t.rng);
+        let (size, c) = (OWN_OUTPUT - 8 + near, all_symbols(r));
+        let mut s = Stream::new();
+        s.begin(true, if c.fixed { 1 } else { 2 });
+        if !c.fixed {
+            s.header(r, &c);
+        }
+        Filler::new(r, &c).fill(r, &mut s, size, size);
+        let missing = size - s.out.len();
+        literals(r, &mut s, &c, missing);
+        s.end(&c);
+        t.check_stream(&mut s);
+
+        // A stored block in front makes up for what is missing. That changes a bit what comes behind it, so it takes several
+        // steps.
+        let (size, format) = (OWN_INPUT - 8 + near, t.rng.pick(&FORMATS));
+        let (seed, max) = (t.rng.next64(), t.rng.range(300, 6000));
+        let mut before = 0;
+        for _ in 0..20 {
+            let r = &mut Rng::new(seed);
+            let (mut s, c) = start(r, before);
+            Filler::new(r, &c).fill(r, &mut s, 600, max);
+            s.end(&c);
+            s.finish();
+            let stream = wrap(format, &s.bytes, &s.out);
+            if stream.len() == size {
+                t.check_valid(format, &stream, &s.out);
+                break;
+            }
+            before = (before + size).saturating_sub(stream.len());
         }
     });
 }

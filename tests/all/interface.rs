@@ -93,10 +93,11 @@ fn usual() {
 /// The bound is the largest size that is possible, and not just a safe guess: level 0 makes exactly that.
 #[test]
 fn bound() {
-    let mut c = Compressor::new(0).unwrap();
+    let mut c = subject::Compressor::new(0).unwrap();
     for n in [0, 1, 65534, 65535, 65536, 2 * 65535, 2 * 65535 + 1].into_iter().take(if small() { 2 } else { 7 }) {
         for format in FORMATS {
-            assert_eq!(c.compress_to_vec(format, &vec![0; n]).len(), zmash::compress_bound(format, n), "{n} bytes");
+            let mut out = vec![0; subject::compress_bound(format, n) + 100];
+            assert_eq!(c.compress(format, &vec![0; n], &mut out), Some(out.len() - 100), "{n} bytes");
         }
     }
 }

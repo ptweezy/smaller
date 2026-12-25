@@ -16,6 +16,6 @@ for target in "$@"; do
 	[ "$target" = "$here" ] || fast="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
 	MIRIFLAGS="${MIRIFLAGS:-} $fast" \
 		RUSTFLAGS="${FEATURES:+-Ctarget-feature=$FEATURES}" CARGO_TARGET_DIR=target/miri${FEATURES:+-features} \
-		cargo +nightly miri test -q --test all --target "$target" -- --nocapture ${ONLY:+"$ONLY"} || failed=1
+		cargo +nightly miri test -q --lib --test all --target "$target" -- --nocapture ${ONLY:+"$ONLY"} || failed=1
 done
 exit $failed

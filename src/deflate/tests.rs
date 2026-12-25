@@ -1,9 +1,21 @@
 //! Random inputs with random matches, cut into random blocks. `SEEDS=100000 cargo test deflate` runs more of them.
+//!
+//! Miri is about a thousand times slower, so it gets less work.
 use super::block::{Matches, STORED_MAX, Scratch, Stream};
 use super::*;
 use crate::Decompressor;
+use crate::cpu::limit_cpu_features;
 use crate::mem::zeroed;
 use std::format;
+
+/// Runs `f` with all that the CPU can do, and as if it were the simplest one of its kind.
+fn simd_and_plain(mut f: impl FnMut()) {
+    for features in [!0, 0] {
+        limit_cpu_features(features);
+        f();
+    }
+    limit_cpu_features(!0);
+}
 
 struct Random(u64);
 
@@ -92,33 +104,39 @@ fn check(packed: &[u8], content: &[u8], what: &str) {
 
 #[test]
 fn random_matches() {
-    let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
+    let seeds = std::env::var("SEEDS").map_or(if cfg!(miri) { 3 } else { 300 }, |s| s.parse().unwrap());
     let mut scratch = zeroed::<Scratch>().unwrap();
-    for seed in 1..=seeds {
-        let case = random_case(seed);
-        if case.input.is_empty() {
-            continue;
+    simd_and_plain(|| {
+        for seed in 1..=seeds {
+            let case = random_case(seed);
+            if case.input.is_empty() {
+                continue;
+            }
+            let bound = compress_bound(Format::Raw, case.input.len());
+            let mut out = vec![0xa5; bound + 100];
+            let size =
+                case.encode(&mut scratch, &mut out[..bound]).unwrap_or_else(|_| panic!("seed {seed}: over the limit"));
+            assert!(out[bound..].iter().all(|&b| b == 0xa5));
+            check(&out[..size], &case.input, &format!("seed {seed}"));
+            // The size doesn't depend on the room, and one byte less is an error.
+            let mut tight = vec![0; size];
+            assert_eq!(case.encode(&mut scratch, &mut tight), Ok(size), "seed {seed}");
+            assert!(tight == out[..size], "seed {seed}");
+            for less in [1, 2, 9, size / 2, size] {
+                let less = case.encode(&mut scratch, &mut tight[..size.saturating_sub(less)]);
+                assert_eq!(less, Err(NoSpace), "seed {seed}");
+            }
         }
-        let bound = compress_bound(Format::Raw, case.input.len());
-        let mut out = vec![0xa5; bound + 100];
-        let size =
-            case.encode(&mut scratch, &mut out[..bound]).unwrap_or_else(|_| panic!("seed {seed}: over the limit"));
-        assert!(out[bound..].iter().all(|&b| b == 0xa5));
-        check(&out[..size], &case.input, &format!("seed {seed}"));
-        // The size doesn't depend on the room, and one byte less is an error.
-        let mut tight = vec![0; size];
-        assert_eq!(case.encode(&mut scratch, &mut tight), Ok(size), "seed {seed}");
-        assert!(tight == out[..size], "seed {seed}");
-        for less in [1, 2, 9, size / 2, size] {
-            assert_eq!(case.encode(&mut scratch, &mut tight[..size.saturating_sub(less)]), Err(NoSpace), "seed {seed}");
-        }
-    }
+    });
 }
 
 /// The matches that take the most room in the list of tokens, with as many literals between them as fit in there, and
 /// some more
 #[test]
 fn full_lists() {
+    if cfg!(miri) {
+        return;
+    }
     let mut scratch = zeroed::<Scratch>().unwrap();
     for literals in [0, 1, 7, 8, 9, 31, 32, 33, 61, 62, 63, 64, 65, 200] {
         for len in [34, 35, 257, 258, 259, 260, 261, 515, 516, 517, 518, 519, 775, 1000] {
@@ -131,8 +149,10 @@ fn full_lists() {
             }
             let case = Case { blocks: vec![(input.len(), matches)], input, best: false };
             let mut out = vec![0; compress_bound(Format::Raw, case.input.len())];
-            let size = case.encode(&mut scratch, &mut out).unwrap();
-            check(&out[..size], &case.input, &format!("{literals} literals, matches of {len}"));
+            simd_and_plain(|| {
+                let size = case.encode(&mut scratch, &mut out).unwrap();
+                check(&out[..size], &case.input, &format!("{literals} literals, matches of {len}"));
+            });
         }
     }
 }
@@ -141,7 +161,8 @@ fn full_lists() {
 #[test]
 fn never_larger_than_stored() {
     let (mut r, mut scratch) = (Random(77), zeroed::<Scratch>().unwrap());
-    for size in [1, 2, 100, STORED_MAX - 1, STORED_MAX, STORED_MAX + 1, 200_000] {
+    let sizes = [1, 2, 100, STORED_MAX - 1, STORED_MAX, STORED_MAX + 1, 200_000];
+    for &size in &sizes[..if cfg!(miri) { 3 } else { 7 }] {
         for block in [1, 7, 100, 5000, 40_000, 65_535, 65_536, 200_000] {
             for range in [256, 250, 200] {
                 let input: Vec<u8> =
@@ -166,7 +187,7 @@ fn all_small_sizes() {
         b"the quick brown fox jumps over the lazy dog and the other quick fox jumps over the brown dog; ".repeat(4);
     let mut out = [0; 400];
     for data in [&noise[..], &words[..300], &[0; 300], &b"abc".repeat(100)] {
-        for len in 0..=300 {
+        for len in (0..=300).step_by(if cfg!(miri) { 100 } else { 1 }) {
             for level in MIN_LEVEL..=MAX_LEVEL {
                 let mut c = Compressor::new(level).unwrap();
                 for format in [Format::Raw, Format::Zlib, Format::Gzip] {

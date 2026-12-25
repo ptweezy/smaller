@@ -77,7 +77,8 @@ def in_assembly(line, start):
 
 def candidates(path):
     """All mistakes that this knows for a file: (start, end, new text)"""
-    text = re.split(r"^#\[cfg\(test\)\]\s*mod", path.read_text(), flags=re.M)[0]
+    # Without the tests at the end of a file. "mod tests;" at its start only says where they are.
+    text = re.split(r"^#\[cfg\(test\)\]\s*mod \w+ \{", path.read_text(), flags=re.M)[0]
     code = mask(text)
     found = []
     for m in re.finditer(r'^\s*"(?:%s|mov\w*|lea|push|pop|j\w+)\b[^\n]*' % "|".join(ASSEMBLY), text, re.M):

@@ -4,7 +4,6 @@
 extern crate std;
 use super::{adler32, crc32};
 use crate::cpu::{cpu_features, limit_cpu_features};
-use std::sync::Mutex;
 use std::vec::Vec;
 
 /// CRC-32 one byte at a time. The table has the definition's eight steps for each byte.
@@ -67,13 +66,9 @@ impl Rng {
     }
 }
 
-/// The CPU features are global, so tests that change them take turns.
-static TURN: Mutex<()> = Mutex::new(());
-
 /// Runs `f` with each set of CPU features that can choose other code: all of them, all but one, and then always one
 /// less, the best first.
 fn each_variant(mut f: impl FnMut(u32)) {
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     limit_cpu_features(!0);
     let all = cpu_features() & !1;
     let mut masks: Vec<u32> = (1..32).filter(|b| all >> b & 1 != 0).map(|b| all & !(1 << b)).collect();

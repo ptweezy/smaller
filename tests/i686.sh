@@ -31,4 +31,4 @@ _start:	xorl	%ebp, %ebp
 END
 export CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=cc
 flags="'-Crelocation-model=static','-Clink-args=-no-pie','-Clink-args=-nostartfiles','-Clink-arg=$lib/start.o','-Lnative=$lib'"
-ZLIB=none cargo test --release --test all --target i686-unknown-linux-gnu --config "build.rustflags=[$flags]" "$@"
+ZLIB=none cargo test --release --lib --test all --target i686-unknown-linux-gnu --config "build.rustflags=[$flags]" "$@"

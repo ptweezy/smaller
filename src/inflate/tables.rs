@@ -608,7 +608,9 @@ mod tests {
         let mut t: Box<Tables> = zeroed().unwrap();
         let mut scratch: Box<Scratch> = zeroed().unwrap();
         let mut fixed: Box<StaticTables> = zeroed().unwrap();
-        for round in 0..150 {
+        // Miri is about a thousand times slower.
+        let (rounds, step) = if cfg!(miri) { (6, 101) } else { (150, 1) };
+        for round in 0..rounds {
             let (used, longest) = (2 + r.below([4, 40, 285][round % 3]), 9 + r.below(7));
             let mut litlen = r.code(286, used, longest);
             let used = 2 + r.below(29);
@@ -630,7 +632,7 @@ mod tests {
             for input_left in [0, PAIRS_INPUT] {
                 t.build(&mut scratch, input_left);
                 t.build_for_lanes();
-                for low in 0..1 << 13 {
+                for low in (0..1 << 13).step_by(step) {
                     let b = r.next() << 13 | low;
                     check(t.view(), &litlen, &offset, b);
                     let e = t.litlen[b as usize & ((1 << t.litlen_bits) - 1)];
@@ -656,7 +658,7 @@ mod tests {
                 _ => 8,
             })
             .collect();
-        for low in 0..1 << 14 {
+        for low in (0..1 << 14).step_by(step) {
             check(view, &sorted(&litlen), &sorted(&[5; 32]), r.next() << 14 | low);
         }
     }

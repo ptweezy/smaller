@@ -117,8 +117,9 @@ fn small() {
 
 #[test]
 fn every_alignment() {
-    all_cases(301, |t| {
-        let n = t.case as usize;
+    // Every size up to 300, and as many that are too large for the buffers of the decoder's own
+    all_cases(602, |t| {
+        let n = t.case as usize / 2 + t.case as usize % 2 * 2048;
         let plain = data::any(&mut t.rng, n);
         let format = t.rng.pick(&FORMATS);
         let stream = compress(t, format, &plain);
