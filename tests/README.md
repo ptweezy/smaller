@@ -64,9 +64,10 @@ On Apple's CPUs, the compiler may use everything that an M1 has, so there is onl
 `cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer: the
 compressor's output doesn't depend on the CPU.
 
-`tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. It takes several minutes
-for each. `tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
+`tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. With 4 cores, it takes about
+12 minutes for x86-64, where the code for simple CPUs and the code for AVX2 run one after the other, and 3 for each of the
+others. `tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
 
-Miri knows neither assembly nor most of AVX-512. Valgrind finds decisions that depend on memory without a value there, too:
-`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q --error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test
---release --test all -- --skip small_stack --skip big::`
+Miri knows neither assembly nor all of AVX-512, so of the code for that, only the loads run in it. Valgrind finds decisions
+that depend on memory without a value there, too: `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q
+--error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test --release --test all -- --skip small_stack --skip big::`

@@ -154,3 +154,34 @@ mod windows {
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) use windows::*;
+
+/// CRC-32 with AVX-512 has instructions that Miri doesn't know. So this is what shows there that these loads read nothing
+/// outside of the slice.
+#[cfg(all(test, target_arch = "x86_64", target_feature = "sse2"))]
+mod tests {
+    use super::*;
+    use crate::cpu::Avx512;
+    use core::array::from_fn;
+
+    simd_fn! {
+        Avx512 = "avx512f,avx512bw,avx512vl";
+        fn load(s: &[u8], at: isize) -> ([u8; 64], [u8; 16]) {
+            let (mut long, mut short) = ([0; 64], [0; 16]);
+            store512(&mut long, window512(s, at));
+            store128(&mut short, window128(s, at));
+            (long, short)
+        }
+    }
+
+    #[test]
+    fn windows() {
+        let Some(cpu) = Avx512::get() else { return };
+        for len in [0, 1, 15, 16, 17, 63, 64, 65, 100] {
+            let s: Box<[u8]> = (1..=len).collect();
+            for at in -70..=len as isize + 6 {
+                let byte = |i: usize| s.get((at + i as isize) as usize).copied().unwrap_or(0);
+                assert_eq!(load(cpu, &s, at), (from_fn(byte), from_fn(byte)), "{len} {at}");
+            }
+        }
+    }
+}

@@ -1,21 +1,65 @@
 #!/usr/bin/env bash
 # miri.sh [TARGET...] - runs the small tests in Miri, which finds undefined behaviour and can stand in for other computers:
 # this one, a big-endian one and a 32-bit one by default. It needs nightly Rust with the components miri and rust-src.
+# Miri only uses one core, so each test gets a process of its own, and JOBS=4 of them run at a time (default: one per core).
+# One that takes more than MINUTES=10 has failed. It should do less work in Miri: see small() in tests/util/harness.rs.
 # Another way to choose tests: ONLY=plain::copies miri.sh s390x-unknown-linux-gnu
-# FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt runs the code for these CPU features, as far as Miri knows their instructions.
+# In Miri, a program can't ask what the CPU can do. So for x86-64, there is a round for each kind of code that has loads and
+# stores of its own. FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt is a single round with these CPU features.
 set -u
 cd "$(dirname "$0")/.."
-here=$(uname -m)-unknown-linux-gnu
+here=$(rustc -vV | sed -n 's/^host: //p')
 [ $# -gt 0 ] || set -- "$here" s390x-unknown-linux-gnu i686-unknown-linux-gnu
-failed=0
+avx2=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt,+pclmulqdq,+sse4.1,+vpclmulqdq
+avx512=$avx2,+avx512f,+avx512bw,+avx512dq,+avx512vl,+avx512vbmi,+avx512vbmi2,+avx512vnni
+flags=${MIRIFLAGS:-} count=0 failed=0
+export CARGO_PROFILE_TEST_OPT_LEVEL=0 # Miri has no optimizations, and complains if it should.
+export target MIRIFLAGS MINUTES=${MINUTES:-10} RUSTFLAGS CARGO_TARGET_DIR
+command -v timeout >/dev/null || { timeout() { shift; "$@"; }; export -f timeout; } # Macs don't have it.
+
+one() { # the name of a test, and the program that it is in
+	local out more r=0 start=$SECONDS name=$1; shift
+	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
+	if [ $r = 0 ] && grep -q "^test result: ok. 1 passed" <<<"$out"; then
+		more=$(grep "^fingerprints" <<<"$out")
+		printf '%s\n' "ok $((SECONDS - start)) s  $name${more:+, $more}"
+		return
+	fi
+	[ $r != 124 ] || out+=$'\n'"It takes more than $MINUTES minutes."
+	printf '%s\n' "FAILED $name" "$out"
+	return 1
+}
+export -f one
+
+round() { # the CPU features, and what the names of the tests contain
+	local program list tests=
+	RUSTFLAGS=${1:+-Ctarget-feature=$1} CARGO_TARGET_DIR=target/miri${1:+-features}
+	echo "== $target ${1//+/}"
+	for program in --lib "--test all"; do
+		list=$(cargo +nightly miri test -q --target "$target" $program -- --list ${ONLY:+"$ONLY"}) || { failed=1; return; }
+		tests+=$(sed -n "/${2:-.}/s/: test\$/ $program/p" <<<"$list")$'\n'
+	done
+	tests=$(grep . <<<"$tests") || return
+	count=$((count + $(wc -l <<<"$tests")))
+	xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -L 1 bash -c 'one "$@"' one <<<"$tests" || failed=1
+}
+
 for target in "$@"; do
-	echo "== $target ${FEATURES:-}"
-	# The other computers are there to compare results. What the code may do with memory is the same everywhere, and
-	# without checking that, Miri is faster.
-	fast=
-	[ "$target" = "$here" ] || fast="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
-	MIRIFLAGS="${MIRIFLAGS:-} $fast" \
-		RUSTFLAGS="${FEATURES:+-Ctarget-feature=$FEATURES}" CARGO_TARGET_DIR=target/miri${FEATURES:+-features} \
-		cargo +nightly miri test -q --lib --test all --target "$target" -- --nocapture ${ONLY:+"$ONLY"} || failed=1
+	case $target in
+	"$here" | x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
+	# These are there to compare results. They have no unsafe code of their own, and Miri is faster without checking what
+	# the code may do with memory.
+	*) MIRIFLAGS="$flags -Zmiri-disable-stacked-borrows -Zmiri-disable-validation" ;;
+	esac
+	case ${FEATURES-all}:$target in
+	all:x86_64-*)
+		round ""
+		round "$avx2"
+		round "$avx512" mem::tests # Miri doesn't know all instructions of the checksums that need this.
+		;;
+	all:*) round "" ;;
+	*) round "$FEATURES" ;;
+	esac
 done
-exit $failed
+echo "$count tests"
+[ $count != 0 ] && [ $failed = 0 ]

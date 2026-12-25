@@ -1,11 +1,12 @@
 //! A bit of everything, small enough for Miri: that finds undefined behaviour, and it runs the code for other kinds of
 //! CPUs, also big-endian ones. See tests/miri.sh.
 use crate::util::check::FORMATS;
+use crate::util::flushes::{Cuts, check_flushes, compress};
 use crate::util::harness::{all_cases, small};
 use crate::util::memory::{Buffer, Place};
 use crate::util::random::{self, MISTAKES, literals, start};
 use crate::util::rng::Rng;
-use crate::util::stream::{Match, wrap};
+use crate::util::stream::{Match, Stream, wrap};
 use crate::util::subject;
 use crate::util::{data, reference};
 use zmash::DecompressError::{BadData, NoSpace, Truncated};
@@ -112,6 +113,28 @@ fn compression() {
             t.check_valid(format, &output.now()[..size], &plain);
             assert_eq!(c.compress(format, &plain, output.at(Place::End, size - 1)), None);
         }
+    });
+}
+
+/// Compression in pieces, with flushes between them and behind a preset dictionary
+#[test]
+fn pieces() {
+    all_cases(2 * subject::levels().count() as u64, |t| {
+        let format = t.rng.pick(&FORMATS);
+        let Some(mut c) = subject::StreamCompressor::new((t.case / 2) as u32, format) else { return };
+        let (plain, dictionary) = (data::any(&mut t.rng, 1000), data::any(&mut t.rng, 300));
+        let cuts = Cuts { input: 400, output: 300, flush: 3 };
+        let packed = compress(&mut c, &mut t.rng, cuts, &plain);
+        t.check(format, &packed.bytes, plain.len());
+        check_flushes(t, format, &plain, &packed, "pieces");
+
+        c.reset(Format::Raw, Some(&dictionary));
+        let plain = [&dictionary[100..], &plain[..200]].concat();
+        // For a decoder, the dictionary is in a stored block in front of the stream.
+        let mut whole = Stream::new();
+        whole.stored(false, 0, &dictionary);
+        whole.bytes.extend(compress(&mut c, &mut t.rng, cuts, &plain).bytes);
+        t.check_valid(Format::Raw, &whole.bytes, &[dictionary, plain].concat());
     });
 }
 

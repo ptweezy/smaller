@@ -191,15 +191,17 @@ fn splits() {
 #[test]
 fn plain_code() {
     let mut rng = Rng::new(7);
-    let lens = if cfg!(miri) { 200 } else { 2000 };
-    let data = rng.bytes(70000);
-    for n in (0..=lens).chain([5503, 5504, 5505, 11008, 11009, 70000]) {
+    let short = if cfg!(miri) { 100 } else { 2000 };
+    let long = &[5503, 5505, 5504, 11008, 11009, 70000][..if cfg!(miri) { 2 } else { 6 }];
+    let longest = long[long.len() - 1];
+    let data = rng.bytes(longest);
+    for n in (0..=short).chain(long.iter().copied()) {
         let d = &data[..n];
         let (c, a) = (rng.next() as u32, rng.adler());
         assert_eq!(!super::plain::crc(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
         assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
     }
-    let ones = std::vec![0xff; 70000];
+    let ones = std::vec![0xff; longest];
     assert_eq!(super::plain::adler(0xfff0_fff0, &ones), judge_adler(0xfff0_fff0, &ones));
 }
 
@@ -218,7 +220,7 @@ fn edges() {
     });
 }
 
-/// 64 KiB that can be read between two areas that can't, from the system, as Miri doesn't know masked loads
+/// 64 KiB that can be read between two areas that can't, from the system, as Miri doesn't know all of AVX-512
 #[cfg(all(not(miri), target_pointer_width = "64", any(target_os = "linux", target_vendor = "apple")))]
 #[allow(unsafe_code)]
 mod guarded {

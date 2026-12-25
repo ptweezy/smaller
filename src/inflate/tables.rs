@@ -719,8 +719,9 @@ mod tests {
                 _ => 8,
             })
             .collect();
+        let (litlen, offset) = (sorted(&litlen), sorted(&[5; 32]));
         for low in (0..1 << 14).step_by(step) {
-            check(View::Static, &sorted(&litlen), &sorted(&[5; 32]), r.next() << 14 | low);
+            check(View::Static, &litlen, &offset, r.next() << 14 | low);
         }
     }
 }
