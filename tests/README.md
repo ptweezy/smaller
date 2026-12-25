@@ -19,7 +19,7 @@ agree. zlib comes from the system (`libz.so.1`), at run time.
 | `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
 | `all/plain.rs` | a bit of everything for Miri |
 | `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams that take long |
-| `capi.c`, `capi.sh` | the C interface, used from C |
+| `capi.c`, `capi.sh`, `capi.bat` (Windows) | the C interface, used from C |
 | `portable.c` | random data and streams with a simple decoder in C, for systems without Rust, or without an operating system |
 | `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
 | `util/harness.rs` | runs the cases in several processes |

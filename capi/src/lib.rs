@@ -11,12 +11,14 @@ use core::ptr;
 use zmash_rs::{Compressor, DecompressError, Decompressor, Format};
 
 #[cfg_attr(unix, link(name = "c"))]
-#[cfg_attr(all(windows, target_env = "msvc"), link(name = "msvcrt"))]
+// "static", so that they aren't declared as functions of a DLL, which doesn't suit programs with the static C runtime (/MT)
+#[cfg_attr(all(windows, target_env = "msvc"), link(name = "msvcrt", kind = "static", modifiers = "-bundle"))]
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
     fn abort() -> !;
     #[cfg(debug_assertions)]
+    #[cfg_attr(all(windows, target_env = "msvc"), link_name = "_write")]
     fn write(file: c_int, p: *const c_void, n: usize) -> isize;
 }
 

@@ -29,11 +29,16 @@ jobs:
       - run: cargo clippy -p zmash-capi -- -D warnings
       - run: cargo test
       - run: cargo test --release
+      # The C library has its own way to find out what the CPU can do.
+      - run: cargo test --release --no-default-features --features libc
       - run: cargo build --release -p zmash-capi
       - run: bench/size.sh
         shell: bash
       - run: tests/capi.sh
         if: runner.os != 'Windows'
+      - run: tests\capi.bat x64
+        if: runner.os == 'Windows'
+        shell: cmd
 
   # CPUs that GitHub has no machines of, and kernels, where SIMD registers are forbidden. "check" compiles without linking, so no
   # other tools are needed.

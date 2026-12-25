@@ -48,7 +48,8 @@ ZMASH_API zmash_compressor *zmash_compressor_new(int level);
 ZMASH_API void zmash_compressor_free(zmash_compressor *c);
 
 /* Returns the compressed size, or 0 if it would be more than out_size. That
- * can't happen if out_size is at least zmash_compress_bound(format, in_size). */
+ * can't happen if out_size is at least zmash_compress_bound(format, in_size).
+ * 'in' and 'out' must not overlap. */
 ZMASH_API size_t zmash_compress(zmash_compressor *c, zmash_format format,
 				const void *in, size_t in_size, void *out, size_t out_size);
 ZMASH_API size_t zmash_compress_bound(zmash_format format, size_t in_size);
@@ -65,6 +66,7 @@ ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
 
 /*
  * Decompresses one stream (for gzip: one member) from the start of 'in'.
+ * 'in' and 'out' must not overlap.
  *
  * in_used and out_used may be NULL. On success they are set to the number of
  * bytes read, which can be less than in_size, and written. After an error, the
