@@ -19,6 +19,7 @@ linkxx() { local n=$1; shift; $CXX $F -fvisibility=hidden $LD -o "$O/$n.$SO" "$@
 cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
 z() { local n=$1 inc=$2 lib=$3; shift 3; link "$n" -DRNAME="\"$n\"" "$@" -I"$inc" "$AD/ad_zlib.c" "$lib"; }
 
+b_zmash() { link zmash -std=gnu11 -Wall -I"$HERE/../include" "$AD/ad_zmash.c" "$HERE"/../src/*.c; }
 b_libdeflate() { cm ld "$SRC/libdeflate" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate -I"$SRC/libdeflate" "$AD/ad_libdeflate.c" "$B/ld/libdeflate.a"; }
 b_libdeflate488() { cm ld488 "$SRC/libdeflate488" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate488 -DRNAME='"libdeflate+488"' -I"$SRC/libdeflate488" "$AD/ad_libdeflate.c" "$B/ld488/libdeflate.a"; }
 b_libdeflate501() { cm ld501 "$SRC/libdeflate501" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate501 -DRNAME='"libdeflate+501"' -I"$SRC/libdeflate501" "$AD/ad_libdeflate.c" "$B/ld501/libdeflate.a"; }
@@ -49,7 +50,7 @@ b_go() { [ "$OS" = Linux ] && command -v go >/dev/null || return 1; mkdir -p "$B
 b_apple() { [ "$OS" = Darwin ] || return 1; link apple "$AD/ad_apple.c" -lcompression; }
 b_applezlib() { [ "$OS" = Darwin ] || return 1; link apple-zlib -DRNAME='"apple-zlib"' "$AD/ad_zlib.c" -lz; }
 
-ALL="zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib"
+ALL="zmash zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib"
 [ $# -gt 0 ] && ALL="$*"
 for n in $ALL; do
 	{ if b_$n >"$B/$n.out" 2>&1; then echo "ok   $TAG $n"; else echo "FAIL $TAG $n: $(grep -h -m1 -i -E 'error|not found|undefined' "$B/$n.out" "$B/$n.log" "$B/isal.log" 2>/dev/null | head -1 | cut -c1-200)"; fi; } &

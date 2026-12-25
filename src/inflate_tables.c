@@ -191,17 +191,19 @@ u32 zmash_litlen_entry(unsigned sym, unsigned n, u32 bits, unsigned avail)
 	if (sym < 256)
 		return 63 | 1u << 6 | ENTRY_NO_OFFSET | sym << 10 | ENTRY_TOTAL(n);
 	if (sym == EOB)
-		return 63 | ENTRY_NO_OFFSET | ENTRY_TOTAL(n);
+		return ENTRY_EOB(n);
 	if (sym > 285)
 		return ENTRY_INVALID;
 
 	unsigned x = length_extra[sym - 257], len = length_base[sym - 257];
-	u32 kind = ENTRY_XLEN | x << 10;
+	u32 e = (n + x) * (1 + ENTRY_TOTAL(1));
 	if (n + x <= avail) {
 		len += bits >> n & ((1u << x) - 1);
-		kind = 0;
+		x = 0;
 	}
-	return (n + x) * (1 + ENTRY_TOTAL(1)) | kind | len << 18;
+	if (x || len + MIN_MATCH > SHORT_MATCH)
+		return e | ENTRY_SPECIAL | x << 10 | len << 18;
+	return e | (len + MIN_MATCH) << 18;
 }
 
 u64 zmash_offset_info(unsigned sym, unsigned n)
@@ -217,15 +219,19 @@ static void build_offset(struct tables *t, const u16 *count)
 
 	/* Codes that are too long, invalid or missing */
 	for (unsigned i = 0; i < 1u << OFFSET_BITS; i++) {
-		t->offset_bits[i] = ENTRY_TOTAL(63);
+		t->offset_bits[i] = OFFSET_BITS_LONG;
 		t->offset_info[i] = 0;
+		t->offset_sym[i] = 0;
 	}
 	for (unsigned n = 1; n <= OFFSET_BITS; n++) {
 		for (unsigned k = count[n]; k; k--, sym++) {
 			if (*sym < 30) {
 				u64 info = zmash_offset_info(*sym, n);
-				u32 bits = ENTRY_TOTAL(n + offset_extra[*sym]);
+				u8 bits = (u8)(n + offset_extra[*sym]);
+				unsigned x = offset_extra[*sym];
+				t->offset_shape[*sym] = bits | x << 8 | (*sym < 4 ? *sym : 2u | (*sym & 1)) << 30;
 				for (u32 i = code; i < 1u << OFFSET_BITS; i += 1u << n) {
+					t->offset_sym[i] = (u8)*sym;
 					t->offset_bits[i] = bits;
 					t->offset_info[i] = info;
 				}
@@ -233,13 +239,11 @@ static void build_offset(struct tables *t, const u16 *count)
 			code = next_reversed(code, n);
 		}
 	}
-	/* The dummies for entries without an offset (bit 8) and for long litlen codes (bit 9) */
-	for (unsigned i = 0; i < 4; i++) {
-		t->offset_bits[OFFSET_DUMMY + i] = 0;
-		t->offset_info[OFFSET_DUMMY + i] = 0;
-		t->offset_bits[OFFSET_DUMMY * 3 + i] = ENTRY_TOTAL(63);
-		t->offset_info[OFFSET_DUMMY * 3 + i] = 0;
-	}
+	/* What entries without an offset find there (bit 8), and entries for long litlen codes (also bit 9) */
+	memset(t->offset_bits + OFFSET_DUMMY, 0, 3 << OFFSET_BITS);
+	memset(t->offset_bits + OFFSET_DUMMY * 3, OFFSET_BITS_LONG, 4);
+	memset(t->offset_info + OFFSET_DUMMY, 0, 4 * sizeof(u64));
+	memset(t->offset_info + OFFSET_DUMMY * 3, 0, 4 * sizeof(u64));
 }
 
 /*
@@ -334,9 +338,12 @@ static void build_litlen(struct tables *t, const u16 *count, unsigned bits)
 			}
 			for (unsigned m = 0; m < num_resolved[left]; m++) {
 				unsigned s = resolved[left][m].sym, n2 = resolved[left][m].n;
-				for (u32 v = 0; v < 1u << (left - n2); v++)
-					second[resolved[left][m].code | v << n2] =
-						(n + left) | 1u << 6 | (length_base[s] + v) << 18 | ENTRY_TOTAL(left);
+				for (u32 v = 0; v < 1u << (left - n2); v++) {
+					u32 len = length_base[s] + v + MIN_MATCH;
+					if (len <= SHORT_MATCH)
+						second[resolved[left][m].code | v << n2] =
+							(n + left) | 1u << 6 | len << 18 | ENTRY_TOTAL(left);
+				}
 			}
 		}
 		u32 i = code[n];
@@ -350,6 +357,25 @@ static void build_litlen(struct tables *t, const u16 *count, unsigned bits)
 	t->litlen_bits = bits;
 }
 
+/* The expected number of bits per symbol, times 1024, if every code of n bits comes up once in 2^n symbols */
+static u32 expected_bits(const struct tables *t, unsigned num_litlen, unsigned num_offset)
+{
+	const u8 *l = t->lens, *o = t->lens + num_litlen;
+	u32 bits = 0, matches = 0, offset_bits = 0;	/* times 2^15 */
+
+	for (unsigned i = 0; i < num_litlen; i++) {
+		u32 share = (1u << 15 >> l[i]) & (l[i] ? ~0u : 0);
+		bits += share * l[i];
+		if (i > EOB) {
+			bits += share * length_extra[i - 257];
+			matches += share;
+		}
+	}
+	for (unsigned i = 0; i < MIN(num_offset, 30); i++)
+		offset_bits += ((1u << 15 >> o[i]) & (o[i] ? ~0u : 0)) * (o[i] + offset_extra[i]);
+	return (bits >> 5) + (u32)((u64)matches * offset_bits >> 20);
+}
+
 bool zmash_build_tables(struct tables *t, unsigned num_litlen, unsigned num_offset, unsigned litlen_bits)
 {
 	u16 count[MAX_CODELEN + 1];
@@ -360,5 +386,6 @@ bool zmash_build_tables(struct tables *t, unsigned num_litlen, unsigned num_offs
 	if (!sort_code(&t->lc, t->lens, num_litlen, count))
 		return false;
 	build_litlen(t, count, litlen_bits);
+	t->symbol_bits = expected_bits(t, num_litlen, num_offset);
 	return true;
 }

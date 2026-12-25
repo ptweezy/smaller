@@ -5,22 +5,28 @@
  * symbols: literal, literal + literal, length, or literal + length.
  *
  *	Bit 5-0:	bits up to the offset code; 62 or 63 if none follows
- *	Bit 7-6:	number of literals; 3 = a length whose extra bits didn't fit in
- *			the index: bits 25-18 hold its base - 3, bits 17-10 the number of
- *			extra bits, which are the last ones before the offset code
- *	Bit 8:		ENTRY_NO_OFFSET. Without any literal, this is the end of the block.
+ *	Bit 7-6:	number of literals, or 3 = ENTRY_SPECIAL (see below)
+ *	Bit 8:		ENTRY_NO_OFFSET
  *	Bit 9:		ENTRY_LONG: the code is longer than the index, or invalid
- *	Bit 25-10:	the literals, or literal and length - 3
+ *	Bit 25-10:	the literals, or literal and length
  *	Bit 31-26:	bits used, including the length's extra bits
  *
- * offset tables, indexed by the next 8 bits plus bits 9-8 of the litlen entry, so
+ * ENTRY_SPECIAL is the end of the block if ENTRY_NO_OFFSET is set, and otherwise a
+ * length over SHORT_MATCH, or one whose extra bits didn't fit in the index: then bits
+ * 25-18 hold the length - 3 without the bits that are missing, and bits 17-10 the
+ * number of those. They are the last ones before the offset code.
+ *
+ * The offset tables are indexed by the next 8 bits plus bits 9-8 of the litlen entry, so
  * that an entry without an offset picks a harmless dummy without a branch:
  *
- *  offset_bits:  bit 31-26 = bits used by code and extra bits. For long and invalid
- *		  codes all ones, so that adding a litlen entry carries out of bit 31.
- *  offset_info:  bit 5-0 = bits used by code and extra bits, bit 13-8 = by the code,
+ *  offset_bits:  bits used by code and extra bits, or OFFSET_BITS_LONG
+ *  offset_info:  bit 5-0 = the same, bit 13-8 = bits used by the code,
  *		  bit 31-16 = base, bit 63-48 = mask for the extra bits;
  *		  0 for long and invalid codes
+ *  offset_sym:	  the symbol (only for bits 9-8 = 0)
+ *
+ * And by symbol, offset_shape: bit 4-0 = bits used, bit 12-8 = number of extra bits,
+ * bit 31-30 = the two bits in front of them, which make them the offset - 1.
  */
 #ifndef INFLATE_TABLES_H
 #define INFLATE_TABLES_H
@@ -30,9 +36,12 @@
 #define OFFSET_BITS	8
 #define ENTRY_NO_OFFSET	0x100u
 #define ENTRY_LONG	0x200u
-#define ENTRY_XLEN	0xC0u		/* bits 7-6 */
+#define ENTRY_SPECIAL	0xC0u
+#define SHORT_MATCH	32
 #define ENTRY_TOTAL(n)	((u32)(n) << 26)
-#define ENTRY_INVALID	(62 | ENTRY_NO_OFFSET | ENTRY_LONG | ENTRY_TOTAL(1))
+#define ENTRY_INVALID	(62 | ENTRY_SPECIAL | ENTRY_NO_OFFSET | ENTRY_LONG | ENTRY_TOTAL(1))
+#define ENTRY_EOB(n)	(63 | ENTRY_SPECIAL | ENTRY_NO_OFFSET | ENTRY_TOTAL(n))
+#define OFFSET_BITS_LONG 0x80
 #define OFFSET_DUMMY	0x100		/* index of the dummy entries */
 
 /* Codes longer than the table's index are decoded from the canonical code itself. */
@@ -44,10 +53,13 @@ struct canonical {
 
 struct tables {
 	u32 litlen[1 << LITLEN_BITS_MAX] ALIGNED(64);
-	u32 offset_bits[4 << OFFSET_BITS] ALIGNED(64);
+	u8 offset_bits[4 << OFFSET_BITS] ALIGNED(64);
+	u8 offset_sym[1 << OFFSET_BITS] ALIGNED(64);
+	u32 offset_shape[NUM_OFFSET] ALIGNED(64);
 	u64 offset_info[4 << OFFSET_BITS];
 	struct canonical lc, oc;
 	unsigned litlen_bits;		/* index bits of 'litlen' */
+	u32 symbol_bits;		/* expected bits per symbol * 1024, if the code fits the data */
 	u32 second[1 << LITLEN_BITS_MAX];	/* scratch */
 	u8 lens[NUM_LITLEN + NUM_OFFSET + 8];
 	u32 pre[1 << MAX_PRE_CODELEN];

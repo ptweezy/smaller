@@ -1,6 +1,6 @@
 /*
  * The fast loop for one position at a time. Included once per CPU type, with
- * FAST_NAME, FAST_TARGET and optionally FAST_AVX2 defined.
+ * FAST_NAME, FAST_TARGET and FAST_COPY defined.
  *
  * It runs while at least FAST_IN_MARGIN readable input bytes and
  * FAST_OUT_MARGIN writable output bytes are left, and returns the output position.
@@ -40,16 +40,16 @@ static FAST_TARGET NOINLINE u8 *FAST_NAME(const struct tables *t, const u8 *in, 
 	do {
 		REFILL();
 		if (e & ENTRY_NO_OFFSET) {
-			if (unlikely(!(e & 0xC0)))
+			if (unlikely((e & ENTRY_SPECIAL) == ENTRY_SPECIAL))
 				goto rare;
 			LITERALS();
 			if (e & ENTRY_NO_OFFSET) {
-				if (unlikely(!(e & 0xC0)))
+				if (unlikely((e & ENTRY_SPECIAL) == ENTRY_SPECIAL))
 					goto rare;
 				LITERALS();
 				REFILL();
 				if (e & ENTRY_NO_OFFSET) {
-					if (unlikely(!(e & 0xC0)))
+					if (unlikely((e & ENTRY_SPECIAL) == ENTRY_SPECIAL))
 						goto rare;
 					LITERALS();
 					continue;
@@ -62,10 +62,10 @@ static FAST_TARGET NOINLINE u8 *FAST_NAME(const struct tables *t, const u8 *in, 
 		if (unlikely(!o))
 			goto rare;
 		u32 literals = e >> 6 & 3;
-		u32 len = MIN_MATCH + (e >> 18 & 0xff);
+		u32 len = e >> 18 & 0xff;
 		if (unlikely(literals == 3)) {
 			u32 x = e >> 10 & 0xff;
-			len += (u32)(buf >> ((e & 63) - x)) & ((1u << x) - 1);
+			len += MIN_MATCH + ((u32)(buf >> ((e & 63) - x)) & ((1u << x) - 1));
 			literals = 0;
 		}
 		store16(out, (u16)(e >> 10));
@@ -83,7 +83,7 @@ static FAST_TARGET NOINLINE u8 *FAST_NAME(const struct tables *t, const u8 *in, 
 	goto done;
 rare:
 	*why = FAST_RARE;
-	if ((e & (ENTRY_NO_OFFSET | ENTRY_LONG | 0xC0)) == ENTRY_NO_OFFSET) {
+	if ((e & (ENTRY_NO_OFFSET | ENTRY_LONG | ENTRY_SPECIAL)) == (ENTRY_NO_OFFSET | ENTRY_SPECIAL)) {
 		*why = FAST_EOB;
 		left -= e >> 26;
 	}
