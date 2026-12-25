@@ -1,0 +1,19 @@
+# The fuzzers. run.sh builds and runs them.
+[workspace]
+
+[package]
+name = "zmash-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+zmash = { path = ".." }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true

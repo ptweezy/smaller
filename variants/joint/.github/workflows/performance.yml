@@ -1,0 +1,9 @@
+# This one is still being written. GitHub only starts a workflow by hand if the main branch has a file with its name.
+name: Performance
+on: workflow_dispatch
+permissions: {}
+jobs:
+  nothing:
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "This workflow is still being written."

@@ -1,0 +1,71 @@
+# Runs a shell command on GitHub's machines: a benchmark, or a test on a CPU that isn't at hand. For example:
+#   gh workflow run run.yml --ref BRANCH -f machines='["ubuntu-24.04-arm", "macos-15"]' -f command='cargo test --release'
+name: Run a command
+run-name: ${{ inputs.title || inputs.command }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      machines:
+        description: JSON list of runner labels
+        default: '["ubuntu-24.04"]'
+        required: true
+      command:
+        description: Command (bash)
+        required: true
+      bench:
+        description: Prepare a benchmark first, with test data and the other libraries in ~/bench-data
+        type: boolean
+        default: false
+      title:
+        description: Name of the run
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(inputs.machines) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install 1.100 --profile minimal -c clippy -c rustfmt && rustup default 1.100
+      - name: Machine
+        run: bench/machine.sh
+      - name: Test data and other libraries (from the cache)
+        if: inputs.bench
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+      - name: Test data and other libraries
+        if: inputs.bench && steps.cache.outputs.cache-hit != 'true'
+        run: bench/setup.sh ~/bench-data
+      # Other branches can only use what a run on the main branch has saved.
+      - name: Save them for the next runs
+        if: inputs.bench && steps.cache.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Command
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: |
+          printf '=== %s ===\n' 'output begins'
+          r=0; bash -eo pipefail -c "$COMMAND" 2>&1 || r=$?
+          printf '=== %s ===\n' "output ends, exit code $r"; exit $r

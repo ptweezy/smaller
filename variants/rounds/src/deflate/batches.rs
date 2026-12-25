@@ -1,0 +1,164 @@
+//! What the fast match finders have around their passes. They get the input in batches of about 16 KB, with a window around
+//! each, and the encoder gets the matches of each batch.
+use super::NoSpace;
+use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
+use crate::common::*;
+
+/// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
+pub(super) type Window = [u8; (1 << 16) + 192];
+/// So many bytes of a window are in use at most: nothing that gets added to a place may make it too large for 16 bits.
+pub(super) const REACH: usize = (1 << 16) - (2 << 10);
+/// Then there are zeros, if the input doesn't go on. The passes don't look at what is behind these. Since they are the ones that a
+/// segment can have behind it, its last window needs no copy.
+const _: () = assert!(size_of::<Window>() - REACH == PADDING);
+/// No batch starts earlier in the stream. So the passes can always compare this many bytes in front of a place.
+pub(super) const FRONT: usize = HISTORY - WINDOW_SIZE;
+
+/// Room for the matches of a batch. The lists are a bit longer, because 8 matches are written at once.
+pub(super) const MATCHES: usize = 8 << 10;
+
+/// Where a batch starts, and what is around it. All places are in the window.
+pub(super) struct Batch<'a> {
+    /// It has [`HISTORY`] bytes in front of the batch, or else all that there are.
+    pub(super) window: &'a Window,
+    /// The position of the window in the stream
+    pub(super) base: usize,
+    pub(super) from: usize,
+    /// The end of the segment, or of the window. Matches end here at the latest.
+    pub(super) limit: usize,
+}
+
+zeroable! {
+    /// The matches of a batch, with places in the window. The first entry stands for what is in front of the batch: it ends at 0
+    /// and has the offset of the last match, so that there always is one.
+    pub(super) struct Found {
+        /// How many there are, and so the number of the last one
+        pub(super) count: usize,
+        pub(super) start: [u32; MATCHES + 16],
+        pub(super) end: [u32; MATCHES + 16],
+        pub(super) offset: [u32; MATCHES + 16],
+    }
+}
+zeroable! {
+    /// Memory for [`compress`]
+    pub(super) struct Space {
+        found: Found,
+        /// A copy of the end of the input
+        copy: Window,
+        /// Behind this, there are only zeros in the copy.
+        used: usize,
+    }
+}
+
+/// Compresses a segment in batches.
+///
+/// `passes` goes through one batch of up to 16 KB, and returns where it ends. It puts its matches into the list, in their
+/// order. None may start in front of the batch. If the last one goes on behind it, then the next batch starts there.
+#[inline(never)]
+pub(super) fn compress(
+    stream: &mut Stream,
+    space: &mut Space,
+    passes: &mut dyn FnMut(&Batch, &mut Found) -> usize,
+) -> Result<(), NoSpace> {
+    let Segment { input, from, .. } = stream.segment;
+    let Space { found, copy, used } = space;
+    let mut copied = input.len() + 1; // where the part of the input in `copy` starts
+    let mut at = from.max(FRONT).min(input.len());
+    if from == 0 {
+        found.offset[0] = 1;
+    }
+    loop {
+        let Segment { input, padded, base: before, .. } = stream.segment;
+        let (mut start, last) = (at, found.offset[0]);
+        found.count = 0;
+        if input.len() - at < 8 {
+            at = input.len(); // The passes would look up more behind the end than in front of it.
+        } else {
+            // The last match may have been cut at the end of a window or segment. The passes might not find it again, because
+            // they don't know what is inside of long ones. In a new stream, the encoder also gets the bytes in front of `FRONT`.
+            let more = equal(input, at + (BLOCK_MAX - FRONT), at, last as usize);
+            if more >= MIN_MATCH {
+                found.count = 1;
+                (found.start[1], found.end[1], found.offset[1]) = (0, more as u32, last);
+            } else {
+                start = at.saturating_sub(HISTORY).min(input.len().saturating_sub(REACH));
+                let window = match padded[start..].first_chunk() {
+                    Some(window) => window,
+                    None => {
+                        // One copy is enough for the last few batches.
+                        if copied != start {
+                            copied = start;
+                            let rest = &padded[start..];
+                            copy[..rest.len()].copy_from_slice(rest);
+                            // Some passes also look at what is far behind the end, although they never take it.
+                            if let Some(old) = copy.get_mut(rest.len()..*used) {
+                                old.fill(0);
+                            }
+                            *used = rest.len();
+                        }
+                        &*copy
+                    }
+                };
+                let (from, limit) = (at - start, REACH.min(input.len() - start));
+                at = start + passes(&Batch { window, base: before + start, from, limit }, found);
+            }
+        }
+        let Found { count, start: starts, end: ends, offset: offsets } = &mut *found;
+        let last = *count % MATCHES;
+        offsets[0] = offsets[last];
+        at = at.max(start + ends[last] as usize);
+        let matches = Matches { base: start, count: last, start: &starts[1..], end: &ends[1..], offset: &offsets[1..] };
+        prof!(encode, stream.add(at, &matches))?;
+        if at == stream.segment.input.len() {
+            return Ok(());
+        }
+    }
+}
+
+/// What a match costs in a batch, in eighths of a literal, from a sample of its bytes. If the batch has fewer than `size`, that would
+/// say too little.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+#[inline(always)]
+pub(super) fn cost(b: &Batch, size: usize) -> u8 {
+    // That's always enough for 2 literals, so all matches that are worth it have 3 bytes or more.
+    const LEAST: i32 = 29;
+    // If there are only a few different bytes, literals have short codes, and a match costs as much as more of them: with `n`
+    // different ones, this minus `n`.
+    const FEW: i32 = 55;
+    let to = b.limit.min(b.from + size);
+    let mut seen = if to - b.from < size { !0u64 } else { 0 };
+    let (mut i, mut runs) = (b.from, 0);
+    loop {
+        no_unrolling();
+        let [byte, next] = [i, i + 1].map(|i| b.window[i as u16 as usize]);
+        // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
+        seen |= 1 << (byte & 63);
+        runs += (byte == next) as i32;
+        i += size / 128;
+        if i >= to {
+            // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
+            let mostly_runs = cfg!(target_arch = "aarch64") && runs > 64;
+            return if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) } as u8;
+        }
+    }
+}
+
+/// How many bytes from `at` on are the same as those that begin `offset` bytes earlier. It looks at nothing behind the place `limit`,
+/// but if there are fewer than 8 bytes in front of that, then at some that come before `at`, and returns 0 if these differ.
+#[inline(never)]
+pub(super) fn equal(bytes: &[u8], limit: usize, at: usize, offset: usize) -> usize {
+    let Some(last) = limit.min(bytes.len()).checked_sub(8) else { return 0 };
+    let load = |at: usize| load64(bytes, at.min(last));
+    let mut end = at;
+    loop {
+        let from = end.min(last);
+        let differs = load(from) ^ load(from.wrapping_sub(offset));
+        if differs != 0 || from == last {
+            return (from + differs.trailing_zeros() as usize / 8).saturating_sub(at);
+        }
+        end += 8;
+    }
+}

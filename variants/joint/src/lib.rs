@@ -1,0 +1,107 @@
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: decompression in pieces and the
+//! levels with the smallest output are still missing, and the interface may change.
+//!
+//! ```
+//! use zmash::{Compressor, Decompressor, Format};
+//!
+//! let data = b"hello hello hello hello";
+//! let packed = Compressor::new(6).unwrap().compress_to_vec(Format::Gzip, data);
+//! let mut out = [0; 23];
+//! let done = Decompressor::new().decompress(Format::Gzip, &packed, &mut out).unwrap();
+//! assert_eq!((done.read, done.written), (packed.len(), data.len()));
+//! assert_eq!(&out, data);
+//! ```
+//!
+//! [`Compressor`] wants all of the input at once, and a buffer for all of the output. [`StreamCompressor`] takes both in pieces,
+//! and `CompressWriter` does that for everything that is written to it.
+//!
+//! # Levels
+//!
+//! | Level | What it does |
+//! |---|---|
+//! | 0 | Stores the data as it is |
+//! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each finds more than the one before |
+//! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
+//!
+//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does
+//! what CPUs without these instructions make at any level. Levels 1 to 8 use faster code for small inputs.
+//!
+//! # Unsafe code
+//!
+//! It is denied everywhere except in the modules that say `#[allow(unsafe_code)]` below, and in `inflate::lanes_x86`, which has
+//! the inner loop of the decoder in assembly. Each block in there says why it is sound. Those modules are as small as possible,
+//! and everything that they offer to the others is safe to call. `prof` has some, too. It only exists for this repository's own
+//! tools, and reads the CPU's clock.
+#![no_std]
+#![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+#![warn(missing_docs)]
+
+extern crate alloc;
+#[cfg(any(test, feature = "std"))]
+extern crate std;
+
+#[macro_use]
+mod prof;
+mod common;
+#[allow(unsafe_code)] // calls code for the CPU's features after checking for them
+#[macro_use]
+mod cpu;
+#[allow(unsafe_code)] // SIMD loads and stores, zeroed memory
+#[macro_use]
+mod mem;
+mod checksum;
+mod deflate;
+mod inflate;
+
+pub use checksum::{adler32, crc32};
+#[cfg(feature = "std")]
+pub use deflate::CompressWriter;
+pub use deflate::{CompressError, Compressor, Flush, MAX_LEVEL, MIN_LEVEL, StreamCompressor, compress_bound};
+pub use inflate::{DecompressError, Decompressed, Decompressor};
+
+/// What is around the compressed data
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// Nothing: bare DEFLATE data
+    Raw,
+    /// A zlib header, and an Adler-32 checksum at the end
+    Zlib,
+    /// A gzip header, and a CRC-32 checksum and the size at the end
+    Gzip,
+}
+
+/// Why a call for a stream has returned. The numbers are those of the C interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The stream has ended, and all of its output has been written.
+    Done = 0,
+    /// All input has been read, and everything that has to come out for it has been written. The next call needs more input.
+    NeedsInput = 2,
+    /// There is more to write than there was room for, so the next call needs more room.
+    NeedsOutput = 3,
+}
+
+/// What a call for a stream has done
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Progress {
+    /// Bytes of the input that have been read. The next call has to go on behind them.
+    pub read: usize,
+    /// Bytes of output
+    pub written: usize,
+    /// What the next call needs
+    pub status: Status,
+}
+
+/// For this repository's own tests and tools. Anything in here can change at any time.
+#[doc(hidden)]
+pub mod internals {
+    pub use crate::cpu::{cpu_features, limit_cpu_features};
+    #[cfg(feature = "prof")]
+    pub use crate::prof::{Counters, take_counters, tick};
+}
+
+/// Tests the examples in the README.
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

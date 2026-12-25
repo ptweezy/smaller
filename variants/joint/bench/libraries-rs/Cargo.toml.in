@@ -1,0 +1,20 @@
+[package]
+name = "libraries_rs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+miniz_oxide = { path = "@SRC@/miniz_oxide/miniz_oxide", features = ["simd"] }
+fdeflate = { path = "@SRC@/fdeflate" }
+zune-inflate = { path = "@SRC@/zune-image/crates/zune-inflate" }
+crc32fast = { path = "@SRC@/crc32fast" }
+crc-fast = { path = "@SRC@/crc-fast" }
+simd-adler32 = { path = "@SRC@/simd-adler32" }
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+[workspace]
