@@ -23,6 +23,7 @@ prof = []
 
 [lints.clippy]
 precedence = "allow" # `a << 6 | b` is how all code for bits is written here
+needless_range_loop = "allow" # many loops use their index for several arrays, and for positions
 
 [[example]]
 name = "profile"

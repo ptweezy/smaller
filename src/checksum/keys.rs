@@ -62,11 +62,11 @@ pub(super) const fn fold64(bits: i64) -> [u64; 2] {
 }
 
 /// P with its x^32, as an operand of 33 bits
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(super) const P: u64 = (POLY as u64) << 1 | 1;
 
 /// x^95 / P, rounded down, as an operand: the reciprocal for Barrett's reduction of 96 bits to 32
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(super) const MU: u64 = {
     let p = (POLY.reverse_bits() as u128) | 1 << 32;
     let (mut r, mut q) = (1u128 << 95, 0u64);
@@ -85,7 +85,7 @@ pub(super) const MU: u64 = {
 mod tests {
     #[test]
     fn constants() {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         assert_eq!((super::P, super::MU), (0x1_db71_0641, 0xb4e5_b025_f701_1641));
         // The keys that others write out for 128 and 512 bits, x^(bits + 32) and x^(bits - 32) shifted by one
         let others = |bits: i64| [super::xpow(bits + 32) as u64 * 2, super::xpow(bits - 32) as u64 * 2];

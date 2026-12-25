@@ -40,6 +40,14 @@ pub(crate) fn unlikely(b: bool) -> bool {
     b
 }
 
+/// In a loop, this keeps the compiler from unrolling it and from working on several rounds at once, which takes a lot of
+/// room, for something that doesn't run often. It makes the compiler believe that memory changes here, but that costs
+/// nothing where values are in registers or in arrays.
+#[inline(always)]
+pub(crate) fn no_unrolling() {
+    core::hint::black_box(());
+}
+
 pub(crate) const BLOCK_STORED: u32 = 0;
 pub(crate) const BLOCK_STATIC: u32 = 1;
 pub(crate) const BLOCK_DYNAMIC: u32 = 2;

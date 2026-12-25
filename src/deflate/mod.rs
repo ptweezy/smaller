@@ -1,12 +1,18 @@
 //! Compression: match finders, and [`block`], which turns their matches into bits
+#[macro_use]
+mod simd;
 mod bits;
 mod block;
 mod codes;
+mod counts;
 mod greedy;
 mod header;
+mod table;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod tokens;
+mod write;
 
 use crate::Format;
 use crate::checksum::checksum;
@@ -14,7 +20,7 @@ use crate::common::*;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use block::{STORED_MAX, Stream};
+use block::{STORED_MAX, store_all};
 use greedy::Greedy;
 
 /// Stores the data without compressing it
@@ -63,11 +69,7 @@ impl Compressor {
         let end = head
             + match &mut self.greedy {
                 Some(greedy) => greedy.compress(input, out)?,
-                None => {
-                    let mut stream = Stream::new(input, out);
-                    stream.store(input.len(), true)?;
-                    stream.finish()
-                }
+                None => store_all(input, out)?,
             };
         match format {
             Format::Raw => (),

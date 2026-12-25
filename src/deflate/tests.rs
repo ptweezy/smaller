@@ -1,7 +1,8 @@
 //! Random inputs with random matches, cut into random blocks. `SEEDS=100000 cargo test deflate` runs more of them.
-use super::block::{Matches, STORED_MAX, Stream};
+use super::block::{Matches, STORED_MAX, Scratch, Stream};
 use super::*;
 use crate::Decompressor;
+use crate::mem::zeroed;
 use std::format;
 
 struct Random(u64);
@@ -26,6 +27,7 @@ impl Random {
 /// An input, and its matches with where each block ends
 struct Case {
     input: Vec<u8>,
+    best: bool,
     blocks: Vec<(usize, Vec<[usize; 3]>)>,
 }
 
@@ -59,12 +61,13 @@ fn random_case(seed: u64) -> Case {
         }
         blocks.push((input.len(), matches));
     }
-    Case { input, blocks }
+    Case { input, best: r.below(2) == 0, blocks }
 }
 
 impl Case {
-    fn encode(&self, out: &mut [u8]) -> Result<usize, NoSpace> {
-        let (mut stream, mut from) = (Stream::new(&self.input, out), 0usize);
+    fn encode(&self, scratch: &mut Scratch, out: &mut [u8]) -> Result<usize, NoSpace> {
+        let (mut stream, mut from) = (Stream::new(&self.input, out, scratch), 0usize);
+        stream.best = self.best;
         for (end, matches) in &self.blocks {
             let base = from.saturating_sub(4096);
             let list = |f: fn(&[usize; 3], usize) -> usize| {
@@ -90,6 +93,7 @@ fn check(packed: &[u8], content: &[u8], what: &str) {
 #[test]
 fn random_matches() {
     let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
+    let mut scratch = zeroed::<Scratch>().unwrap();
     for seed in 1..=seeds {
         let case = random_case(seed);
         if case.input.is_empty() {
@@ -97,15 +101,38 @@ fn random_matches() {
         }
         let bound = compress_bound(Format::Raw, case.input.len());
         let mut out = vec![0xa5; bound + 100];
-        let size = case.encode(&mut out[..bound]).unwrap_or_else(|_| panic!("seed {seed}: over the limit"));
+        let size =
+            case.encode(&mut scratch, &mut out[..bound]).unwrap_or_else(|_| panic!("seed {seed}: over the limit"));
         assert!(out[bound..].iter().all(|&b| b == 0xa5));
         check(&out[..size], &case.input, &format!("seed {seed}"));
         // The size doesn't depend on the room, and one byte less is an error.
         let mut tight = vec![0; size];
-        assert_eq!(case.encode(&mut tight), Ok(size), "seed {seed}");
+        assert_eq!(case.encode(&mut scratch, &mut tight), Ok(size), "seed {seed}");
         assert!(tight == out[..size], "seed {seed}");
         for less in [1, 2, 9, size / 2, size] {
-            assert_eq!(case.encode(&mut tight[..size.saturating_sub(less)]), Err(NoSpace), "seed {seed}");
+            assert_eq!(case.encode(&mut scratch, &mut tight[..size.saturating_sub(less)]), Err(NoSpace), "seed {seed}");
+        }
+    }
+}
+
+/// The matches that take the most room in the list of tokens, with as many literals between them as fit in there, and
+/// some more
+#[test]
+fn full_lists() {
+    let mut scratch = zeroed::<Scratch>().unwrap();
+    for literals in [0, 1, 7, 8, 9, 31, 32, 33, 61, 62, 63, 64, 65, 200] {
+        for len in [34, 35, 257, 258, 259, 260, 261, 515, 516, 517, 518, 519, 775, 1000] {
+            let (mut input, mut matches) = (vec![7u8], Vec::new());
+            for i in 0..1500 {
+                (0..literals).for_each(|k| input.push((i * 7 + k * k) as u8));
+                let (at, offset) = (input.len(), 1 + i % input.len().min(1000));
+                (0..len).for_each(|_| input.push(input[input.len() - offset]));
+                matches.push([at, at + len, offset]);
+            }
+            let case = Case { blocks: vec![(input.len(), matches)], input, best: false };
+            let mut out = vec![0; compress_bound(Format::Raw, case.input.len())];
+            let size = case.encode(&mut scratch, &mut out).unwrap();
+            check(&out[..size], &case.input, &format!("{literals} literals, matches of {len}"));
         }
     }
 }
@@ -113,14 +140,14 @@ fn random_matches() {
 /// Blocks of random bytes and blocks that are only a bit smaller when compressed
 #[test]
 fn never_larger_than_stored() {
-    let mut r = Random(77);
+    let (mut r, mut scratch) = (Random(77), zeroed::<Scratch>().unwrap());
     for size in [1, 2, 100, STORED_MAX - 1, STORED_MAX, STORED_MAX + 1, 200_000] {
         for block in [1, 7, 100, 5000, 40_000, 65_535, 65_536, 200_000] {
             for range in [256, 250, 200] {
                 let input: Vec<u8> =
                     (0..size).map(|i| r.below(if i / block % 2 == 0 { 256 } else { range }) as u8).collect();
                 let mut out = vec![0; compress_bound(Format::Raw, size)];
-                let mut stream = Stream::new(&input, &mut out);
+                let mut stream = Stream::new(&input, &mut out, &mut scratch);
                 for end in (block..size).step_by(block).chain([size]) {
                     stream.block(end, &Matches::NONE).unwrap();
                 }

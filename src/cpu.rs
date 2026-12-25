@@ -331,6 +331,30 @@ cpu_types! {
     Dotprod = DOTPROD;
 }
 
+/// Proof that the CPU has SSE2: all have it that this is built for
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Sse2(());
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl Sse2 {
+    #[inline(always)]
+    pub(crate) fn get() -> Sse2 {
+        Sse2(())
+    }
+}
+
+/// Proof that the CPU has NEON: all have it that this is built for
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Neon(());
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+impl Neon {
+    #[inline(always)]
+    pub(crate) fn get() -> Neon {
+        Neon(())
+    }
+}
+
 /// Defines a function for the CPUs that a type from this module stands for. The features have to be written out, because
 /// Rust wants a literal there; the types' documentation has them.
 #[allow(unused_macros)]

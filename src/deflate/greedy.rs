@@ -1,7 +1,7 @@
 //! A simple match finder that takes the first match it finds, in a hash table with one position per entry.
 //! It only stands in for the real one of the fast levels.
 use super::NoSpace;
-use super::block::{Matches, Stream};
+use super::block::{Matches, Scratch, Stream};
 use crate::common::*;
 use crate::mem::zeroed;
 use alloc::boxed::Box;
@@ -18,6 +18,7 @@ zeroable! {
         start: [u32; LIST],
         end: [u32; LIST],
         offset: [u32; LIST],
+        scratch: Scratch,
     }
 }
 
@@ -27,7 +28,7 @@ impl Greedy {
     }
 
     pub(crate) fn compress(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, NoSpace> {
-        let mut stream = Stream::new(input, output);
+        let mut stream = Stream::new(input, output, &mut self.scratch);
         self.table.fill(0);
         let (mut at, mut from) = (0, 0);
         loop {
