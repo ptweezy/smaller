@@ -1,0 +1,49 @@
+/* One small interface that every library under test is wrapped in.
+ * Each adapter is built into its own shared object that exports only
+ * library_get(), so libraries with clashing symbols can share a process. */
+#ifndef LIBRARY_H
+#define LIBRARY_H
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { R_RAW = 0, R_ZLIB = 1, R_GZIP = 2 };
+#define R_FAIL ((size_t)-1)
+
+typedef struct library {
+	const char *name, *version;
+	const int *levels;	/* 0-terminated by nlevels; NULL = no compressor */
+	int nlevels;
+	unsigned fmts;		/* bit i set = format i supported */
+
+	/* One-shot. Contexts are reused between calls. `hint` is the largest
+	 * input the context will see, so that a library that can be tuned for
+	 * small inputs gets its best settings. */
+	void  *(*c_new)(int level, int fmt, size_t hint);
+	size_t (*c_run)(void *c, const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+	void   (*c_free)(void *c);
+	void  *(*d_new)(int fmt);
+	size_t (*d_run)(void *d, const uint8_t *in, size_t n, uint8_t *out, size_t outlen);
+	void   (*d_free)(void *d);
+
+	/* Streaming: input arrives in pieces of `ic` bytes and output space in
+	 * pieces of `oc` bytes. The library is not told that they are adjacent. */
+	size_t (*cs_run)(void *c, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc);
+	size_t (*ds_run)(void *d, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t outlen, size_t oc);
+
+	uint32_t (*crc32)(uint32_t crc, const uint8_t *p, size_t n);
+	uint32_t (*adler32)(uint32_t adler, const uint8_t *p, size_t n);
+} library;
+
+#if defined(__GNUC__)
+#define R_EXPORT __attribute__((visibility("default")))
+#endif
+#ifdef __cplusplus
+extern "C"
+#endif
+R_EXPORT const library *library_get(void);
+
+#define R_MIN(a, b) ((a) < (b) ? (a) : (b))
+#define R_ALLFMT 7u
+#endif
