@@ -10,6 +10,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use zmash_rs::{Compressor, DecompressError, Decompressor, Format};
 
+#[cfg_attr(unix, link(name = "c"))]
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut c_void;
     fn free(p: *mut c_void);
