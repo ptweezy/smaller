@@ -1,14 +1,19 @@
 /*
- * The loop over groups of records, see inflate_replay.h. Included once per CPU type, with these macros:
- * REPLAY_NAME, REPLAY_TARGET, REPLAY_PREPARE, which fills a struct group, RECORD_BIT, which gets a record's
- * bit from one of its masks, GET, which gets one number from one of its vectors, and SPREAD, which writes all
- * numbers of a vector to an array of GROUP_ELEMENT.
+ * The loop over groups of records, see inflate_replay.h. Included with these macros:
+ *	REPLAY_NAME, REPLAY_TARGET
+ *	REPLAY_PREPARE	fills a struct group
+ *	RECORD_BIT	gets a record's bit from one of its masks
+ *	GET		gets a record's number from one of its vectors
+ *	PUT_LITERALS	writes a record's literals
+ *	REPLAY_WIDE	whether to copy 64 bytes for every record
  */
 #define GROUP_MARGIN	(GROUP * (2 + 64) + REPLAY_MARGIN)
 
 static NOINLINE REPLAY_TARGET u8 *REPLAY_NAME(REPLAY_ARGS)
 {
 	const u32 *rec = *recp;
+	const bool wide = REPLAY_WIDE;	/* a constant */
+	u32 last[RECORD_PARTS * GROUP];
 	struct group g;
 
 	*why = REPLAY_DONE;
@@ -25,83 +30,92 @@ static NOINLINE REPLAY_TARGET u8 *REPLAY_NAME(REPLAY_ARGS)
 			continue;
 		}
 
-		int n = (int)MIN(end - rec, GROUP);
-		if (likely(done >= WINDOW_SIZE))
-			REPLAY_PREPARE(&g, t, rec, rest, WINDOW_SIZE);
-		else
-			REPLAY_PREPARE(&g, t, rec, rest, (u32)done);
-		if (likely(!g.over32 && n == GROUP)) {
-#define ONE(i) do {									\
-	store16(out, (u16)GET(g.literals, i));						\
-	u8 *to_ = out + GET(g.num, i);							\
-	STORE32(to_, LOAD32(to_ - GET(g.offset, i)));					\
-	out += GET(g.size, i);								\
-} while (0)
-			ONE(0);
-			ONE(1);
-			ONE(2);
-			ONE(3);
-			ONE(4);
-			ONE(5);
-			ONE(6);
-			ONE(7);
-#undef ONE
-			rec += GROUP;
-			continue;
-		}
-
-		GROUP_ELEMENT offsets[GROUP], nums[GROUP], sizes[GROUP], literals[GROUP];
-		if (!g.over32)
-			g.odd = 0;
-		SPREAD(g.offset, offsets);
-		SPREAD(g.num, nums);
-		SPREAD(g.size, sizes);
-		SPREAD(g.literals, literals);
-		for (int i = 0; i < n; i++, rec++) {
-			u8 *to = out + nums[i];
-			u32 offset = offsets[i];
-
-			store16(out, (u16)literals[i]);
-			if (likely(!RECORD_BIT(g.odd, i))) {
-				v32 a = LOAD32(to - offset), b = LOAD32(to - offset + 32);
-				STORE32(to, a);
-				STORE32(to + 32, b);
-				out += sizes[i];
-				continue;
-			}
-
-			const u32 e = *rec;
-			u32 len = sizes[i] - nums[i];
-			if (replay_stop(e, why))
-				goto stop;
-#if RECORD_PARTS == 2
-			if (e & ENTRY_LONG) {
-				u32 c = rec[rest], one = c >> 8 & 1;
-				to = out + one;
-				len -= one;
-				offset = (c >> 16) + 1;
-			}
+		const u32 *from = rec;
+		size_t from_rest = rest;
+		if (unlikely(end - rec < GROUP)) {
+			/* Fill up the last group with records that do nothing. */
+			const int n = (int)(end - rec);
+			for (int i = 0; i < GROUP; i++) {
+				last[i] = i < n ? rec[i] : ENTRY_NO_OFFSET;
+				for (int part = 1; part < RECORD_PARTS; part++)
+					last[part * GROUP + i] = rec[part * rest + i];
+#if RECORD_PARTS == 3
+				if (i >= n)
+					last[2 * GROUP + i] = offset_x(DUMMY_OFFSET, 0, 0);
 #endif
-			if (unlikely(offset > (size_t)(to - out_begin))) {
-				*why = REPLAY_INVALID;
-				goto stop;
 			}
-			if (unlikely(out_end - to < (ptrdiff_t)len + GROUP_MARGIN)) {
-				*why = REPLAY_FULL;
-				goto stop;
-			}
-			out = copy_long(to, offset, len);
+			from = last;
+			from_rest = GROUP;
 		}
+		if (likely(done >= WINDOW_SIZE))
+			REPLAY_PREPARE(&g, t, from, from_rest, WINDOW_SIZE, wide);
+		else
+			REPLAY_PREPARE(&g, t, from, from_rest, (u32)done, wide);
+
+#define EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+		if (likely(!g.over32 && !wide)) {
+#define ONE(i) {									\
+	PUT_LITERALS(out, g.literals, i);						\
+	u8 *to = out + GET(g.num, i);							\
+	STORE32(to, LOAD32(to - GET(g.offset, i)));					\
+	out += GET(g.size, i);								\
+}
+			EACH(ONE)
+#undef ONE
+		} else if (!wide) {
+#define ONE(i) {									\
+	PUT_LITERALS(out, g.literals, i);						\
+	u8 *to = out + GET(g.num, i);							\
+	const u8 *src = to - GET(g.offset, i);						\
+	v32 a = LOAD32(src);								\
+	STORE32(to, a);									\
+	if (RECORD_BIT(g.over32, i)) {							\
+		v32 b = LOAD32(src + 32);						\
+		STORE32(to + 32, b);							\
+		if (unlikely(RECORD_BIT(g.odd, i))) {					\
+			u8 *next = replay_odd(t, from + i, from_rest, out_begin, out, out_end, why);	\
+			if (unlikely(!next)) {						\
+				*recp = rec + i;					\
+				return out;						\
+			}								\
+			out = next;							\
+			break;								\
+		}									\
+	}										\
+	out += GET(g.size, i);								\
+}
+#define ONE_(i) do ONE(i) while (0);
+			EACH(ONE_)
+#undef ONE
+#undef ONE_
+		} else {
+#define ONE(i) {									\
+	PUT_LITERALS(out, g.literals, i);						\
+	u8 *to = out + GET(g.num, i);							\
+	const u8 *src = to - GET(g.offset, i);						\
+	v32 a = LOAD32(src), b = LOAD32(src + 32);					\
+	STORE32(to, a);									\
+	STORE32(to + 32, b);								\
+	if (unlikely(RECORD_BIT(g.odd, i))) {						\
+		u8 *next = replay_odd(t, from + i, from_rest, out_begin, out, out_end, why);	\
+		if (unlikely(!next)) {							\
+			*recp = rec + i;						\
+			return out;							\
+		}									\
+		out = next;								\
+	} else {									\
+		out += GET(g.size, i);							\
+	}										\
+}
+			EACH(ONE)
+#undef ONE
+		}
+#undef EACH
+		rec += GROUP;
 	}
-stop:
-	*recp = rec;
+	*recp = end;
 	return out;
 }
 #undef GROUP_MARGIN
-#undef RECORD_BIT
-#undef GET
-#undef SPREAD
-#undef GROUP_ELEMENT
 #undef REPLAY_NAME
-#undef REPLAY_TARGET
-#undef REPLAY_PREPARE
+#undef REPLAY_WIDE

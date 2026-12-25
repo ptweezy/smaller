@@ -201,6 +201,12 @@ int main(int argc, char **argv)
 		}
 		if (i % 20 == 0 && k < 1500)
 			torture(&r, 0, z, k, n);
+		if (i % 10 == 0) {
+			w = (bitw){ z, 2 * MAX, 0 };
+			n = fake_ends_stream(&r, &w, data, 200000, (int)below(&r, 5));
+			CHECK(check(0, z, put_done(&w), n) == 0, "fake block ends: zlib rejects it");
+			CHECK(!memcmp(at_end(gout, n), data, n), "fake block ends: wrong output");
+		}
 	}
 	zmash_decompressor_free(D);
 	free(data);

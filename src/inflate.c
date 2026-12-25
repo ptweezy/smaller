@@ -12,6 +12,9 @@
  * nothing ever has to be read byte by byte. */
 #define TAIL_MAX	(DYNAMIC_HEADER_MAX + 64)
 #define TAIL_PAD	64
+#ifndef NO_LANES
+#  define NO_LANES 0
+#endif
 
 /* Where the decoder is in the input */
 struct input {
@@ -22,11 +25,13 @@ struct input {
 	size_t skipped;		/* bytes of the original input before 'in' */
 	bool is_tail;
 	bool usual;		/* blocks so far had about the size that zlib's have */
+	u8 lane_pause;		/* so many more blocks are decoded without lanes, */
+	u8 next_pause;		/* and this many the next time */
 };
 
 enum { FAST_LIMIT, FAST_EOB, FAST_RARE };
 #define FAST_IN_MARGIN	32
-#define FAST_OUT_MARGIN	(MAX_MATCH + 8 + 64)
+#define FAST_OUT_MARGIN	(MAX_MATCH + 8 + 128)
 
 /* Copies a match and may write up to 64 bytes too many. */
 INLINE u8 *copy_match(u8 *out, u32 offset, u32 len)
@@ -64,10 +69,12 @@ INLINE u8 *copy_match(u8 *out, u32 offset, u32 len)
 	return end;
 }
 
+#if !ARCH_ARM64
 #define FAST_NAME	fast_generic
 #define FAST_TARGET
 #define FAST_COPY	copy_match
 #include "inflate_fast.h"
+#endif
 
 /* What decoding symbols can lead to, besides the errors in zmash_status */
 enum { SYMBOL_OK = ZMASH_OK, SYMBOL_EOB = 100 };
@@ -143,9 +150,39 @@ done:
 #  include "inflate_scan.h"
 #  include "inflate_replay.h"
 #  include "inflate_lanes.h"
+
+/* Copies a match and may write up to 32 bytes too many, or REPLAY_MARGIN for long ones. */
+INLINE TARGET_VEC32 u8 *copy_match32(u8 *out, u32 offset, u32 len)
+{
+	if (likely(len <= MIN(offset, 32))) {
+		STORE32(out, LOAD32(out - offset));
+		return out + len;
+	}
+	return copy_long(out, offset, len);
+}
+#  if ARCH_X86
+#    define FAST_NAME	fast_avx2
+#  else
+#    define FAST_NAME	fast_neon
+#  endif
+#  define FAST_TARGET	TARGET_VEC32
+#  define FAST_COPY	copy_match32
+#  include "inflate_fast.h"
 #else
 struct next_header { u64 pos; };
 #endif
+
+INLINE u8 *fast_loop(const struct tables *t, const u8 *in, u64 *pos, const u8 *in_limit, const u8 *out_begin, u8 *out,
+		     const u8 *out_limit, int *why)
+{
+#if ARCH_X86
+	return (cpu() & CPU_AVX2 ? fast_avx2 : fast_generic)(t, in, pos, in_limit, out_begin, out, out_limit, why);
+#elif ARCH_ARM64
+	return fast_neon(t, in, pos, in_limit, out_begin, out, out_limit, why);
+#else
+	return fast_generic(t, in, pos, in_limit, out_begin, out, out_limit, why);
+#endif
+}
 
 struct zmash_decompressor {
 	struct tables t;
@@ -180,7 +217,9 @@ static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s
 	int r;
 
 #if HAVE_LANES
-	if (lanes_usable() && MIN(s->end, s->readable) - MIN(s->pos, s->end) > LANES_MIN_INPUT &&
+	if (s->lane_pause)
+		s->lane_pause--;
+	else if (!NO_LANES && lanes_usable() && t->lanes_fit && MIN(s->end, s->readable) - MIN(s->pos, s->end) > LANES_MIN_INPUT &&
 	    out_end - *outp > LANES_MIN_OUTPUT) {
 		if (!d->lanes && posix_memalign((void **)&d->lanes, 64, sizeof(*d->lanes)))
 			d->lanes = NULL;
@@ -197,8 +236,8 @@ static zmash_status decode_symbols(struct zmash_decompressor *d, struct input *s
 		if (in_left > FAST_IN_MARGIN && out_end - *outp > FAST_OUT_MARGIN) {
 			int why;
 			PROF_ADD(single_out, -(*outp - out_begin));
-			PROF(single, *outp = fast_generic(t, s->in, &s->pos, s->in + (s->pos >> 3) + in_left -
-							  FAST_IN_MARGIN, out_begin, *outp, out_end - FAST_OUT_MARGIN, &why));
+			PROF(single, *outp = fast_loop(t, s->in, &s->pos, s->in + (s->pos >> 3) + in_left - FAST_IN_MARGIN,
+						       out_begin, *outp, out_end - FAST_OUT_MARGIN, &why));
 			PROF_ADD(single_out, *outp - out_begin);
 			if (why == FAST_EOB)
 				return ZMASH_OK;
@@ -234,7 +273,7 @@ static zmash_status decode_stored(struct zmash_decompressor *d, struct input *s,
 static zmash_status inflate(struct zmash_decompressor *d, const u8 *in, size_t in_size, u8 *out, size_t out_size,
 			    size_t *in_used, size_t *out_used)
 {
-	struct input s = { in, 0, (u64)in_size * 8, 0, 0, false, true };
+	struct input s = { .in = in, .end = (u64)in_size * 8, .usual = true };
 	u8 *next = out, *const out_end = out + out_size;
 	bool final;
 

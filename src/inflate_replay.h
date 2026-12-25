@@ -7,8 +7,9 @@
  * replay_avx2() and replay_neon() (inflate_replay_groups.h) first work out what every record
  * of a group needs, in vectors, and then write their output. What goes from one record to the
  * next is only the output position, so there is nothing to wait for, and every record does
- * the same: it stores two literals and copies one vector, needed or not. Groups with longer
- * matches take a second loop.
+ * the same: it stores two literals and copies 32 bytes, needed or not. Only groups with longer
+ * matches decide for each record. replay_avx2_wide() always copies 64 bytes, for blocks where
+ * those are common.
  *
  * replay_avx512() (inflate_replay_chunks.h) goes one step further and works out all output
  * positions in vectors, too. Records that are only literals then disappear: they become part of
@@ -19,7 +20,7 @@ enum { REPLAY_DONE, REPLAY_EOB, REPLAY_INVALID, REPLAY_FULL };
 
 #define RECORD_PARTS	(ARCH_ARM64 + 2)	/* see inflate_lanes.h */
 #define CHUNK		64	/* records at a time */
-#define REPLAY_MARGIN	128	/* writable bytes needed behind the output */
+#define REPLAY_MARGIN	320	/* writable bytes needed behind the output */
 
 /* pattern[d][i] = i % d: repeats the first d bytes of a vector */
 #define P1(d, i) (u8)((i) % ((d) + !(d)))
@@ -44,21 +45,19 @@ typedef uint8x16x2_t v32;
 #  define STORE32(p, v) vst1q_u8_x2(p, v)
 #endif
 
-/* Copies a match of any kind. May write up to REPLAY_MARGIN bytes too many. */
+/*
+ * Copies a match of any kind. May write up to COPY_LONG_MAX bytes, however short the match is: with a
+ * fixed number of steps, there is no loop whose end would be mispredicted.
+ */
+#define COPY_LONG_MAX	288
 INLINE TARGET_VEC32 u8 *copy_long(u8 *out, u32 offset, u32 len)
 {
 	u8 *end = out + len;
 	const u8 *src = out - offset;
 
 	if (likely(offset >= 32)) {
-		/* The first 128 bytes without a decision that could be mispredicted */
-		for (int i = 0; i < 128; i += 32)
+		for (int i = 0; i < COPY_LONG_MAX; i += 32)
 			STORE32(out + i, LOAD32(src + i));
-		while (unlikely(len > 128)) {
-			out += 32;
-			len -= 32;
-			STORE32(out + 96, LOAD32(out + 96 - offset));
-		}
 		return end;
 	}
 	v32 v;
@@ -169,6 +168,43 @@ static NOINLINE TARGET_VEC32 u8 *replay_scalar(REPLAY_ARGS)
 	}
 	*recp = rec;
 	return out;
+}
+
+/*
+ * A record in one of replay_avx2()'s or replay_neon()'s groups that isn't done after copying 64 bytes.
+ * Returns the new output position, or NULL if the replay ends here for the reason in *why.
+ */
+static NOINLINE TARGET_VEC32 u8 *replay_odd(const struct tables *t, const u32 *rec, size_t rest, const u8 *out_begin,
+					    u8 *out, u8 *out_end, int *why)
+{
+	const u32 e = *rec;
+	u32 literals = e >> 6 & 3, len = e >> 18 & 0xff, offset;
+
+	if (literals == 3) {
+		if (replay_stop(e, why))
+			return NULL;
+		len += MIN_MATCH;
+		literals = 0;
+	}
+#if RECORD_PARTS == 2
+	if (e & ENTRY_LONG) {
+		literals = rec[rest] >> 8 & 1;
+		len -= literals;
+		offset = (rec[rest] >> 16) + 1;
+	} else
+#endif
+		offset = record_offset(t, rec, rest);
+	store16(out, (u16)(e >> 10));
+	out += literals;
+	if (unlikely(offset > (size_t)(out - out_begin))) {
+		*why = REPLAY_INVALID;
+		return NULL;
+	}
+	if (unlikely(out_end - out < (ptrdiff_t)len + 1024)) {
+		*why = REPLAY_FULL;
+		return NULL;
+	}
+	return copy_long(out, offset, len);
 }
 
 #if ARCH_X86
@@ -315,8 +351,9 @@ struct group {
 	u32 odd;	/* bit i: it needs more than 64 bytes, or special treatment */
 };
 
-/* 'done' is the output so far, but not more than WINDOW_SIZE. */
-INLINE TARGET_AVX2 void prepare_avx2(struct group *g, const struct tables *t, const u32 *rec, size_t rest, u32 done)
+/* 'done' is the output so far, but not more than WINDOW_SIZE. g->odd is only needed if 'wide' or g->over32. */
+INLINE TARGET_AVX2 void prepare_avx2(struct group *g, const struct tables *t, const u32 *rec, size_t rest, u32 done,
+				     bool wide)
 {
 #define SET(v) _mm256_set1_epi32((int)(v))
 #define MASK(v) (u32)_mm256_movemask_ps(_mm256_castsi256_ps(v))
@@ -345,21 +382,28 @@ INLINE TARGET_AVX2 void prepare_avx2(struct group *g, const struct tables *t, co
 	if (done < WINDOW_SIZE)
 		odd = _mm256_or_si256(odd, _mm256_cmpgt_epi32(offset, SET(done)));
 	g->over32 = MASK(_mm256_or_si256(odd, big));
-	if (unlikely(g->over32)) {
+	if (unlikely(g->over32 || wide)) {
 		__m256i flags = _mm256_and_si256(_mm256_and_si256(big, e), SET(ENTRY_NO_OFFSET | ENTRY_LONG));
-		g->odd = MASK(_mm256_or_si256(odd, _mm256_cmpgt_epi32(_mm256_or_si256(len, flags), SET(64))));
+		odd = _mm256_or_si256(odd, _mm256_cmpgt_epi32(_mm256_or_si256(len, flags), SET(64)));
+		g->odd = MASK(odd);
+		/* An offset can be invalid. What the odd ones copy at first doesn't matter, but it has to be readable. */
+		_mm256_store_si256((void *)g->offset, _mm256_blendv_epi8(offset, SET(DUMMY_OFFSET), odd));
 	}
 #undef SET
 #undef MASK
 }
 
-#define REPLAY_NAME	replay_avx2
 #define REPLAY_TARGET	TARGET_AVX2
 #define REPLAY_PREPARE	prepare_avx2
 #define RECORD_BIT(m, i) ((m) >> (i) & 1)
 #define GET(v, i)	(v)[i]
-#define SPREAD(v, a)	memcpy(a, v, sizeof(a))
-#define GROUP_ELEMENT	u32
+#define PUT_LITERALS(out, v, i) store16(out, (u16)(v)[i])
+#define REPLAY_NAME	replay_avx2
+#define REPLAY_WIDE	false
+#include "inflate_replay_groups.h"
+/* For blocks with many longer matches */
+#define REPLAY_NAME	replay_avx2_wide
+#define REPLAY_WIDE	true
 #include "inflate_replay_groups.h"
 
 #else /* NEON */
@@ -370,7 +414,7 @@ struct group {
 	u64 over32, odd;	/* as above, but 8 bits per record */
 };
 
-INLINE void prepare_neon(struct group *g, const struct tables *t, const u32 *rec, size_t rest, u32 done)
+INLINE void prepare_neon(struct group *g, const struct tables *t, const u32 *rec, size_t rest, u32 done, bool wide)
 {
 	const uint32x4_t e0 = vld1q_u32(rec), e1 = vld1q_u32(rec + 4);
 	const uint32x4_t x0 = vld1q_u32(rec + 2 * rest), x1 = vld1q_u32(rec + 2 * rest + 4);
@@ -404,21 +448,27 @@ INLINE void prepare_neon(struct group *g, const struct tables *t, const u32 *rec
 	if (done < WINDOW_SIZE)
 		odd = vorrq_u16(odd, vcgtq_u16(offset, vdupq_n_u16((u16)done)));
 	g->over32 = MASK(vorrq_u16(odd, big));
-	if (unlikely(g->over32))
-		g->odd = MASK(vorrq_u16(odd, vorrq_u16(vcgtq_u16(len, vdupq_n_u16(64)), vandq_u16(big, none))));
+	if (unlikely(g->over32 || wide)) {
+		odd = vorrq_u16(odd, vorrq_u16(vcgtq_u16(len, vdupq_n_u16(64)), vandq_u16(big, none)));
+		g->odd = MASK(odd);
+		/* An offset can be invalid. What the odd ones copy at first doesn't matter, but it has to be readable. */
+		g->offset = vbslq_u16(odd, vdupq_n_u16(DUMMY_OFFSET), offset);
+	}
 #undef HALF1
 #undef HALF2
 #undef MASK
 }
 
-#define REPLAY_NAME	replay_neon
 #define REPLAY_TARGET
 #define REPLAY_PREPARE	prepare_neon
 #define RECORD_BIT(m, i) ((m) >> 8 * (i) & 1)
 /* Straight from the register: reading parts of a vector that was just written to memory is slow on Apple's cores. */
 #define GET(v, i)	vgetq_lane_u16(v, i)
-#define SPREAD(v, a)	vst1q_u16(a, v)
-#define GROUP_ELEMENT	u16
+/* Next to the match's 32-byte store, one of 16 bytes costs less than one of 2 there. */
+#define PUT_LITERALS(out, v, i) vst1q_u8(out, vextq_u8(vreinterpretq_u8_u16(v), vreinterpretq_u8_u16(v), 2 * (i)))
+/* There is no wide version: 64 bytes for every record take longer there than a mispredicted branch now and then. */
+#define REPLAY_NAME	replay_neon
+#define REPLAY_WIDE	false
 #include "inflate_replay_groups.h"
 
 #endif

@@ -363,11 +363,32 @@ static void build_litlen(struct tables *t, const u16 *count, unsigned bits)
 	t->litlen_bits = bits;
 }
 
-/* The expected number of bits per symbol, times 1024, if every code of n bits comes up once in 2^n symbols */
-static u32 expected_bits(const struct tables *t, unsigned num_litlen, unsigned num_offset)
+/* Finds out whether at least 3/4 of the entries are literals with the same number of bits. */
+static u32 find_flat(const struct canonical *c, const u16 *count, unsigned bits)
+{
+	unsigned at = 0;
+
+	for (unsigned n = 1; n <= bits; at += count[n++]) {
+		if (count[n] < 3u << n >> 2)
+			continue;
+		unsigned literals = count[n];	/* They come first. */
+		while (literals && c->sorted[at + literals - 1] >= EOB)
+			literals--;
+		/* An entry has two of them if there is room. */
+		unsigned k = 2 * n <= bits ? 2 : 1;
+		u32 share = literals << (16 - n);
+		if (k == 2)
+			share = (u32)((u64)share * share >> 16);
+		return share < 3u << 14 ? 0 : ENTRY_TOTAL(k * n) | k << 6 | ENTRY_NO_OFFSET;
+	}
+	return 0;
+}
+
+/* Works out what to expect if every code of n bits comes up once in 2^n symbols. */
+static void set_expectations(struct tables *t, unsigned num_litlen, unsigned num_offset)
 {
 	const u8 *l = t->lens, *o = t->lens + num_litlen;
-	u32 bits = 0, matches = 0, offset_bits = 0;	/* times 2^15 */
+	u32 bits = 0, matches = 0, long_ones = 0, offset_bits = 0;	/* times 2^15 */
 
 	for (unsigned i = 0; i < num_litlen; i++) {
 		u32 share = (1u << 15 >> l[i]) & (l[i] ? ~0u : 0);
@@ -375,11 +396,14 @@ static u32 expected_bits(const struct tables *t, unsigned num_litlen, unsigned n
 		if (i > EOB) {
 			bits += share * length_extra[i - 257];
 			matches += share;
+			if (length_base[i - 257] + MIN_MATCH > SHORT_MATCH)
+				long_ones += share;
 		}
 	}
 	for (unsigned i = 0; i < MIN(num_offset, 30); i++)
 		offset_bits += ((1u << 15 >> o[i]) & (o[i] ? ~0u : 0)) * (o[i] + offset_extra[i]);
-	return (bits >> 5) + (u32)((u64)matches * offset_bits >> 20);
+	t->symbol_bits = (bits >> 5) + (u32)((u64)matches * offset_bits >> 20);
+	t->long_matches = long_ones * 20 > matches;
 }
 
 bool zmash_build_tables(struct tables *t, unsigned num_litlen, unsigned num_offset, unsigned litlen_bits)
@@ -388,10 +412,14 @@ bool zmash_build_tables(struct tables *t, unsigned num_litlen, unsigned num_offs
 
 	if (!sort_code(&t->oc, t->lens + num_litlen, num_offset, count))
 		return false;
+	const bool one_offset = count[1];
 	build_offset(t, count);
 	if (!sort_code(&t->lc, t->lens, num_litlen, count))
 		return false;
 	build_litlen(t, count, litlen_bits);
-	t->symbol_bits = expected_bits(t, num_litlen, num_offset);
+	set_expectations(t, num_litlen, num_offset);
+	t->flat = find_flat(&t->lc, count, litlen_bits);
+	/* If a length and an offset have codes of one bit, most tokens are probably the same. */
+	t->lanes_fit = !t->flat && !(count[1] && one_offset);
 	return true;
 }

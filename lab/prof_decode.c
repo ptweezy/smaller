@@ -2,7 +2,8 @@
 #define _GNU_SOURCE
 /* Where the decoder's time goes. Build with lab/prof.sh; prof_decode LEVEL FILES... decodes zlib streams of each file,
  * all files in turn (so that the branch predictor doesn't learn one by heart), and reports the best round of each.
- * With RAW=DIR in the environment, the raw deflate streams are read from there instead. */
+ * With RAW=DIR in the environment, the raw deflate streams are read from there instead; CPU=MASK pretends to have
+ * only these CPU features (see src/cpu.h, bit 0 always set). */
 #include "../src/common.h"
 #include "prof.h"
 #include "cyc.h"
@@ -20,6 +21,7 @@ struct prof prof;
 typedef struct { u8 *in, *c, *o; size_t n, cn; struct prof best; double bt; const char *name; } fil;
 int main(int argc, char **argv) {
 	int lev = atoi(argv[1]), nf = argc - 2, rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 25; zmash_decompressor *d = zmash_decompressor_new(); fil *F = calloc(nf, sizeof *F);
+	extern u32 zmash_cpu_features; if (getenv("CPU")) zmash_cpu_features = strtoul(getenv("CPU"), 0, 0) | 1;
 	double ghz = core_ghz(); uint64_t a = PROF_TICK(); double t0 = ns_now(); while (ns_now() - t0 < 2e7); double tsc = (PROF_TICK() - a) / (ns_now() - t0), f = ghz / tsc;
 	for (int k = 0; k < nf; k++) {
 		FILE *fp = fopen(argv[k + 2], "rb"); fseek(fp, 0, SEEK_END); size_t n = ftell(fp); rewind(fp); u8 *in = malloc(n), *c = malloc(n * 2 + 1000), *o = malloc(n + 1); if (fread(in, 1, n, fp) != n) return 1; fclose(fp);
@@ -37,10 +39,10 @@ int main(int argc, char **argv) {
 		struct itimerval off = { 0 }; setitimer(ITIMER_PROF, &off, 0); FILE *fp = fopen(getenv("SAMPLE"), "w"); for (unsigned i = 0; i < nrips; i++) fprintf(fp, "%llx\n", (unsigned long long)rips[i]); fclose(fp); return 0;
 	}
 #endif
-	struct prof sum = {0}; size_t sn = 0;
+	struct prof sum; memset(&sum, 0, sizeof sum); size_t sn = 0;
 	printf("%-9s %6s %6s | cycles per KB: %5s %5s %5s %5s %5s %5s %5s %5s | %6s %6s %6s %6s %6s %6s | %6s %6s %6s %6s %6s %6s\n", "file", "MB/s", "c/KB", "table", "head", "scan", "lanes", "meet", "replay", "single", "other", "c/step", "useful", "c/rec", "c/meet", "c/tab", "B/rec", "blocks", "rounds", "segm.", "failed", "slow", "fixes");
 	for (int k = 0; k <= nf; k++) {
-		if (k < nf) { for (size_t i = 0; i < sizeof sum / 8; i++) ((uint64_t *)&sum)[i] += ((uint64_t *)&F[k].best)[i]; sn += F[k].n; }
+		if (k < nf) { uint64_t x[sizeof sum / 8], y[sizeof sum / 8]; memcpy(x, &sum, sizeof sum); memcpy(y, &F[k].best, sizeof sum); for (size_t i = 0; i < sizeof sum / 8; i++) x[i] += y[i]; memcpy(&sum, x, sizeof sum); sn += F[k].n; }
 		struct prof p = k < nf ? F[k].best : sum; size_t n = k < nf ? F[k].n : sn; double kb = n / 1024.0 / f, T = p.total;
 		printf("%-9.9s %6.0f %6.0f |                %5.0f %5.0f %5.0f %5.0f %5.0f %5.0f %5.0f %5.0f | %6.2f %5.1f%% %6.2f %6.0f %6.0f %6.2f | %6ld %6ld %6ld %6ld %6ld %6ld\n", k < nf ? F[k].name : "ALL", n / (T / tsc) * 1e3, T / kb, p.tables / kb, p.header / kb, p.scan / kb, p.lanes / kb, p.meet / kb, p.replay / kb, p.single / kb,
 			(T - p.tables - p.header - p.scan - p.lanes - p.meet - p.replay - p.single) / kb, p.lanes * f / p.steps, 100.0 * p.useful / p.steps, p.replay * f / p.useful, p.meet * f / (p.meets + 1), p.tables * f / p.blocks, (double)(n - p.single_out) / p.useful, p.blocks, p.rounds, p.segments, p.failed, p.slow, p.fixes);

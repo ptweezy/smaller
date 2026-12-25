@@ -44,6 +44,7 @@
 #define ENTRY_TOTAL(n)	((u32)(n) << 26)
 #define ENTRY_INVALID	(62 | ENTRY_SPECIAL | ENTRY_NO_OFFSET | ENTRY_LONG | ENTRY_TOTAL(1))
 #define ENTRY_EOB(n)	(63 | ENTRY_SPECIAL | ENTRY_NO_OFFSET | ENTRY_TOTAL(n))
+#define FLAT_MASK	(ENTRY_TOTAL(63) | ENTRY_SPECIAL | ENTRY_NO_OFFSET)	/* bits used, number of literals */
 #define OFFSET_BITS_LONG 0x80
 #define OFFSET_DUMMY	0x100		/* index of the dummy entries */
 #define DUMMY_OFFSET	1024		/* where an entry without an offset copies from */
@@ -64,7 +65,11 @@ struct tables {
 	u32 offset_x[4 << OFFSET_BITS] ALIGNED(64);
 	struct canonical lc, oc;
 	unsigned litlen_bits;		/* index bits of 'litlen' */
-	u32 symbol_bits;		/* expected bits per symbol * 1024, if the code fits the data */
+	/* What to expect if the code fits the data, so if every code of n bits comes up once in 2^n symbols: */
+	u32 symbol_bits;		/* bits per symbol * 1024 */
+	u32 flat;			/* what most entries have in common under FLAT_MASK, or 0 */
+	bool long_matches;		/* more than a few matches are longer than SHORT_MATCH */
+	bool lanes_fit;			/* whether decoding in several places at once may work, see inflate_lanes.h */
 	u32 second[1 << LITLEN_BITS_MAX];	/* scratch */
 	u8 lens[NUM_LITLEN + NUM_OFFSET + 8];
 };

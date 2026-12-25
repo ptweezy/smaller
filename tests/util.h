@@ -102,10 +102,12 @@ static inline void assign(codes *c)
 /* Gives k random symbols of n, always including 'must' (if not negative), a random complete code. */
 static inline void random_code(rng *r, codes *c, int n, int k, int must, int max_len)
 {
-	uint8_t leaf[320]; int m = 1, shape = (int)below(r, 3);
+	uint8_t leaf[320]; int m = 1, shape = (int)below(r, 4);
 	leaf[0] = 0; c->n = n; memset(c->len, 0, sizeof c->len);
 	if (k < 2) k = 2;
-	while (m < k) { int i = shape == 0 ? (int)below(r, (uint32_t)m) : shape == 1 ? m - 1 - (int)below(r, m < 4 ? (uint32_t)m : 4) : (int)skewed(r, (uint32_t)m); if (leaf[i] >= max_len) { i = 0; while (leaf[i] >= max_len) i++; } leaf[m++] = ++leaf[i]; }
+	while (m < k) { int i = shape == 0 ? (int)below(r, (uint32_t)m) : shape == 1 ? m - 1 - (int)below(r, m < 4 ? (uint32_t)m : 4) : shape == 2 ? (int)skewed(r, (uint32_t)m) : 0;
+		if (shape == 3) for (int j = 1; j < m; j++) if (leaf[j] < leaf[i]) i = j;	/* all about the same length */
+		 if (leaf[i] >= max_len) { i = 0; while (leaf[i] >= max_len) i++; } leaf[m++] = ++leaf[i]; }
 	if (must >= 0) c->len[must] = leaf[--m];
 	while (m) { int s = (int)below(r, (uint32_t)n); while (c->len[s]) s = (s + 1) % n; c->len[s] = leaf[--m]; }
 	assign(c);
@@ -162,8 +164,11 @@ static inline size_t random_stream(rng *r, bitw *w, uint8_t *out, size_t cap)
 		}
 		int ls[288], nls = 0, ds[32], nds = 0; for (int i = 0; i < 286; i++) if (l.len[i] && i != 256) ls[nls++] = i;
 		for (int i = 0; i < 30; i++) if (d.len[i]) ds[nds++] = i;
-		for (int k = (int)skewed(r, 6000); nls && k-- > 0;) {
+		/* Now and then a very large block, and half of the time symbols as often as their codes are made for */
+		bool fitting = below(r, 2); int shortest = 15; for (int i = 0; i < nls; i++) if (l.len[ls[i]] < shortest) shortest = l.len[ls[i]];
+		for (int k = below(r, 20) ? (int)skewed(r, 6000) : 5000 + (int)below(r, 65000); nls && k-- > 0;) {
 			int s = ls[below(r, (uint32_t)nls)];
+			for (int tries = 0; fitting && tries < 100 && below(r, 1u << (l.len[s] - shortest)); tries++) s = ls[below(r, (uint32_t)nls)];
 			if (s < 256) { if (n == cap) break; out[n++] = (uint8_t)s; put_code(w, l.code[s], l.len[s]); continue; }
 			if (!nds) continue;
 			int x = s - 257, y = ds[below(r, (uint32_t)nds)]; uint32_t xe = below(r, 1u << G_lext[x]), ye = below(r, 1u << G_dext[y]); size_t len = G_lbase[x] + xe, dist = G_dbase[y] + ye;
@@ -173,6 +178,39 @@ static inline size_t random_stream(rng *r, bitw *w, uint8_t *out, size_t cap)
 		}
 		put_code(w, l.code[256], l.len[256]);
 	}
+	return n;
+}
+/* A valid stream with a block that contains the end of that block and the header of another one, but not where a symbol
+ * starts: 'fakes' times among random literals. Returns the size of the output. */
+static inline size_t fake_ends_stream(rng *r, bitw *w, uint8_t *out, size_t cap, int fakes)
+{
+	size_t n = 0; codes l, d, l2, d2; uint8_t bits[8 * 600], buf[600];
+	do random_code(r, &l, 257, 257, 256, 14); while (l.len[256] < 8);
+	random_code(r, &d, 30, 2 + (int)below(r, 28), -1, 9);
+	put(w, 0, 1); put(w, 2, 2); put_dynamic_header(r, w, &l, &d);
+	for (int k = 0; k <= fakes; k++) {
+		for (int i = 3000 + (int)below(r, 30000); i-- && n < cap;) { uint8_t c = (uint8_t)rnd(r); out[n++] = c; put_code(w, l.code[c], l.len[c]); }
+		if (k == fakes) break;
+		for (bool done = false; !done;) {
+			/* some bits, the code of the end, and a header; then decode all that as literals */
+			bitw f = { buf, sizeof buf, 0 }; int skip = 1 + (int)below(r, 7), m = 0; size_t at = 0; uint8_t lit[8 * 600];
+			put(&f, (uint32_t)rnd(r) & 127, skip); put_code(&f, l.code[256], l.len[256]); put(&f, 0, 1); put(&f, 2, 2);
+			random_code(r, &l2, 286, 2 + (int)below(r, 100), 256, 12); random_code(r, &d2, 30, 2 + (int)below(r, 28), -1, 12); put_dynamic_header(r, &f, &l2, &d2);
+			put(&f, (uint32_t)rnd(r), 16);
+			for (size_t i = 0; i < f.bits; i++) bits[i] = buf[i / 8] >> i % 8 & 1;
+			while (at + 14 < f.bits) {
+				uint32_t c = 0; int s = -1, len = 0;
+				while (s < 0) { c = c << 1 | bits[at++]; len++; for (int i = 0; i < 257; i++) if (l.len[i] == len && l.code[i] == c) s = i; }
+				if (s == 256) break;
+				lit[m++] = (uint8_t)s;
+			}
+			if (at + 14 < f.bits || n + (size_t)m > cap) { if (n + sizeof lit > cap) break; continue; }
+			for (int i = 0; i < m; i++) { out[n++] = lit[i]; put_code(w, l.code[lit[i]], l.len[lit[i]]); }
+			done = true;
+		}
+	}
+	put_code(w, l.code[256], l.len[256]);
+	put(w, 1, 1); put(w, 1, 2); put(w, 0, 7);	/* an empty last block, because the search for the end isn't used in that one */
 	return n;
 }
 #endif
