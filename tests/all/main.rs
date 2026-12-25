@@ -2,6 +2,7 @@
 #[path = "../util/mod.rs"]
 mod util;
 
+mod big;
 #[cfg(not(miri))]
 mod checksum;
 #[cfg(not(miri))]
@@ -12,7 +13,6 @@ mod decompress;
 mod exhaustive;
 #[cfg(not(miri))]
 mod files;
-mod huge;
 mod interface;
 mod plain;
 #[cfg(not(miri))]

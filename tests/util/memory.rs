@@ -1,5 +1,4 @@
 //! Buffers whose neighbourhood can't be touched unnoticed
-#![allow(clippy::undocumented_unsafe_blocks)] // Everything here is about mmap().
 
 /// Where a buffer lies
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +31,7 @@ mod map {
     const ANONYMOUS: c_int = if cfg!(target_os = "macos") { 0x1000 } else { 0x20 };
 
     pub fn page() -> usize {
+        // SAFETY: this is always allowed.
         unsafe { getpagesize() as usize }
     }
 
@@ -59,6 +59,7 @@ mod map {
             let size = size.next_multiple_of(page());
             let whole_size = size + 2 * page();
             assert!([unit, at.start, at.end].iter().all(|n| n.is_multiple_of(page())) && at.end <= size);
+            // SAFETY: the system chooses where the memory lies, and everything else stays inside of that.
             unsafe {
                 let whole = mmap(std::ptr::null_mut(), whole_size, NONE, PRIVATE | ANONYMOUS, -1, 0);
                 assert!(whole as isize != -1, "mmap failed");
@@ -81,11 +82,13 @@ mod map {
             }
         }
         pub fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: `with_file` has made all but the first and the last page accessible, and nobody else has a pointer.
             unsafe { std::slice::from_raw_parts_mut(self.whole.add(page()), self.whole_size - 2 * page()) }
         }
     }
     impl Drop for Guarded {
         fn drop(&mut self) {
+            // SAFETY: this is what mmap() returned, and no slice of it can be left.
             unsafe { munmap(self.whole.cast(), self.whole_size) };
         }
     }

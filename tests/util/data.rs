@@ -3,7 +3,9 @@ use super::rng::Rng;
 use super::stream::{LENGTHS, OFFSETS};
 use std::collections::HashSet;
 
-pub const NUM_KINDS: usize = 19;
+pub const NUM_KINDS: usize = 20;
+/// The kinds behind these contain the text of some files in this folder, so they change when those do.
+pub const NUM_FIXED: usize = 18;
 
 /// `n` bytes of a random kind
 pub fn any(r: &mut Rng, n: usize) -> Vec<u8> {
@@ -97,7 +99,7 @@ fn add(r: &mut Rng, kind: usize, n: usize, v: &mut Vec<u8>) {
             let rare = r.pick(&[10, 100, 1000]);
             v.extend((0..n).map(|_| if r.one_in(rare) { r.byte() } else { b'a' }));
         }
-        // two kinds of bytes: a block with nearly equal code lengths
+        // like Base64: all codes have the same length
         10 => v.extend((0..n).map(|_| r.pick(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))),
         // hexadecimal numbers that go up
         11 => {
@@ -137,19 +139,22 @@ fn add(r: &mut Rng, kind: usize, n: usize, v: &mut Vec<u8>) {
         14 => v.extend((0..n).map(|_| 144 + r.below(112) as u8)),
         // frequencies that make the longest codes possible: every byte is as common as the two next ones together
         15 => {
-            let shift = r.next64();
+            let shift = r.byte();
             v.extend((0..n).map(|_| {
+                let mut b = shift;
                 // The golden ratio's powers do the same as Fibonacci's numbers.
-                let x = (r.below(1 << 30) as f64 + 1.0) / (1u64 << 30) as f64;
-                (-x.ln() / 0.481_211_825) as u64 ^ shift
-            } as u8));
+                while r.below(1000) < 618 {
+                    b = b.wrapping_add(1);
+                }
+                b
+            }));
         }
-        // this program's text: something that isn't made up
+        // noise in which some bytes are more common. With up to about 1000 of them, any type of block can be the best.
         16 => {
-            const TEXTS: [&str; 3] = [include_str!("data.rs"), include_str!("stream.rs"), include_str!("reference.rs")];
-            let text = r.pick(&TEXTS).as_bytes();
-            let at = r.below(text.len());
-            v.extend(text.iter().cycle().skip(at).take(n));
+            let common: Vec<u8> = (0..1 + r.skewed(4)).map(|_| if r.one_in(3) { 0 } else { r.byte() }).collect();
+            let (share, first, others) = (r.below(100), r.below(256), r.range(1, 256));
+            let mut byte = || if r.below(100) < share { r.pick(&common) } else { (first + r.below(others)) as u8 };
+            v.extend((0..n).map(|_| byte()));
         }
         // noise that comes again just inside or outside of the window, or where 16-bit positions start again
         17 => {
@@ -161,6 +166,13 @@ fn add(r: &mut Rng, kind: usize, n: usize, v: &mut Vec<u8>) {
                 }
                 v.extend((0..r.skewed(50)).map(|_| r.byte()));
             }
+        }
+        // this program's text: something that isn't made up
+        18 => {
+            const TEXTS: [&str; 3] = [include_str!("data.rs"), include_str!("stream.rs"), include_str!("reference.rs")];
+            let text = r.pick(&TEXTS).as_bytes();
+            let at = r.below(text.len());
+            v.extend(text.iter().cycle().skip(at).take(n));
         }
         // a mix of all others
         _ => {

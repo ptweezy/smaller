@@ -3,6 +3,7 @@
 //! `JOBS=0 cargo test --release --test all slow::slowest -- --ignored --nocapture`
 use crate::util::check::Tester;
 use crate::util::harness::random_cases;
+use crate::util::native::Settings;
 use crate::util::random;
 use crate::util::stream::*;
 use crate::util::subject::{self, Decompressor};
@@ -45,10 +46,20 @@ fn uniform(r: &mut Rng) -> Stream {
     s
 }
 
+/// A stream, and how many nanoseconds it takes the newest code, the plain one, and zlib
+#[derive(Clone, Copy)]
+struct Times {
+    case: u64,
+    input: usize,
+    output: usize,
+    new: f64,
+    plain: f64,
+    zlib: f64,
+}
+
 #[test]
 #[ignore = "measures time"]
 fn slowest() {
-    // (case, bytes on both sides, output, newest and plain code in ns per byte, zlib)
     let results = RefCell::new(Vec::new());
     random_cases(400, |t| {
         let (stream, size) = match t.case % 4 {
@@ -67,13 +78,12 @@ fn slowest() {
             _ => {
                 let plain = data::any(&mut t.rng, 300_000);
                 let level = 1 + t.rng.below(9) as i32;
-                let set = crate::util::native::Settings { level, strategy: 0, mem: 8, window_bits: 15 };
-                let Some(zlib) = &t.zlib else { return };
+                let set = Settings { level, strategy: 0, mem: 8, window_bits: 15 };
+                let zlib = t.zlib.as_ref().expect("this needs zlib");
                 (zlib.compress(Format::Raw, set, &[(&plain, 0)]), plain.len())
             }
         };
-        let bytes = stream.len() + size;
-        if bytes < 20_000 {
+        if stream.len() + size < 20_000 {
             return;
         }
         let mut output = vec![0; size];
@@ -82,23 +92,21 @@ fn slowest() {
         let mut zlib = f64::MAX;
         for _ in 0..3 {
             let start = Instant::now();
-            t.zlib.as_mut().unwrap().decompress(Format::Raw, &stream, &mut output);
+            t.zlib.as_mut().expect("this needs zlib").decompress(Format::Raw, &stream, &mut output);
             zlib = zlib.min(start.elapsed().as_nanos() as f64);
         }
-        results.borrow_mut().push((t.case, stream.len(), size, new, plain, zlib));
+        results.borrow_mut().push(Times { case: t.case, input: stream.len(), output: size, new, plain, zlib });
     });
     let mut results = results.into_inner();
-    let show = |title: &str, results: &[(u64, usize, usize, f64, f64, f64)]| {
+    let mut show = |title: &str, badness: fn(&Times) -> f64| {
         println!("{title}\ncase   input  output    new  plain   zlib   (us)");
-        for (case, input, output, new, plain, zlib) in results.iter().take(12) {
-            println!("{case:4} {input:7} {output:7} {:6.0} {:6.0} {:6.0}", new / 1e3, plain / 1e3, zlib / 1e3);
+        results.sort_by(|a, b| badness(b).total_cmp(&badness(a)));
+        for t in results.iter().take(12) {
+            let [new, plain, zlib] = [t.new, t.plain, t.zlib].map(|ns| ns / 1e3);
+            println!("{:4} {:7} {:7} {new:6.0} {plain:6.0} {zlib:6.0}", t.case, t.input, t.output);
         }
     };
-    results.sort_by(|a, b| (b.3 / b.4).total_cmp(&(a.3 / a.4)));
-    show("the newest code loses against the plain one:", &results);
-    results.sort_by(|a, b| (b.3 / b.5).total_cmp(&(a.3 / a.5)));
-    show("it loses against zlib:", &results);
-    let per_byte = |r: &(u64, usize, usize, f64, f64, f64)| r.3 / (r.1 + r.2) as f64;
-    results.sort_by(|a, b| per_byte(b).total_cmp(&per_byte(a)));
-    show("it needs the most time per byte of input and output:", &results);
+    show("the newest code loses against the plain one:", |t| t.new / t.plain);
+    show("it loses against zlib:", |t| t.new / t.zlib);
+    show("it needs the most time per byte of input and output:", |t| t.new / (t.input + t.output) as f64);
 }

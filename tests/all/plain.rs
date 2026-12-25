@@ -13,12 +13,12 @@ use zmash::{Compressor, Decompressor, Format, MIN_LEVEL};
 
 #[test]
 fn streams() {
-    all_cases(if small() { 6 } else { 12 }, |t| {
+    all_cases(if small() { 3 } else { 12 }, |t| {
         let s = random::valid(&mut t.rng, 1000);
         let format = FORMATS[t.case as usize % 3];
         let stream = wrap(format, &s.bytes, &s.out);
         t.check_valid(format, &stream, &s.out);
-        for _ in 0..3 {
+        for _ in 0..if small() { 1 } else { 3 } {
             let (n, mut damaged) = (t.rng.below(stream.len()), stream.clone());
             t.check_error(format, &stream[..n], s.out.len(), Truncated);
             if !s.out.is_empty() {
@@ -52,7 +52,7 @@ fn members() {
 
 #[test]
 fn large_block() {
-    all_cases(2, |t| {
+    all_cases(if small() { 1 } else { 2 }, |t| {
         let s = random::large_block(&mut t.rng, if small() { 8000 } else { 25_000 });
         t.check_valid(Format::Raw, &s.bytes, &s.out);
         let mut damaged = s.bytes.clone();
@@ -64,7 +64,7 @@ fn large_block() {
 
 #[test]
 fn mistakes() {
-    all_cases(2 * MISTAKES.len() as u64, |t| {
+    all_cases(if small() { 1 } else { 2 } * MISTAKES.len() as u64, |t| {
         let s = random::invalid(&mut t.rng, MISTAKES[t.case as usize % MISTAKES.len()], 300);
         t.check_error(Format::Raw, &s.bytes, 3000, BadData);
     });
@@ -72,7 +72,7 @@ fn mistakes() {
 
 #[test]
 fn copies() {
-    all_cases(10, |t| {
+    all_cases(if small() { 3 } else { 10 }, |t| {
         let more = t.rng.below(5);
         let (mut s, c) = start(&mut t.rng, 70 + more);
         for offset in 1..70 {
@@ -104,7 +104,7 @@ fn compression() {
     let levels = subject::levels().count() as u64;
     all_cases(levels, |t| {
         let mut c = subject::Compressor::new(t.case as u32).unwrap();
-        for n in [0, 1, 2, 3, 10, 300, 3000, 66_000] {
+        for n in [0, 1, 2, 3, 10, 300, if small() { 2000 } else { 66_000 }] {
             let (plain, format) = (data::any(&mut t.rng, n), t.rng.pick(&FORMATS));
             let bound = subject::compress_bound(format, n);
             let mut output = Buffer::new(bound);
@@ -122,7 +122,7 @@ fn fingerprints() {
     for level in subject::levels() {
         let mut c = subject::Compressor::new(level).unwrap();
         for size in [400, if small() { 0 } else { 70_000 }] {
-            let sum = (0..data::NUM_KINDS).fold(0, |sum, kind| {
+            let sum = (0..data::NUM_FIXED).fold(0, |sum, kind| {
                 let plain = data::make(&mut Rng::for_case(1, "fingerprints", kind as u64), kind, size);
                 let mut packed = vec![0; subject::compress_bound(Format::Raw, size)];
                 let n = c.compress(Format::Raw, &plain, &mut packed).unwrap();

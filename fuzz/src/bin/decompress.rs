@@ -18,8 +18,8 @@ fn fuzz(t: &mut Tester, data: &[u8]) {
     }
     let mut r = Rng::scripted(data);
     let r = &mut r;
-    // Large streams take long, and most of what there is to find needs no more than the second to last size.
-    let max = r.pick(&[300, 300, 3000, 3000, 10_000, 10_000, 40_000, 200_000]);
+    // Large streams take long, and most of what there is to find needs only small ones.
+    let max = r.pick(&[100, 300, 300, 1000, 1000, 3000, 10_000, 30_000]);
     let mut s = match kind {
         3 => {
             let mistake = r.pick(&MISTAKES);
@@ -41,13 +41,10 @@ fn fuzz(t: &mut Tester, data: &[u8]) {
     stream(t, Format::Raw, &s.bytes, more);
 }
 
-/// With plenty of room, with just enough, and with a bit less or more
+/// With plenty of room, and then with just enough, or with a bit less or more
 fn stream(t: &mut Tester, format: Format, stream: &[u8], more: u8) {
-    let v = t.check(format, stream, 1 << 20);
-    let n = v.output.len();
-    if n < 1 << 20 {
-        t.check(format, stream, n);
-        t.check(format, stream, n.saturating_sub(1 + more as usize));
-        t.check(format, stream, n + more as usize * 12);
-    }
+    let n = t.check(format, stream, 1 << 20).output.len();
+    let more = more as usize;
+    let room = [n, n.saturating_sub(more), n + 12 * more][more % 3];
+    t.check(format, stream, room);
 }

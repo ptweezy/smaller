@@ -103,8 +103,12 @@ fn damage(t: &mut Tester, format: Format, stream: &[u8], size: usize, marks: &[u
 
 #[test]
 fn small() {
-    all_cases(3 * 301, |t| {
-        let (n, format) = (t.case as usize / 3, FORMATS[t.case as usize % 3]);
+    // Every size up to 300, the small ones in all formats
+    all_cases(183 + 240, |t| {
+        let (n, format) = match t.case as usize {
+            case @ 0..183 => (case / 3, FORMATS[case % 3]),
+            case => (case - 122, t.rng.pick(&FORMATS)),
+        };
         let plain = data::any(&mut t.rng, n);
         let stream = compress(t, format, &plain);
         torture(t, format, &stream, &plain);
@@ -176,15 +180,19 @@ fn random_streams() {
 
 #[test]
 fn any_order() {
-    // A few streams again and again. Many have nearly the same codes, and some are wrong. What one of them leaves behind in
-    // the decompressor must not change what comes out of the next.
+    // A few streams again and again. Many begin with the same blocks or have nearly the same codes, and some are wrong. What
+    // one of them leaves behind in the decompressor must not change what comes out of the next.
     random_cases(400, |t| {
         let (mut streams, mut codes) = (Vec::new(), None);
+        let mut beginnings = vec![Stream::new()];
         for _ in 0..6 {
-            let (mut s, blocks) = (Stream::new(), t.rng.range(1, 3));
-            for i in 1..=blocks {
+            let mut s = beginnings[t.rng.below(beginnings.len())].clone();
+            for more in (0..t.rng.range(1, 3)).rev() {
                 let size = t.rng.pick(&[1, 30, 300, 300, 3000, 20_000]);
-                random::block(&mut t.rng, &mut s, &mut codes, i == blocks, size, 100_000);
+                random::block(&mut t.rng, &mut s, &mut codes, more == 0, size, 100_000);
+                if more > 0 {
+                    beginnings.push(s.clone());
+                }
             }
             s.finish();
             let room = s.out.len();

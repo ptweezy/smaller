@@ -13,7 +13,7 @@ agree. zlib comes from the system (`libz.so.1`), at run time.
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
 | `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, the edges of the window |
-| `all/huge.rs` | more than 4 GB, in little memory |
+| `all/big.rs` | more than 4 GB, in little memory |
 | `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
 | `all/checksum.rs` | all lengths, alignments and starting values |
 | `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
@@ -40,6 +40,8 @@ Environment variables:
 | `JUDGES="a.so b.so"` | more libraries that have to decode what the compressor makes, and whose streams are tried, too. They are built with `bench/library.h`. |
 | `CORPUS="folder file"` | real files for the ignored test `files` |
 | `LIBRARY=/path/libzmash.so` | tests a library with the C interface instead of the crate |
+| `UPDATE=1` | `sizes_before` writes down how large each level's output is now, for large and for small inputs. It fails if that gets more than 0.5% worse, because a match finder with a mistake still makes valid streams. New levels and new kinds of data aren't checked until this has run. |
+| `EXACT=1` | `sizes_before` fails if any size is another one than what `UPDATE=1` has written down, even if it is better. Run on several computers, that shows whether all of them make the same output. |
 
 ## Tests of the tests
 
@@ -57,5 +59,9 @@ On Apple's CPUs, the compiler may use everything that an M1 has, so there is onl
 `cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer: the
 compressor's output doesn't depend on the CPU.
 
-`tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. `tests/i686.sh` runs all
-tests as a 32-bit program.
+`tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. It takes several minutes
+for each. `tests/i686.sh` runs all tests as a 32-bit program.
+
+Miri knows neither assembly nor most of AVX-512. Valgrind finds decisions that depend on memory without a value there, too:
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q --error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test
+--release --test all -- --skip small_stack --skip big::`

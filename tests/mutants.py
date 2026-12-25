@@ -5,9 +5,9 @@ mutants.py [--count N] [--seed S] [--jobs J] [--minutes M] [--only REGEX] [--whe
 
 TREE is a checkout of this repository (this one if it isn't given), or the C version with its sources in src/. The
 mistakes go into copies of it, never into TREE. The tests are those of this checkout. They load each copy as a shared
-library through the C interface. Those that fail without a mistake, with as many of them side by side as later, are left
-out. --only picks files, --where picks lines. Mistakes that don't compile, or that give the same machine code, don't
-count.
+library through the C interface, and for mistakes in that, capi.sh runs, too. If they all pass, the library's own unit
+tests have a try. Tests that fail without a mistake, with as many of them side by side as later, are left out. --only picks
+files, --where picks lines. Mistakes that don't compile, or that give the same machine code, don't count.
 """
 import argparse, hashlib, os, pathlib, queue, random, re, shutil, subprocess, sys, tempfile, threading, time
 
@@ -51,7 +51,7 @@ ASSEMBLY = {
 
 # The line of a failure's report that says the most
 REASON = (r"^(?!note|thread|\S+ failed, )"
-          r"(.*(?:instead of|wrong|signal|disagree|has happened|something was|panicked).*)$")
+          r"(.*(?:instead of|wrong|signal|disagree|has happened|something was|panicked|dumped).*)$")
 
 
 def mask(text):
@@ -142,12 +142,14 @@ class Copy:
             toml.write_text(re.sub(r"\n\[\[example\]\]\n(.+\n)+", "\n", toml.read_text()))
             with open(folder / "capi/src/lib.rs", "a") as f:
                 f.write(RUST)
+            for name in ("capi.c", "portable.c", "capi.sh"):
+                shutil.copy(HERE / "tests" / name, folder / "tests")
+        self.env = {"CARGO_TARGET_DIR": str(self.folder / "target"), "RUSTFLAGS": "-Awarnings"}
 
     def build(self):
         """Returns the library's path, or None if it doesn't compile"""
         if self.rust:
-            env = {"CARGO_TARGET_DIR": str(self.folder / "target"), "RUSTFLAGS": "-Awarnings"}
-            status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi"], self.folder, env)
+            status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi"], self.folder, self.env)
             name = "libzmash.dylib" if sys.platform == "darwin" else "libzmash.so"
             library = self.folder / "target/release" / name
         else:
@@ -158,16 +160,26 @@ class Copy:
         self.errors = text
         return None if status else library
 
+    def test_from_c(self):
+        return run(["bash", "tests/capi.sh"], self.folder, self.env) if self.rust else (0, "")
+
+    def unit_tests(self):
+        """Those inside of the library. They can hang."""
+        if not self.rust:
+            return 0, ""
+        status, text = run(["cargo", "test", "-q", "--release", "--lib"], self.folder, self.env, 200)
+        return (0, "") if "could not compile" in text else (status, text)
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--count", type=int, default=50)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 1) // 4), help="how many mistakes at a time")
-    p.add_argument("--only", default="", help="only files whose path contains this")
-    p.add_argument("--where", default="", help="only lines that contain this")
+    p.add_argument("--only", default="", help="only files whose path matches this")
+    p.add_argument("--where", default="", help="only lines that match this")
     p.add_argument("--minutes", type=float, default=1e9, help="starts no more tests after this time")
-    p.add_argument("--skip", action="append", default=[], help="tests to leave out, such as `huge`, which takes long")
+    p.add_argument("--skip", action="append", default=[], help="tests to leave out, such as `big::`, which take long")
     p.add_argument("--list", action="store_true", help="only shows some of the mistakes")
     p.add_argument("tree", nargs="?", type=pathlib.Path, default=HERE)
     a = p.parse_args()
@@ -222,8 +234,13 @@ def main():
         t = time.time()
         status, output = 1, f"the library doesn't compile:\n{copy.errors}"
         if original:
+            status, output = copy.test_from_c()
+        if original and not status:
             status, output = run([tests[0], *skipped(a.skip)], HERE, {**env, "LIBRARY": str(original)}, 900)
+        units = not copy.unit_tests()[0]
         with lock:
+            if not units:
+                print(f"copy {k}: LEFT OUT the unit tests, because they fail without a mistake", flush=True)
             print(f"copy {k} without a mistake: exit code {status} after {time.time() - t:.0f} s", flush=True)
             failed = re.findall(r"^test (\S+) \.\.\. FAILED", output, re.M)
             left_out.update(failed)
@@ -249,10 +266,16 @@ def main():
             result = None
             if library and code(library) != same:
                 t = time.time()
-                status, output = run(command, HERE, {**env, "LIBRARY": str(library)}, 900)
-                by = re.findall(r"^(\S+::\S+) failed, |^test (\S+::\S+) \.\.\. FAILED", output, re.M)
+                status, output = copy.test_from_c() if name.startswith("capi") else (0, "")
+                by = ["capi.sh"]
+                if not status:
+                    status, output = run(command, HERE, {**env, "LIBRARY": str(library)}, 900)
+                    by = re.findall(r"\bin (\w+::\w+), case", output) or re.findall(r"(\w+::\w+) \.\.\. FAILED", output)
+                if not status and units:
+                    status, output = copy.unit_tests()
+                    by = re.findall(r"^---- (\S+) stdout", output, re.M) or ["a unit test"]
                 why = re.findall(REASON, output, re.M)
-                result = (status, "".join(by[0]) if by else "", (why or [""])[0][:120], time.time() - t)
+                result = (status, by[0] if by else "", (why or [""])[0][:120], time.time() - t)
             path.write_text(text)
             with lock:
                 useless[1] -= 1
@@ -263,7 +286,7 @@ def main():
                 # A failure that no test reports could be the machine's.
                 word = "MISSED" if not result[0] else "caught" if result[1] else "UNCLEAR"
                 print(word, describe(name, text, start, end, new), flush=True)
-                print(f"       {result[3]:.0f} s, {result[1]}: {result[2]}", flush=True)
+                print(f"       {result[3]:.0f} s" + (f", {result[1]}: {result[2]}" if result[0] else ""), flush=True)
                 if word == "caught":
                     by_test[result[1]] = by_test.get(result[1], 0) + 1
                 elif word == "MISSED":

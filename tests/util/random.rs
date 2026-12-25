@@ -1,4 +1,5 @@
 //! Random streams: valid ones, and some with exactly one mistake
+use super::harness::small;
 use super::rng::Rng;
 use super::stream::*;
 
@@ -122,23 +123,25 @@ impl<'a> Filler<'a> {
             if sym == EOB || sym > 285 {
                 continue;
             }
-            let fits = |m: &Match| m.offset() <= done && m.len() <= room;
             let again = last.and_then(|l| l.1).filter(|m: &Match| m.len_sym == sym && !r.one_in(100));
-            let mut m = again.or_else(|| self.any_match(r, sym));
+            let Some(mut m) = again.or_else(|| self.any_match(r, sym)) else { continue };
             if done > 0 && r.one_in(self.far) {
                 // The first byte of the output, or of the window
                 let far = Match::new(3, done.min(32768));
                 if self.c.offset.has(far.offset_sym) {
-                    m = m.map(|m| Match { offset_sym: far.offset_sym, offset_extra: far.offset_extra, ..m });
+                    m = Match { offset_sym: far.offset_sym, offset_extra: far.offset_extra, ..m };
                 }
             }
-            for _ in 0..10 {
-                if m.as_ref().is_some_and(fits) {
-                    break;
-                }
-                m = self.any_match(r, sym);
+            if m.offset() > done {
+                // Any other that is possible here
+                let first = |s: usize| OFFSETS[s].0 as usize;
+                let possible = self.offsets.iter().copied().filter(|&s| first(s) <= done);
+                let k = r.below(possible.clone().count());
+                let Some(offset_sym) = possible.clone().nth(k) else { continue };
+                let max = ((1 << OFFSETS[offset_sym].1) - 1).min(done - first(offset_sym));
+                m = Match { offset_sym, offset_extra: r.range(0, max) as u32, ..m };
             }
-            if let Some(m) = m.filter(fits) {
+            if m.len() <= room {
                 s.matched(self.c, m);
                 last = Some((sym, Some(m)));
             }
@@ -170,7 +173,12 @@ fn block_size(r: &mut Rng) -> usize {
 pub fn valid(r: &mut Rng, max_out: usize) -> Stream {
     let mut s = Stream::new();
     let tiny = r.one_in(12);
-    let num = if tiny { r.range(5, 200) } else { 1 + r.skewed(6) };
+    // Every block has tables, which take long to build in Miri.
+    let num = match (tiny, small()) {
+        (true, false) => r.range(5, 200),
+        (true, true) => 5,
+        (false, _) => 1 + r.skewed(6),
+    };
     let mut codes = None;
     for i in 0..num {
         let size = if tiny { r.skewed(12) } else { block_size(r) };

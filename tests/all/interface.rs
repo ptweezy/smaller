@@ -8,6 +8,7 @@ use crate::util::stream::wrap;
 use crate::util::{data, subject};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::hint::black_box;
 use zmash::DecompressError::{BadData, NoSpace, Truncated};
 use zmash::{Compressor, Decompressed, Decompressor, Format, MAX_LEVEL, MIN_LEVEL};
 
@@ -30,13 +31,16 @@ fn allowed() -> bool {
 // SAFETY: it does what the system's allocator does, or returns null, which is always allowed.
 unsafe impl GlobalAlloc for Memory {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        // SAFETY: the caller promises the same as this needs, here and below.
         if allowed() { unsafe { System.alloc(l) } } else { std::ptr::null_mut() }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        // SAFETY: see above
         if allowed() { unsafe { System.alloc_zeroed(l) } } else { std::ptr::null_mut() }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         IN_USE.set(IN_USE.get() - 1);
+        // SAFETY: see above
         unsafe { System.dealloc(p, l) }
     }
 }
@@ -45,10 +49,13 @@ static MEMORY: Memory = Memory;
 
 /// Runs this with so many allocations. After those, there is no memory left.
 fn with_allocations<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let (mut f, mut r) = (Some(f), None);
+    let mut call = || r = f.take().map(|f| f());
     LEFT.set(n);
-    let r = f();
+    // The compiler may assume that an allocation changes none of our variables, so it must not know what this calls.
+    black_box::<&mut dyn FnMut()>(&mut call)();
     LEFT.set(usize::MAX);
-    r
+    r.unwrap()
 }
 
 #[test]
@@ -83,6 +90,17 @@ fn usual() {
     assert!(zmash::NoSpace.to_string().contains("too small"));
 }
 
+/// The bound is the largest size that is possible, and not just a safe guess: level 0 makes exactly that.
+#[test]
+fn bound() {
+    let mut c = Compressor::new(0).unwrap();
+    for n in [0, 1, 65534, 65535, 65536, 2 * 65535, 2 * 65535 + 1].into_iter().take(if small() { 2 } else { 7 }) {
+        for format in FORMATS {
+            assert_eq!(c.compress_to_vec(format, &vec![0; n]).len(), zmash::compress_bound(format, n), "{n} bytes");
+        }
+    }
+}
+
 /// The header for C says the same as the crate.
 #[test]
 fn header_for_c() {
@@ -99,7 +117,8 @@ fn header_for_c() {
 fn needs<T>(what: &str, f: impl Fn() -> Option<T>) -> usize {
     for n in 0.. {
         let before = IN_USE.get();
-        if with_allocations(n, &f).is_some() {
+        // The compiler can leave out an allocation that nobody uses.
+        if with_allocations(n, || black_box(f()).is_some()) {
             assert_eq!(IN_USE.get(), before, "{what} leaks memory");
             return n;
         }
@@ -212,8 +231,8 @@ fn threads() {
 fn long_life() {
     all_cases(1, |t| {
         let mut d = subject::Decompressor::new();
-        for _ in 0..if small() { 5 } else { 3000 } {
-            let s = random::valid(&mut t.rng, 3000);
+        for _ in 0..if small() { 4 } else { 3000 } {
+            let s = random::valid(&mut t.rng, if small() { 500 } else { 3000 });
             let n = if t.rng.one_in(3) { t.rng.below(s.bytes.len()) } else { s.bytes.len() };
             let mut out: Vec<u8> = s.out.iter().map(|b| !b).collect();
             let done = d.decompress(Format::Raw, &s.bytes[..n], &mut out);

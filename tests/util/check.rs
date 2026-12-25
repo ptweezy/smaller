@@ -6,6 +6,7 @@ use super::rng::Rng;
 use super::stream::Stream;
 use super::subject::{self, Decompressor};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use zmash::DecompressError::{BadData, NoSpace};
 use zmash::{DecompressError, Decompressed, Format};
@@ -32,7 +33,7 @@ pub struct Tester {
 
 impl Tester {
     pub fn new(name: &'static str) -> Tester {
-        CURRENT.name.store(Box::leak(Box::new(name)) as *const &str as usize, Relaxed);
+        *NAME.lock().unwrap() = name;
         let variants = subject::variants();
         Tester {
             rng: Rng::new(0),
@@ -167,8 +168,9 @@ impl Tester {
     pub fn check_valid(&mut self, format: Format, stream: &[u8], plain: &[u8]) {
         let v = self.check(format, stream, plain.len());
         set_current(format, stream, plain.len());
-        assert_eq!(v.result, Ok(Decompressed { read: stream.len(), written: plain.len() }), "the test is wrong");
-        assert!(v.output == plain, "the test is wrong: this isn't what the stream was made from");
+        let maker = "Whoever made this stream is wrong: the compressor, or the test";
+        assert_eq!(v.result, Ok(Decompressed { read: stream.len(), written: plain.len() }), "{maker}");
+        assert!(v.output == plain, "{maker}. It stands for something else");
         let mut longer = stream.to_vec();
         if self.places.one_in(4) {
             longer.extend(stream); // like in files of several streams
@@ -209,7 +211,6 @@ impl Tester {
 
 /// What is being checked right now, for reports of crashes
 struct Current {
-    name: AtomicUsize,
     case: AtomicUsize,
     format: AtomicUsize,
     stream: AtomicUsize,
@@ -218,8 +219,8 @@ struct Current {
     variant: AtomicUsize,
     places: [AtomicUsize; 2],
 }
+static NAME: Mutex<&str> = Mutex::new("");
 static CURRENT: Current = Current {
-    name: AtomicUsize::new(0),
     case: AtomicUsize::new(0),
     format: AtomicUsize::new(0),
     stream: AtomicUsize::new(0),
@@ -257,12 +258,10 @@ fn set_run(variant: u32, from: Place, to: Place) {
 
 /// Says what was being checked, and how to repeat it.
 fn describe() {
-    let name = CURRENT.name.load(Relaxed);
-    if name == 0 {
+    let name = *NAME.lock().unwrap();
+    if name.is_empty() {
         return;
     }
-    // SAFETY: it came from Box::leak().
-    let name: &str = unsafe { *(name as *const &str) };
     let (seed, case) = (super::harness::seed(), CURRENT.case.load(Relaxed));
     let target = "cargo test --release --test all";
     eprintln!("in {name}, case {case}. Again: SEED={seed} CASE={case} {target} {name} -- --exact --include-ignored");

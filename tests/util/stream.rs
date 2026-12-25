@@ -169,7 +169,7 @@ impl Sampler {
 }
 
 /// A stream that is being written, and what it stands for
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Stream {
     pub bytes: Vec<u8>,
     pending: u64,
@@ -531,7 +531,7 @@ impl Codes {
     fn clone_valid(&self) -> Codes {
         let mut litlen = self.litlen.len.clone();
         litlen.truncate(286);
-        // 286 and 287 had 8 bits each: one symbol of 9 bits gets 7 instead, or rather, two of 8 bits lose one.
+        // 286 and 287 had codes of 8 bits. Two others of 8 bits get 7 instead, so that the code stays complete.
         litlen[280] = 7;
         litlen[281] = 7;
         let mut offset = self.offset.len.clone();

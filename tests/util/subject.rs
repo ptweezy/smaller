@@ -23,8 +23,8 @@ struct Foreign {
     compress_bound: extern "C" fn(c_int, usize) -> usize,
     crc32: Checksum,
     adler32: Checksum,
-    /// All features of the CPU, and how to pretend that there are fewer
-    features: u32,
+    /// The features of the CPU, and how to pretend that there are fewer
+    detect: Option<extern "C" fn() -> u32>,
     limit: Option<Limit>,
 }
 #[derive(Clone, Copy)]
@@ -34,6 +34,7 @@ enum Limit {
 }
 // SAFETY: functions, and a variable that is only written while nothing else runs
 unsafe impl Sync for Foreign {}
+// SAFETY: as above
 unsafe impl Send for Foreign {}
 
 fn foreign() -> Option<&'static Foreign> {
@@ -57,7 +58,7 @@ fn load(path: &str) -> Foreign {
             compress_bound: l.get("zmash_compress_bound").unwrap(),
             crc32: l.get("zmash_crc32").unwrap(),
             adler32: l.get("zmash_adler32").unwrap(),
-            features: detect.map_or(1, |f| f()),
+            detect,
             limit: function.map(Limit::Function).or(variable.map(Limit::Variable)),
         }
     }
@@ -72,7 +73,7 @@ pub fn is_crate() -> bool {
 pub fn features() -> u32 {
     match foreign() {
         None => zmash::internals::cpu_features(),
-        Some(f) => f.features,
+        Some(f) => f.detect.map_or(1, |detect| detect()),
     }
 }
 /// Makes the library believe that the CPU has only those of its features that are in `mask`.
@@ -81,7 +82,7 @@ pub fn limit_features(mask: u32) {
         None => zmash::internals::limit_cpu_features(mask),
         Some(f) => match f.limit {
             // SAFETY: nothing else runs meanwhile.
-            Some(Limit::Variable(p)) => unsafe { p.write(f.features & mask | 1) },
+            Some(Limit::Variable(p)) => unsafe { p.write(features() & mask | 1) },
             Some(Limit::Function(limit)) => limit(mask),
             None => (),
         },
@@ -91,8 +92,12 @@ pub fn limit_features(mask: u32) {
 /// The sets of features that make a difference, with all of them first and none at the end: the best one is taken away
 /// first, then the next. There are a few more that some CPU has.
 pub fn variants() -> Vec<u32> {
+    // Without being told anything, the library uses all that the CPU has.
+    static FIRST: OnceLock<u32> = OnceLock::new();
+    let first = *FIRST.get_or_init(features);
     limit_features(!0);
-    let all = features() & !1;
+    assert_eq!(features(), first, "the features that are detected at the first use");
+    let all = first & !1;
     let mut order: Vec<u32> = (1..32).rev().collect();
     if cfg!(target_arch = "x86_64") {
         // AVX-512. The features with higher numbers are for CPUs that don't have it.

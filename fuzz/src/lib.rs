@@ -13,6 +13,7 @@ macro_rules! target {
             use std::cell::RefCell;
             use $crate::util::check::Tester;
             thread_local!(static TESTER: RefCell<Tester> = RefCell::new(Tester::new("fuzz")));
+            // SAFETY: libFuzzer passes a pointer and its size, and doesn't change the bytes meanwhile.
             let data = if size == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, size) } };
             TESTER.with_borrow_mut(|t| $f(t, data));
             0

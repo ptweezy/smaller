@@ -21,17 +21,17 @@ def run(cmd, env=None, **more):
 
 
 def not_reached(segments, lines):
-    """The parts of a file that have never run: (line number, text)"""
-    parts = []
+    """What has never run: number of a line -> first and last column"""
+    parts = {}
     for this, following in zip(segments, segments[1:]):
         (line, column, count, has_count, _, is_gap), (end, end_column) = this[:6], following[:2]
         if count or not has_count or is_gap:
             continue
         for n in range(line, end + 1):
-            text = lines[n - 1]
-            part = text[column - 1 if n == line else 0 : end_column - 1 if n == end else len(text)]
-            if re.search(r"\w", part):
-                parts.append((n, part.strip() if part.strip() == text.strip() else f"{text.strip()}   <- {part.strip()}"))
+            first, last = column - 1 if n == line else 0, end_column - 1 if n == end else len(lines[n - 1])
+            if re.search(r"\w", lines[n - 1][first:last]):
+                old = parts.get(n, (first, last))
+                parts[n] = min(first, old[0]), max(last, old[1])
     return parts
 
 
@@ -60,8 +60,10 @@ def main():
             continue
         regions, lines = file["summary"]["regions"], file["summary"]["lines"]
         print(f"\n{path.relative_to(HERE)}: {lines['percent']:.1f} % of the lines, {regions['percent']:.1f} % of the regions")
-        for line, part in dict.fromkeys(not_reached(file["segments"], path.read_text().splitlines())):
-            print(f"{line:5}  {part}")
+        code = path.read_text().splitlines()
+        for n, (first, last) in sorted(not_reached(file["segments"], code).items()):
+            text, part = code[n - 1].strip(), code[n - 1][first:last].strip()
+            print(f"{n:5}  {text}" + (f"   <- {part}" if 2 * len(part) < len(text) else ""))
 
 
 main()

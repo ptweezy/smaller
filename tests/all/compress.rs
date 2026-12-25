@@ -93,6 +93,18 @@ fn every_size() {
 }
 
 #[test]
+fn block_types() {
+    // Small inputs for which it isn't obvious whether a stored, a static or a dynamic block is the best
+    let levels = subject::levels().count() as u64;
+    random_cases(3000 * levels, |t| {
+        let max = t.rng.pick(&[300, 1000]);
+        let n = t.rng.range(1, max);
+        let (plain, format) = (data::make(&mut t.rng, 16, n), t.rng.pick(&FORMATS));
+        check(t, format, (t.case % levels) as u32, &plain, 1);
+    });
+}
+
+#[test]
 fn random_data() {
     let levels = subject::levels().count() as u64;
     random_cases(200 * levels, |t| {
@@ -138,23 +150,85 @@ fn code_limits() {
     });
 }
 
+/// Inputs whose compressed sizes are compared: 300,000 bytes of a kind of data, or many small pieces of it, where the
+/// headers of the blocks matter more. They are the same for every seed.
+fn samples(kind: usize, small: bool) -> Vec<Vec<u8>> {
+    let r = &mut Rng::for_case(1, "sizes", kind as u64);
+    let mut few = || 1 + (r.below(3000) >> r.below(5));
+    let lens: Vec<usize> = if small { (0..200).map(|_| few()).collect() } else { vec![300_000] };
+    lens.into_iter().map(|n| data::make(r, kind, n)).collect()
+}
+/// What every level makes of all of them together
+fn sizes_of(samples: &[Vec<u8>]) -> Vec<usize> {
+    let size = |level| {
+        let mut c = Compressor::new(level).unwrap();
+        let size = |plain: &Vec<u8>| {
+            let mut output = vec![0; subject::compress_bound(Format::Raw, plain.len())];
+            c.compress(Format::Raw, plain, &mut output).unwrap()
+        };
+        samples.iter().map(size).sum()
+    };
+    subject::levels().map(size).collect()
+}
+
+/// A mistake in a match finder doesn't make the output wrong, only larger. That shows if it is compared with what the same
+/// level made before.
+#[test]
+fn sizes_before() {
+    // Two lines for each level, with large inputs and with small ones: a size for each kind of data
+    const FILE: &str = include_str!("sizes.txt");
+    if std::env::var_os("UPDATE").is_some() {
+        let all = [("large", false), ("small", true)].map(|(name, small)| {
+            (name, (0..data::NUM_FIXED).map(|kind| sizes_of(&samples(kind, small))).collect::<Vec<_>>())
+        });
+        let mut text = String::new();
+        for level in 0..subject::levels().count() {
+            for (name, sizes) in &all {
+                let sizes: String = sizes.iter().map(|s| format!(" {}", s[level])).collect();
+                text += &format!("{level} {name}:{sizes}\n");
+            }
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/all/sizes.txt"), text).unwrap();
+        return;
+    }
+    let before: Vec<Vec<usize>> = FILE
+        .lines()
+        .map(|l| l.split_once(':').unwrap().1.split_whitespace().map(|n| n.parse().unwrap()).collect())
+        .collect();
+    let exact = std::env::var_os("EXACT").is_some();
+    all_cases(2 * data::NUM_FIXED as u64, |t| {
+        let (kind, small) = (t.case as usize / 2, t.case as usize % 2);
+        for (level, now) in sizes_of(&samples(kind, small == 1)).into_iter().enumerate() {
+            let before = before.get(2 * level + small).and_then(|sizes| sizes.get(kind));
+            let fine = match before {
+                Some(&before) if exact => now == before,
+                Some(before) => now <= before + before / 200 + 10,
+                None => !exact,
+            };
+            let again = "If that is how it should be: UPDATE=1 cargo test --release sizes_before";
+            assert!(fine, "level {level} makes {now} bytes, and sizes.txt says {before:?}. {again}");
+        }
+    });
+}
+
 #[test]
 fn sizes() {
-    // If a match finder misses matches, the output is right, but too large. The data is the same for every seed.
-    all_cases(data::NUM_KINDS as u64, |t| {
-        let Some(zlib) = &t.zlib else { return };
-        let plain = data::make(&mut Rng::for_case(1, "sizes", t.case), t.case as usize, 300_000);
+    // This compares with other libraries. Where zlib-ng stands in for zlib, its levels have other sizes.
+    all_cases(2 * data::NUM_KINDS as u64, |t| {
+        let Some(zlib) = t.zlib.as_ref().filter(|z| !z.version.contains("ng")) else { return };
+        let (kind, small) = (t.case as usize / 2, t.case % 2 == 1);
+        let samples = samples(kind, small);
+        let sizes = sizes_of(&samples);
         let by_zlib = [1, 9].map(|level| {
             let set = Settings { level, strategy: 0, mem: 8, window_bits: 15 };
-            zlib.compress(Format::Raw, set, &[(&plain, 0)]).len()
+            samples.iter().map(|plain| zlib.compress(Format::Raw, set, &[(plain, 0)]).len()).sum::<usize>()
         });
-        let mut output = vec![0; subject::compress_bound(Format::Raw, plain.len())];
-        let mut size = |level| Compressor::new(level).unwrap().compress(Format::Raw, &plain, &mut output).unwrap();
-        let sizes: Vec<usize> = subject::levels().map(&mut size).collect();
-        println!("data {:2}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}", t.case);
+        let name = format!("data {kind:2} {}", if small { "small" } else { "large" });
+        println!("{name}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
         for r in &t.judges {
-            let size = |&level: &i32| r.compress(Format::Raw, level, &plain).map_or(0, |s| s.len());
-            println!("data {:2}, {}: {:?}", t.case, r.name, r.levels.iter().map(size).collect::<Vec<_>>());
+            let one = |level, plain: &Vec<u8>| r.compress(Format::Raw, level, plain).map_or(0, |s| s.len());
+            let all = |&level: &i32| samples.iter().map(|plain| one(level, plain)).sum();
+            println!("{name}, {}: {:?}", r.name, r.levels.iter().map(all).collect::<Vec<usize>>());
         }
         // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
         // each of them has levels that make the output up to 9% larger than the level below.

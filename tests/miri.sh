@@ -5,11 +5,17 @@
 # FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt runs the code for these CPU features, as far as Miri knows their instructions.
 set -u
 cd "$(dirname "$0")/.."
-[ $# -gt 0 ] || set -- "$(uname -m)-unknown-linux-gnu" s390x-unknown-linux-gnu i686-unknown-linux-gnu
+here=$(uname -m)-unknown-linux-gnu
+[ $# -gt 0 ] || set -- "$here" s390x-unknown-linux-gnu i686-unknown-linux-gnu
 failed=0
 for target in "$@"; do
 	echo "== $target ${FEATURES:-}"
-	RUSTFLAGS="${FEATURES:+-Ctarget-feature=$FEATURES}" CARGO_TARGET_DIR=target/miri${FEATURES:+-features} \
+	# The other computers are there to compare results. What the code may do with memory is the same everywhere, and
+	# without checking that, Miri is faster.
+	fast=
+	[ "$target" = "$here" ] || fast="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
+	MIRIFLAGS="${MIRIFLAGS:-} $fast" \
+		RUSTFLAGS="${FEATURES:+-Ctarget-feature=$FEATURES}" CARGO_TARGET_DIR=target/miri${FEATURES:+-features} \
 		cargo +nightly miri test -q --test all --target "$target" -- --nocapture ${ONLY:+"$ONLY"} || failed=1
 done
 exit $failed

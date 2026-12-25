@@ -9,10 +9,12 @@ target=${1:?which target?} seconds=${2:-60} jobs=${3:-$(nproc)}
 arch=$(uname -m)
 lib=${FUZZER_LIB:-$(ls /usr/lib/llvm-*/lib/clang/*/lib/linux/libclang_rt.fuzzer-$arch.a /usr/lib*/clang/*/lib/*/libclang_rt.fuzzer*.a 2>/dev/null | grep -v no_main | tail -1)}
 [ -n "$lib" ] || { echo "there is no libFuzzer" >&2; exit 1; }
-flags="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters"
-flags+=" -Cllvm-args=-sanitizer-coverage-pc-table -Cllvm-args=-sanitizer-coverage-trace-compares"
-flags+=" -Zsanitizer=address -Clink-arg=$lib -Clink-arg=-lstdc++"
-RUSTFLAGS="$flags" CARGO_TARGET_DIR=build/target cargo +nightly build -q --release --bin "$target" --target "$arch-unknown-linux-gnu"
+# Only the library is watched for new ways through the code. The judges and the generators would hide what is new there.
+watched='"-Cpasses=sancov-module", "-Cllvm-args=-sanitizer-coverage-level=4", "-Cllvm-args=-sanitizer-coverage-pc-table"'
+watched+=', "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters", "-Cllvm-args=-sanitizer-coverage-trace-compares"'
+RUSTFLAGS="-Zsanitizer=address -Clink-arg=$lib -Clink-arg=-lstdc++" CARGO_TARGET_DIR=build/target \
+	cargo +nightly build -q --release --bin "$target" --target "$arch-unknown-linux-gnu" \
+	-Zprofile-rustflags --config "profile.release.package.zmash.rustflags=[$watched]"
 mkdir -p "build/$target/corpus"
 cp "build/target/$arch-unknown-linux-gnu/release/$target" "build/$target/fuzz"
 [ "$jobs" != 0 ] || exit 0

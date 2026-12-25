@@ -1,6 +1,8 @@
 //! More than 4 GB, where sizes and positions don't fit in 32 bits any more. Nearly all of it is the same megabyte of memory.
+//!
+//! Tests start in the order of their names. These take long, so they have one that makes them start among the first.
 #![cfg(all(target_pointer_width = "64", unix, not(miri)))]
-use crate::util::check::{FORMATS, Tester};
+use crate::util::check::Tester;
 use crate::util::harness::all_cases;
 use crate::util::memory::Guarded;
 use crate::util::random::{Filler, all_symbols};
@@ -132,12 +134,12 @@ impl Repeated {
 
 #[test]
 fn many_blocks() {
-    all_cases(3, |t| {
-        let format = FORMATS[t.case as usize];
-        let header: &[u8] = match format {
-            Format::Raw => &[],
-            Format::Zlib => &[0x78, 0x01],
-            Format::Gzip => &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255],
+    // Raw streams have nothing that these don't have.
+    all_cases(2, |t| {
+        // The newest code, or the oldest one
+        let (format, header, variant): (_, &[u8], _) = match t.case {
+            0 => (Format::Gzip, &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255], t.variants[0]),
+            _ => (Format::Zlib, &[0x78, 0x01], *t.variants.last().unwrap()),
         };
         let start = Unit::of_blocks(&mut t.rng, header);
         let unit = Unit::of_blocks(&mut t.rng, &[]);
@@ -145,8 +147,6 @@ fn many_blocks() {
         let mut end = Unit { input: unit.input.clone(), output: unit.output.clone(), last: unit.last };
         end.input[end.last] |= 1;
         let n = (1 << 32) / unit.input.len() + 9;
-        // The newest code, or the oldest one
-        let variant = if format == Format::Zlib { *t.variants.last().unwrap() } else { t.variants[0] };
         Repeated { start, unit, n, end }.check(t, format, variant);
     });
 }

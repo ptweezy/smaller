@@ -143,8 +143,8 @@ pub static CHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// Ends the process if a check takes far too long, or if nobody waits for the result any more.
 fn watch(name: &str) {
-    // One check of a huge stream takes seconds, and far longer on a busy machine.
-    let patience: u64 = number("PATIENCE").unwrap_or(100) * if name.starts_with("huge") { 10 } else { 1 };
+    // One check of a big stream takes seconds, and far longer on a busy machine.
+    let patience: u64 = number("PATIENCE").unwrap_or(100) * if name.starts_with("big") { 10 } else { 1 };
     #[cfg(unix)]
     let orphan = {
         let parent = std::os::unix::process::parent_id();
