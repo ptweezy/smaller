@@ -59,7 +59,8 @@ wrong guess that is noticed. The others are gaps in the tests.
 ## Other computers
 
 On Apple's CPUs, the compiler may use everything that an M1 has, so there is only one variant of the code.
-`RUSTFLAGS=-Ctarget-cpu=generic cargo test --release` tests those for other ARM CPUs, too.
+`cargo test --release --config "build.rustflags=['-Ctarget-cpu=generic']"` tests those for other ARM CPUs, too. With
+`RUSTFLAGS` instead, the compiler settings in `.cargo/config.toml` would be missing.
 
 `cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer: the
 compressor's output doesn't depend on the CPU.

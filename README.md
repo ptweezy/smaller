@@ -55,6 +55,8 @@ It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or
 - `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h). That part needs unsafe code for C's pointers.
 - `bench/` compares it with [other libraries](bench/README.md).
 
+A project that has zmash as a dependency doesn't get the compiler settings in [.cargo/config.toml](.cargo/config.toml). zmash works the same without them, but its code is about 10% larger. You can copy the `rustflags` line into the `.cargo/config.toml` of your project, but there, it applies to all of your crates, and a future compiler may not accept these options any more.
+
 ## Licence
 
 You can use it under the [Apache License, Version 2.0](LICENSE-APACHE), or under the [MIT licence](LICENSE-MIT), whichever you prefer.

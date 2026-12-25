@@ -1,7 +1,8 @@
 # In builds from this folder, the compiler makes fewer copies of code: it unrolls only short loops with a known count, makes
 # vectors of loops but no copies of those, and puts only small functions into others. What has to be fast here works on several
-# bytes or entries at once already. Elsewhere, the copies only take room. If RUSTFLAGS is set, even to nothing, Cargo leaves all
-# of this out. To add something to it, use --config "build.rustflags=['-C...']".
+# bytes or entries at once already. Elsewhere, the copies only take room. Cargo leaves all of this out if RUSTFLAGS is set, even
+# to nothing, or if there are rustflags for the target, such as target.*.rustflags in ~/.cargo/config.toml. To add something to
+# it, use --config "build.rustflags=['-C...']".
 [build]
 rustflags = [
     "-Cllvm-args=-unroll-runtime=false -unroll-threshold=100 -inline-threshold=75 -force-vector-interleave=1",
