@@ -19,7 +19,7 @@ mod tables;
 /// Why decompression failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecompressError {
-    /// The input is invalid, or its checksum is wrong.
+    /// The input is invalid, its checksum is wrong, or it needs a preset dictionary, which isn't supported.
     BadData,
     /// The input ends before the stream does.
     Truncated,
@@ -76,8 +76,8 @@ impl Decompressor {
         Some(Decompressor { state: zeroed()? })
     }
 
-    /// Decompresses one stream (for gzip: one member) from the start of `input`. After an error, the contents of
-    /// `output` are unspecified.
+    /// Decompresses one stream (for gzip: one member) from the start of `input`. What is in `output` behind the bytes that
+    /// it says are written can change, too, and after an error, all of it.
     pub fn decompress(
         &mut self,
         format: Format,
@@ -179,6 +179,7 @@ fn blocks(
     s: &mut Input,
     out: &mut Output,
 ) -> Result<(), DecompressError> {
+    let mut size = usize::MAX; // of the last dynamic block
     loop {
         s.prepare_header();
         if s.pos + 3 > s.end {
@@ -200,8 +201,11 @@ fn blocks(
                 if !ok {
                     return Err(BadData);
                 }
-                prof!(tables, tables.build(scratch, s.bytes_left()));
+                // This one is probably no larger. The input may go on behind the stream, but there is no more output.
+                prof!(tables, tables.build(scratch, size.min(s.bytes_left()).min(out.max - out.at)));
+                let start = s.used();
                 prof!(single, single::decode(tables.view(), s, out))?;
+                size = s.used() - start;
             }
             _ => return Err(BadData),
         }

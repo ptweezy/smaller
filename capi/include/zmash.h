@@ -29,7 +29,8 @@ typedef enum {
 
 typedef enum {
 	ZMASH_OK = 0,
-	ZMASH_BAD_DATA = 1,	/* the input is invalid or its checksum is wrong */
+	ZMASH_BAD_DATA = 1,	/* the input is invalid, its checksum is wrong, or it
+				   needs a preset dictionary, which isn't supported */
 	ZMASH_TRUNCATED = 2,	/* the input ends before the stream does */
 	ZMASH_NO_SPACE = 3	/* the output buffer is too small */
 } zmash_status;
@@ -69,8 +70,8 @@ ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
  * 'in' and 'out' must not overlap.
  *
  * in_used and out_used may be NULL. On success they are set to the number of
- * bytes read, which can be less than in_size, and written. After an error, the
- * contents of 'out' are undefined.
+ * bytes read, which can be less than in_size, and written. What is in 'out'
+ * behind those can change, too, and after an error, all of it.
  */
 ZMASH_API zmash_status zmash_decompress(zmash_decompressor *d, zmash_format format,
 					const void *in, size_t in_size, void *out, size_t out_size,

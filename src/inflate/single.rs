@@ -40,7 +40,7 @@ pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), Dec
     loop {
         let stop = fast(t, s, out);
         // `fast` can go past the real ends of the input and the output, but it stops right after the output's. If it is past
-        // both, the input has ended first.
+        // both, the stream isn't complete, and there may be too little room for it as well.
         if s.pos > s.end {
             return Err(Truncated);
         }
@@ -90,8 +90,12 @@ fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decompress
         return Err(NoSpace);
     }
     out.data[out.at..at].copy_from_slice(&x.literals[..x.num_literals]);
-    for i in at..at + x.len {
-        out.data[i] = out.data[i - x.offset];
+    if x.offset >= x.len {
+        out.data.copy_within(at - x.offset..at - x.offset + x.len, at);
+    } else {
+        for i in at..at + x.len {
+            out.data[i] = out.data[i - x.offset];
+        }
     }
     out.at = at + x.len;
     Ok(false)

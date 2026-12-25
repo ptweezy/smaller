@@ -11,7 +11,7 @@
 //! | 6–7   | the number of literals, or 3 = [`SPECIAL`] |
 //! | 8     | [`NO_OFFSET`]: there is no length, so no offset code follows |
 //! | 9–12  | the same as bits 0–5, or fewer: then the bits from there on, up to the number in bits 0–5, are added to the length |
-//! | 13    | [`LONG`]: the index doesn't tell enough. Bits 0–12 then say that no bits were used, so that a lane stays where it is |
+//! | 13    | [`LONG`]: the index doesn't tell enough. In the table for the lanes, bits 0–12 then say that no bits were used, so that a lane stays where it is |
 //! | 16–23 | the first literal |
 //! | 24–31 | the second literal, or the length |
 //!
@@ -27,7 +27,7 @@
 //!   same. Only lengths over [`SHORT_MATCH`] are `SPECIAL`, so the number of bytes is always bits 6–7 plus bits 24–31, if
 //!   there is an offset.
 //! - otherwise, there are only entries with one symbol, extra bits are never part of the index, there is no `LONG` except in
-//!   `UNKNOWN`, and there are no more index bits than the longest code has.
+//!   `UNKNOWN`, and there are no more index bits than the longest code has, but at least 5.
 //!
 //! # `step_bits`
 //!
@@ -131,7 +131,7 @@ zeroable! {
         /// Bits per symbol * 1024 that a compressor expected when it made the code: every code of n bits is right for a symbol
         /// that comes up once in 2^n.
         pub(super) symbol_bits: u32,
-        /// What at least 3/4 of the litlen entries have in common in bits 0–8, or 0
+        /// What about 9 of 10 litlen entries have in common in bits 0–8, or 0 if there is no such thing
         pub(super) flat: u32,
         /// More than a few matches are longer than [`SHORT_MATCH`].
         pub(super) long_matches: bool,
@@ -295,37 +295,44 @@ impl StaticTables {
     }
 }
 
-/// With at least that many bytes of input left, entries with two symbols pay off.
+/// Entries with two symbols pay off for blocks of at least so many bytes.
 const PAIRS_INPUT: usize = 2048;
 /// Index bits of tables without them
 const SMALL_BITS: usize = 11;
 
 impl Tables {
-    /// Builds the tables that every block needs from `codes`. `input_left` is the number of bytes up to the end of the
-    /// input.
-    pub(super) fn build(&mut self, scratch: &mut Scratch, input_left: usize) {
+    /// Builds the tables that every block needs from `codes`. `size` is about how many bytes of input the block has at most.
+    pub(super) fn build(&mut self, scratch: &mut Scratch, size: usize) {
         let (litlen, literals, offset) = (self.codes.litlen(false), self.codes.litlen(true), self.codes.offset());
         fill(&mut self.offset, offset, uses(1), LONG);
 
-        // How many bits the longest code has, and at least 3/4 of all possible inputs, if they start with a literal of the
-        // same length
+        // How many bits the longest code has, and how many nearly all literals have, if they do. Shares are in 1/65536.
+        const NEARLY_ALL: u32 = (1 << 16) / 10 * 9;
         let (mut longest, mut common) = (5, 0);
         for n in 1..=black_box(MAX_CODELEN) {
             if litlen.count(n) != 0 {
                 longest = longest.max(n);
             }
-            if literals.count(n) << (16 - n) >= 3 << 14 {
+            if literals.count(n) << (16 - n) >= NEARLY_ALL {
                 common = n;
             }
         }
-        let pairs = input_left >= PAIRS_INPUT;
+        let pairs = size >= PAIRS_INPUT;
         self.litlen_bits = if pairs { LITLEN_BITS } else { longest.min(SMALL_BITS) };
         self.flat = 0;
         if common != 0 {
-            // An entry has two of them if there is room.
-            let num = if pairs && 2 * common <= LITLEN_BITS { 2 } else { 1 };
-            let others = (1 << common) - literals.count(common);
-            if num * others << 2 <= 1 << common {
+            // An entry has two of them if there is room. Otherwise, another short symbol may be behind the literal.
+            let share = |code: Code, n: usize| code.count(n) << (16 - n);
+            let two = pairs && 2 * common <= LITLEN_BITS;
+            let next = if two {
+                share(literals, common)
+            } else {
+                let room = if pairs { LITLEN_BITS - common } else { 0 };
+                (1 << 16) - (1..=room).map(|n| share(litlen, n)).sum::<u32>()
+            };
+            // Four entries are looked up at once then, which only pays off if they nearly always are what it expects.
+            if share(literals, common) * (next >> 2) >> 14 >= NEARLY_ALL {
+                let num = 1 + two as u32;
                 self.flat = num * common as u32 | num << 6 | NO_OFFSET;
             }
         }
