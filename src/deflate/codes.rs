@@ -43,7 +43,7 @@ zeroable! {
     }
 }
 
-/// The first symbol of a run, how many there are, their class, the run before it with the same step, how many of its
+/// The first symbol of a run, how many there are, their class, the run before it in the same list, how many of its
 /// symbols get one bit less than the others, where it starts in the lists, and the two halves of the sum of its counts
 type Run = [u16; 8];
 
@@ -122,8 +122,9 @@ impl Code {
             self.find_near(used, shift, smooth);
         }
 
-        // All runs, the last one of each step, and the space that each step takes
-        let (mut latest, mut needs) = ([0; STEPS], [0; STEPS]);
+        // All runs, the last one of each list, and the space that each step takes. There is a list for each step, and in front
+        // of them one for runs that get more than their share anyway, such as unused symbols.
+        let (mut latest, mut needs) = ([0; 2 * STEPS], [0; STEPS]);
         let (mut run, mut at) = (0, 0);
         while at < used {
             let start = at % ROOM;
@@ -139,11 +140,12 @@ impl Code {
             let class = log(mean, 1, 0).saturating_sub(ONE + 4 * STEPS as u16);
             let step = class as usize % STEPS;
             needs[step] += (n as u32) << (class >> 4);
+            let list = step + (mean >= 16) as usize;
             run += 1;
             let halves = [sum as u16, (sum >> 16) as u16];
             self.runs[run % ROOM] =
-                [self.symbols[start], n as u16, class, latest[step], 0, start as u16, halves[0], halves[1]];
-            latest[step] = run as u16;
+                [self.symbols[start], n as u16, class, latest[list], 0, start as u16, halves[0], halves[1]];
+            latest[list] = run as u16;
         }
         self.run_count = run;
 
@@ -155,26 +157,37 @@ impl Code {
             left -= needs[step % STEPS];
             step -= 1;
         }
-        // The rest goes to one run after the other, as far as it fits.
-        let mut now = step;
+        // The rest goes to one run after the other, as far as it fits. In the first list, that's not all of them, so those with
+        // the largest shares come first: they may not fit into what the others leave. The list is gone through once for each
+        // size, where a share is 2^size, and -1 stands for any. With smoothing, the order stays as it is. Otherwise, fewer
+        // neighbours have the same length, and blocks of 1000 bytes get 0.004% larger.
+        let mut list = step + 1;
+        let mut size = if smooth == 0 { 31 - left.leading_zeros() as i32 } else { -1 };
         while left != 0 {
-            let mut run = latest[now % STEPS] as usize;
+            let mut run = latest[list % (2 * STEPS)] as usize;
             while run != 0 && left != 0 {
                 let [_, n, class, before, shorter, ..] = &mut self.runs[run % ROOM];
+                run = *before as usize;
+                if (*class as i32 / 16 | size >> 31) != size {
+                    continue;
+                }
                 let some = (*n - *shorter).min((left >> (*class >> 4)) as u16);
                 left -= (some as u32) << (*class >> 4);
                 *shorter += some;
                 if *shorter == *n {
                     (*class, *shorter) = (*class + STEPS as u16, 0);
                 }
-                run = *before as usize;
             }
-            if now == 0 {
-                // From now on, one bit less takes twice the space, also for the steps above.
-                self.shorten(step as u16);
-                (step, now) = (STEPS - 1, STEPS);
+            size -= 1;
+            if size < 0 {
+                size = -1;
+                if list == 0 {
+                    // From now on, one bit less takes twice the space, also for the steps above.
+                    self.shorten(step as u16);
+                    (step, list) = (STEPS - 1, STEPS + 1);
+                }
+                list -= 1;
             }
-            now -= 1;
         }
         debug_assert!(longest <= limit);
         self.put_parts(longest as u16, step as u16)
@@ -606,10 +619,10 @@ mod tests {
     }
 
     /// Powers of two take all of the code space, so if others that come only once are to get a codeword, too, something has
-    /// to get a longer one.
+    /// to get a longer one. Without smoothing, the code is as short as possible all the same, if those aren't many.
     #[test]
     fn full_space() {
-        let mut code = crate::mem::zeroed::<Code>().unwrap();
+        let (mut code, mut lens) = (crate::mem::zeroed::<Code>().unwrap(), [0; 328]);
         for case in (0..4 * 6 * 4).step_by(if cfg!(miri) { 19 } else { 1 }) {
             let (limit, rare) = ([7, 9, 12, 15][case % 4], [0, 1, 2, 5, 18, 100][case / 4 % 6]);
             let (shift, step) = [(0, 1), (0, 2), (1, 4), (4, 1)][case / 24];
@@ -619,7 +632,11 @@ mod tests {
             for smooth in [0, 0, 8, 8, 16, 16, 32, 32] {
                 // Once from the largest count to the smallest one, and once the other way
                 counts[..288].reverse();
-                make(&mut code, &counts, limit as u32, smooth);
+                let (_, bits) = make(&mut code, &counts, limit as u32, smooth);
+                if smooth == 0 && rare < 100 {
+                    optimal_lengths(&counts, limit, &mut lens);
+                    assert_eq!(bits, cost(&counts, &lens), "limit {limit}, {rare} rare ones, {shift}, {step}");
+                }
             }
         }
     }
