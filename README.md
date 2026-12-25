@@ -6,7 +6,7 @@ A DEFLATE, zlib and gzip library in Rust.
 
 - Better compression ratios than all other libraries
 - Faster than all other libraries
-- Smaller binary than all other libraries
+- Smaller binary than libdeflate, ISA-L and zlib, with its growth kept extremely limited
 - Memory-safe
 - As portable as possible, with all solutions applying as widely as possible on all CPUs
 
