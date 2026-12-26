@@ -2,7 +2,7 @@
 //! On 32-bit computers, it is only half a GB, which has more bits than that.
 //!
 //! Tests start in the order of their names. These take long, so they have one that makes them start among the first.
-#![cfg(all(unix, not(miri)))]
+#![cfg(all(any(unix, windows), not(miri)))]
 use crate::util::check::Tester;
 use crate::util::harness::all_cases;
 use crate::util::memory::Guarded;
@@ -11,6 +11,7 @@ use crate::util::rng::Rng;
 use crate::util::stream::*;
 use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor};
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use zmash::{Decompressed, Flush, Format};
 
 /// Pages can be as large as this.
@@ -70,8 +71,15 @@ impl Unit {
 fn temporary_file(content: &[u8]) -> std::fs::File {
     let shared = std::path::Path::new("/dev/shm");
     let folder = if shared.is_dir() { shared.into() } else { std::env::temp_dir() };
-    let path = folder.join(format!("zmash-{}-{:p}", std::process::id(), content));
-    let mut f = std::fs::File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let path = folder.join(format!("zmash-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+    let mut options = std::fs::File::options();
+    options.create_new(true).read(true).write(true);
+    #[cfg(windows)]
+    // Its files can't be used any more once they are deleted, so this one has to know it from the beginning.
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x400_0000); // FILE_FLAG_DELETE_ON_CLOSE
+    let mut f = options.open(&path).unwrap();
+    #[cfg(not(windows))]
     std::fs::remove_file(&path).unwrap();
     f.write_all(content).unwrap();
     f

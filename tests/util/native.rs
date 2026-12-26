@@ -11,7 +11,14 @@ fn open(path: &CStr) -> Result<*mut c_void, String> {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlerror() -> *const c_char;
     }
-    const NOW: c_int = 2;
+    // RTLD_NOW
+    const NOW: c_int = if cfg!(target_os = "haiku") {
+        1
+    } else if cfg!(all(target_os = "android", target_pointer_width = "32")) {
+        0
+    } else {
+        2
+    };
     // SAFETY: a valid string. What the library does when it is loaded is up to whoever names it.
     unsafe {
         let handle = dlopen(path.as_ptr(), NOW);
@@ -26,6 +33,15 @@ fn open(path: &CStr) -> Result<*mut c_void, String> {
     // SAFETY: as above
     let handle = unsafe { LoadLibraryA(path.as_ptr()) };
     if handle.is_null() { Err(format!("can't load {path:?}")) } else { Ok(handle) }
+}
+/// WebAssembly can't load any.
+#[cfg(not(any(unix, windows)))]
+fn open(path: &CStr) -> Result<*mut c_void, String> {
+    Err(format!("{path:?}: there are no shared libraries here"))
+}
+#[cfg(not(any(unix, windows)))]
+unsafe fn find(_: *mut c_void, _: *const c_char) -> *mut c_void {
+    null_mut()
 }
 #[cfg(unix)]
 unsafe extern "C" {

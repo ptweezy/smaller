@@ -258,7 +258,12 @@ fn sizes_of(samples: &[Vec<u8>]) -> Vec<usize> {
 /// and the ones without vectors. The levels from 4 on have the same output with AVX2 and NEON.
 fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
     const AVX2: u32 = 1 << 2;
-    let (all, none) = (t.variants[0], t.variants[t.variants.len() - 1]);
+    let (mut all, mut none) = (t.variants[0], t.variants[t.variants.len() - 1]);
+    if !subject::shows_features() {
+        // It has to find what this crate finds: with another finder, some sizes are larger.
+        all = zmash::internals::cpu_features();
+        none = all;
+    }
     if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
         return vec![("neon", all)];
     }
@@ -330,27 +335,36 @@ fn sizes() {
         let Some(zlib) = t.zlib.as_ref().filter(|z| !z.version.contains("ng")) else { return };
         let (kind, small) = (t.case as usize / 2, t.case % 2 == 1);
         let samples = samples(kind, small);
-        let sizes = sizes_of(&samples);
         let by_zlib = [1, 9].map(|level| {
             let set = Settings { level, strategy: 0, mem: 8, window_bits: 15 };
             samples.iter().map(|plain| zlib.compress(Format::Raw, set, &[(plain, 0)]).len()).sum::<usize>()
         });
         let name = format!("data {kind:2} {}", if small { "small" } else { "large" });
-        println!("{name}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
         for r in &t.judges {
             let one = |level, plain: &Vec<u8>| r.compress(Format::Raw, level, plain).map_or(0, |s| s.len());
             let all = |&level: &i32| samples.iter().map(|plain| one(level, plain)).sum();
             println!("{name}, {}: {:?}", r.name, r.levels.iter().map(all).collect::<Vec<usize>>());
         }
-        // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
-        // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
-        // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large).
-        let top = sizes.len() - 1;
-        for level in 1..=top {
-            let limit = if level == top && top > 3 { by_zlib[1] * 21 / 20 } else { by_zlib[0] * 13 / 10 } + 100;
-            assert!(sizes[level] <= limit, "level {level} is bad: {sizes:?}, but zlib -1 and -9 make {by_zlib:?}");
-            let below = sizes[level - 1] * 11 / 10 + 100;
-            assert!(sizes[level] <= below, "level {level} is worse than the one before: {sizes:?}");
+        for (finder, features) in finders(t) {
+            subject::limit_features(features);
+            let sizes = sizes_of(&samples);
+            subject::limit_features(!0);
+            println!("{name}, {finder}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
+            // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
+            // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
+            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large), or 8% on
+            // CPUs without vectors. One more byte for each input is no fault.
+            let (top, more) = (sizes.len() - 1, samples.len().max(100));
+            let best = by_zlib[1] * if finder == "plain" { 109 } else { 105 } / 100;
+            for level in 1..=top {
+                let limit = if level == top && top > 3 { best } else { by_zlib[0] * 13 / 10 } + more;
+                assert!(
+                    sizes[level] <= limit,
+                    "{finder}, level {level} is bad: {sizes:?}, but zlib -1 and -9 make {by_zlib:?}"
+                );
+                let below = sizes[level - 1] * 11 / 10 + 100;
+                assert!(sizes[level] <= below, "{finder}, level {level} is worse than the one before: {sizes:?}");
+            }
         }
     });
 }

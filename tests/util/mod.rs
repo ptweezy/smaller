@@ -12,3 +12,5 @@ pub mod reference;
 pub mod rng;
 pub mod stream;
 pub mod subject;
+#[cfg(windows)]
+pub mod windows;

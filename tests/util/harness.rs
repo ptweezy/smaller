@@ -3,6 +3,7 @@
 //!
 //! - `SEED=n`: other random numbers (the default is 1)
 //! - `WORK=x`: x times as many random cases, for long runs, or fewer, like 0.1
+//! - `SHARE=3/11`: of each test only one of 11 cases, but at least one. With 0/11 to 10/11, each case gets its turn.
 //! - `CASE=n`: only this case, in the test's own process. A failure prints the command for that.
 //! - `PATIENCE=n`: after so many seconds, a check hangs (the default is 100).
 //! - `FAIL_FAST=1`: stop everything after the first failure.
@@ -12,7 +13,7 @@ use super::check::Tester;
 use super::rng::Rng;
 use std::io::Write;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -55,23 +56,40 @@ fn name_of<F>() -> &'static str {
     name.split_once("::").map_or(name, |n| n.1)
 }
 
+/// 3/11 in this variable stands for part 3 of 11. The first one is number 0.
+fn part(name: &str) -> Option<(u64, u64)> {
+    let v = std::env::var(name).ok()?;
+    let numbers = v.split_once('/').and_then(|(k, parts)| Some((k.parse().ok()?, parts.parse().ok()?)));
+    Some(numbers.filter(|n| n.1 != 0).unwrap_or_else(|| panic!("{name}={v} isn't a part like 3/11")))
+}
+
+/// Which of `count` cases belong to part `k`: of 11 that follow each other, one at a random place. Tests take the levels, the
+/// formats and much else in turn, so with every 11th case, some would only ever get the same few of them.
+pub fn share(count: u64, (k, parts): (u64, u64)) -> impl Fn(&u64) -> bool {
+    let parts = parts.min(count.max(1));
+    move |case| (case + k + Rng::for_case(0, "SHARE", case / parts).below(parts as usize) as u64).is_multiple_of(parts)
+}
+
 fn run<F: Fn(&mut Tester)>(name: &'static str, count: u64, f: F) {
     if let Some(case) = number("CASE") {
-        return run_here(name, case..case + 1, 1, &f);
+        return run_here(name, [case].into_iter(), &f);
     }
-    if let Ok(part) = std::env::var("ZMASH_PART") {
-        let (first, step) = part.split_once('/').unwrap();
+    let cases = (0..count).filter(share(count, part("SHARE").unwrap_or((0, 1))));
+    if let Some((k, parts)) = part("ZMASH_PART") {
         watch(name);
-        run_here(name, first.parse().unwrap()..count, step.parse().unwrap(), &f);
+        run_here(name, cases.skip(k as usize).step_by(parts as usize), &f);
         // The parent adds these up.
         println!("\nchecks: {}", CHECKS.load(Relaxed));
         return;
     }
     if jobs() == 0 {
-        return run_here(name, 0..count, 1, &f);
+        return run_here(name, cases, &f);
     }
 
-    let parts = count.min(jobs() as u64);
+    let cases = cases.count() as u64;
+    // Tests take the levels in turn, and some of them take much longer than others. So the number of parts must not have a factor in
+    // common with the number of levels, or a few parts would have all the work.
+    let parts = (jobs().max(11) as u64..).find(|n| [2, 3, 5, 7].iter().all(|p| n % p != 0)).unwrap().min(cases);
     let results = std::thread::scope(|s| {
         let parts: Vec<_> = (0..parts).map(|k| s.spawn(move || run_part(name, k, parts))).collect();
         parts.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
@@ -82,13 +100,14 @@ fn run<F: Fn(&mut Tester)>(name: &'static str, count: u64, f: F) {
         panic!("{} of {parts} parts have failed.\n{shown}", errors.len());
     }
     let (checks, seconds) = results.iter().flatten().fold((0, 0.0), |sum, r| (sum.0 + r.0, sum.1 + r.1));
-    println!("{name}: {count} cases, {checks} checks, {seconds:.1} s in all processes together");
+    println!("{name}: {cases} cases, {checks} checks, {seconds:.1} s in all processes together");
 }
 
 /// Runs a part of the cases in a process of its own. Returns the number of checks and the seconds, or what went wrong.
 fn run_part(name: &str, k: u64, parts: u64) -> Result<(u64, f64), String> {
     static FREE: Mutex<Option<usize>> = Mutex::new(None);
     static CHANGED: Condvar = Condvar::new();
+    let program = program(); // This can fail. Later, the others would wait forever for the place that this part has taken.
     {
         let mut free = FREE.lock().unwrap();
         while *free.get_or_insert_with(jobs) == 0 {
@@ -97,7 +116,7 @@ fn run_part(name: &str, k: u64, parts: u64) -> Result<(u64, f64), String> {
         *free.as_mut().unwrap() -= 1;
     }
     let start = std::time::Instant::now();
-    let output = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(program)
         .args([name, "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
         .env("ZMASH_PART", format!("{k}/{parts}"))
         .output();
@@ -121,25 +140,41 @@ fn run_part(name: &str, k: u64, parts: u64) -> Result<(u64, f64), String> {
     checks.map(|n| (n, seconds)).ok_or_else(|| format!("there is no test {name}, says part {k}:\n{text}"))
 }
 
+/// The path of this program. OpenBSD has only had a function for that for a short time, and Rust uses it since version 1.101. So
+/// there, it is what the program was called with.
+pub fn program() -> std::path::PathBuf {
+    if cfg!(target_os = "openbsd") {
+        std::env::args_os().next().unwrap().into()
+    } else {
+        std::env::current_exe().unwrap()
+    }
+}
+
 /// Only one test at a time can change the CPU features. (After a failure, the others go on.)
 pub fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn run_here<F: Fn(&mut Tester)>(name: &'static str, cases: std::ops::Range<u64>, step: u64, f: &F) {
+fn run_here<F: Fn(&mut Tester)>(name: &'static str, cases: impl Iterator<Item = u64>, f: &F) {
     let _alone = alone();
     super::check::report_crashes();
+    let start = (jobs() == 0).then(std::time::Instant::now);
     let mut t = Tester::new(name);
-    for case in cases.step_by(step as usize) {
+    for case in cases {
         t.begin(case, Rng::for_case(seed(), name, case));
         f(&mut t);
         t.finish();
     }
+    if let Some(start) = start {
+        // In all tests up to now, for scripts that want to know whether anything has been checked
+        println!("\nchecks: {}", CHECKS.load(Relaxed));
+        println!("{name}: {:.1} s", start.elapsed().as_secs_f64());
+    }
 }
 
 /// Counts what has been checked, and shows that something still happens.
-pub static CHECKS: AtomicU64 = AtomicU64::new(0);
+pub static CHECKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Ends the process if a check takes far too long, or if nobody waits for the result any more.
 fn watch(name: &str) {
@@ -152,7 +187,8 @@ fn watch(name: &str) {
     };
     #[cfg(not(unix))]
     let orphan = || false;
-    std::thread::spawn(move || {
+    // Without threads, as in WebAssembly, nobody watches.
+    let _ = std::thread::Builder::new().spawn(move || {
         let (mut last, mut since) = (0, 0);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));

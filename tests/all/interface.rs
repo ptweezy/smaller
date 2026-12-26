@@ -121,7 +121,11 @@ fn bound() {
 /// The header for C says the same as the crate.
 #[test]
 fn header_for_c() {
-    let header = include_str!("../../capi/include/zmash.h");
+    let capi = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/capi"));
+    if cfg!(miri) || !capi.exists() {
+        return; // Miri can't read files, and the package of the crate has no C interface.
+    }
+    let header = std::fs::read_to_string(capi.join("include/zmash.h")).unwrap();
     let value = |name: &str| {
         let start = format!("#define ZMASH_{name} ");
         header.lines().find_map(|l| l.strip_prefix(&start)).unwrap_or_else(|| panic!("no {name}")).trim_matches('"')
@@ -315,6 +319,9 @@ fn known_features() -> Vec<[bool; 2]> {
 #[test]
 fn cpu_features() {
     all_cases(1, |_| {
+        if !subject::shows_features() {
+            return;
+        }
         let known = known_features();
         let bits = |i: usize| known.iter().rev().fold(0, |bits, f| bits << 1 | f[i] as u32) << 1;
         let left = |mask: u32| {
@@ -337,6 +344,7 @@ fn cpu_features() {
 const STACK: usize = 48 << 10;
 
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "there are no threads")]
 fn small_stack() {
     all_cases(1, |t| {
         let size = if small() { 2000 } else { 1_000_000 };
@@ -371,6 +379,7 @@ fn small_stack() {
 /// Every thread has its own compressor and decompressor. If nothing else has run before, they also find out at the same
 /// time what the CPU can do.
 #[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "there are no threads")]
 fn threads() {
     let _alone = alone();
     let (size, count) = if small() { (300, 2) } else { (100_000, 60) };

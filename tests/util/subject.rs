@@ -90,6 +90,10 @@ pub fn is_crate() -> bool {
     foreign().is_none()
 }
 
+/// Whether [`features`] knows them. The C interface has no function for that; `tests/mutants.py` adds one.
+pub fn shows_features() -> bool {
+    foreign().is_none_or(|f| f.detect.is_some())
+}
 /// Whether [`features`] also says what [`limit_features`] has left. The C version doesn't.
 pub fn shows_limits() -> bool {
     foreign().is_none_or(|f| matches!(f.limit, Some(Limit::Function(_))))
@@ -302,7 +306,12 @@ impl StreamCompressor {
             *input = &input[input.len() - n..];
             match status {
                 3 => Some(std::slice::from_raw_parts(chunk, size)),
-                0 | 2 => None,
+                0 | 2 => {
+                    // The other function also knows whether this is the end.
+                    let end = self.compress(&[], &mut [], Flush::None).status == Status::Done;
+                    assert_eq!(status == 0, end, "the status of zmash_stream_compress_chunk is wrong");
+                    None
+                }
                 e => panic!("zmash_stream_compress_chunk returned {e}"),
             }
         }

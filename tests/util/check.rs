@@ -335,12 +335,27 @@ pub fn report_crashes() {
             extern "C" fn handler(number: c_int) {
                 crashed(&format!("signal {number}"));
             }
-            let bus = if cfg!(target_os = "macos") { 10 } else { 7 };
+            let like_bsd = cfg!(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "sparc64"
+            ));
+            let bus = if cfg!(target_os = "haiku") {
+                30
+            } else if cfg!(any(target_os = "linux", target_os = "android")) && !like_bsd {
+                7
+            } else {
+                10
+            };
             // SEGV, BUS, ILL, FPE, ABRT, TRAP
             for s in [11, bus, 4, 8, 6, 5] {
                 // SAFETY: the handler doesn't return. What it does isn't allowed everywhere, but the process ends anyway.
                 unsafe { signal(s, handler) };
             }
         }
+        #[cfg(all(windows, not(miri)))]
+        super::windows::report_crashes();
     });
 }

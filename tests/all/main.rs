@@ -8,6 +8,8 @@ mod checksum;
 #[cfg(not(miri))]
 mod compress;
 #[cfg(not(miri))]
+mod cpu;
+#[cfg(not(miri))]
 mod decompress;
 #[cfg(not(miri))]
 mod exhaustive;
