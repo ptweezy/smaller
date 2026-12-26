@@ -1,5 +1,5 @@
-//! What is tested: this crate, or, if the environment variable LIBRARY names one, a shared library with the same C
-//! interface (`capi/`, or the old version in C).
+//! What is tested: this crate, or, if the environment variable LIBRARY names one, a shared library with the C interface
+//! of `capi/`.
 use super::native::Library;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;

@@ -21,7 +21,7 @@ A DEFLATE, zlib and gzip library in Rust.
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 | Binary size | **Not reached yet.** The library has 76 KB of code and tables on x86-64 and 58 KB on 64-bit ARM. The limit is 72 KB and 60 KB, which is a little less than the libdeflate that comes with Ubuntu 26.04, and there are still parts to come. So all of them are being made smaller |
 
-[The results](RESULTS.md) will show how it does beside the best other libraries, losses first. [The design](docs/design.md) explains the ideas and what experiments have shown so far, with first measurements of each part. An earlier decoder in C, its tests and those experiments are in the Git history, at commit `4807407`.
+[The results](RESULTS.md) will show how it does beside the best other libraries, losses first. [The design](docs/design.md) explains how it works, with first measurements of each part, and what is planned.
 
 ## Using it
 
@@ -56,7 +56,7 @@ It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or
 - `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h). That part needs unsafe code for C's pointers.
 - `bench/` compares it with [other libraries](bench/README.md).
 
-A project that has zmash as a dependency gets neither the compiler settings in [.cargo/config.toml](.cargo/config.toml) nor those for a release build in [Cargo.toml](Cargo.toml). zmash works the same without them, but its code is up to a quarter larger. You can copy the `[build]` section into the `.cargo/config.toml` of your project, and `lto`, `codegen-units` and `panic` into the `[profile.release]` of its `Cargo.toml`. There, they apply to all of your crates, and a future compiler may not accept the options for LLVM any more.
+A project that has zmash as a dependency gets neither the compiler settings in [.cargo/config.toml](.cargo/config.toml) nor those for a release build in [Cargo.toml](Cargo.toml). zmash works the same without them, but its code is up to a quarter larger. You can copy the `[build]` section into the `.cargo/config.toml` of your project, and `lto`, `codegen-units` and `panic` into the `[profile.release]` of its `Cargo.toml`. There, they apply to all of your crates, and a future compiler may refuse the options for LLVM.
 
 ## Licence
 
