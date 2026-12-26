@@ -95,6 +95,26 @@ fn large_streams() {
 }
 
 #[test]
+fn is_done() {
+    // This is only there in Rust.
+    all_cases(levels(), |t| {
+        let mut c = zmash::StreamCompressor::new(t.case as u32, Format::Raw).unwrap();
+        for flush in [Flush::None, Flush::Sync, Flush::Full, Flush::Finish] {
+            let end = flush == Flush::Finish;
+            assert!(!c.is_done(), "before {flush:?}");
+            let p = c.compress(&[7; 100], &mut [0; 1], flush).unwrap();
+            assert_eq!(p.status == Status::NeedsOutput, flush != Flush::None);
+            assert!(!c.is_done(), "one byte of the output has been handed out after {flush:?}");
+            while c.next_chunk(&mut &[][..], flush).unwrap().is_some() {}
+            assert_eq!(c.is_done(), end, "after {flush:?}");
+        }
+        c.reset(Format::Raw);
+        assert!(!c.is_done(), "after a reset");
+    });
+    assert_eq!([Flush::None, Flush::Sync, Flush::Full, Flush::Finish].map(|f| f as u8), [0, 2, 3, 4], "zlib's numbers");
+}
+
+#[test]
 fn messages() {
     // Short pieces with a flush behind each, which come out at once
     random_cases(60 * levels(), |t| {

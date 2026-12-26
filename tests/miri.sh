@@ -8,11 +8,11 @@
 # In Miri, a program can't ask what the CPU can do. So for x86-64, there are several rounds, until each function for certain CPUs
 # has had its turn. FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt is a single round with these CPU features.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 [ $# -gt 0 ] || set -- x86_64-unknown-linux-gnu s390x-unknown-linux-gnu i686-unknown-linux-gnu
 flags=${MIRIFLAGS:-} count=0 failed=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=0 # Miri has no optimizations, and complains if it should.
-export target MIRIFLAGS MINUTES=${MINUTES:-10} RUSTFLAGS CARGO_TARGET_DIR
+export target MIRIFLAGS MINUTES=${MINUTES:-10} CONFIG CARGO_TARGET_DIR
 command -v timeout >/dev/null || { timeout() { shift; "$@"; }; export -f timeout; } # Macs don't have it.
 
 one() { # the name of a test, and the program that it is in
@@ -23,7 +23,7 @@ one() { # the name of a test, and the program that it is in
 	mem::* | checksum::* | interface::* | plain::streams | plain::pieces) ;;
 	*) MIRIFLAGS+=" -Zmiri-disable-stacked-borrows" ;;
 	esac
-	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
+	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --config "$CONFIG" --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
 	case $r:$out in
 	0:*"test result: ok. 1 passed"*)
 		more=$(grep "^fingerprints" <<<"$out")
@@ -49,10 +49,10 @@ cpu() { # the CPU features that a type in src/cpu.rs stands for. Without one of 
 
 round() { # the CPU features, and regular expressions for the names of the tests, and for those among them that aren't needed
 	local program list tests=
-	RUSTFLAGS=${1:+-Ctarget-feature=$1} CARGO_TARGET_DIR=target/miri${1:+-features}
+	CONFIG="build.rustflags=[${1:+'-Ctarget-feature=$1'}]" CARGO_TARGET_DIR=target/miri${1:+-features}
 	echo "== $target ${1//+/}"
 	for program in --lib "--test all"; do
-		list=$(cargo +nightly miri test -q --target "$target" $program -- --list ${ONLY:+"$ONLY"}) || { failed=1; return; }
+		list=$(cargo +nightly miri test -q --config "$CONFIG" --target "$target" $program -- --list ${ONLY:+"$ONLY"}) || { failed=1; return; }
 		tests+=$(sed -nE "/${2:-.}/s/: test\$/ $program/p" <<<"$list")$'\n'
 	done
 	tests=$(grep -E . <<<"$tests" | grep -vE "${3:-^$}") || { [ -n "${ONLY:-}" ] || { echo "No test is called ${2:-anything}."; failed=1; }; return; }

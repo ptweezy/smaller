@@ -621,6 +621,53 @@ pub fn fake_ends(r: &mut Rng, fakes: usize) -> Stream {
     s
 }
 
+/// A valid stream of symbols that need many bits. A decoder loads some input, and then looks up as many symbols as there are in
+/// it at least. If it counts on one bit too few for them, only streams like these show it. That depends on the sizes of its
+/// tables, which can be others for short blocks. So codes of all lengths get their turn, all symbols of a kind have equally
+/// long ones, and there are many bits behind those of lengths and offsets.
+pub fn long_symbols(r: &mut Rng) -> Stream {
+    // A complete code where these symbols have so many bits, if there is one. Others fill it up.
+    let code = |num: usize, some: &[(usize, usize)]| {
+        let (mut len, mut left) = (vec![0u8; num], 1u32 << 15);
+        for &(sym, n) in some {
+            len[sym] = n as u8;
+            left = left.checked_sub(1 << (15 - n))?;
+        }
+        for n in (1..=15).filter(|n| left >> (15 - n) & 1 != 0) {
+            let sym = len.iter().position(|&n| n == 0)?;
+            len[sym] = n;
+        }
+        Some(Code::new(len))
+    };
+    let c = loop {
+        let (literals, end) = (r.range(9, 15), r.range(1, 15));
+        let lengths = if r.one_in(2) { literals } else { r.range(1, 15) };
+        let offsets = if r.one_in(2) { r.range(7, 9) } else { r.range(1, 15) };
+        let litlen = [(100, literals), (200, literals), (283, lengths), (284, lengths), (EOB, end)];
+        if let (Some(litlen), Some(offset)) = (code(286, &litlen), code(30, &[(28, offsets), (29, offsets)])) {
+            break Codes::dynamic(litlen, offset);
+        }
+    };
+    let mut s = Stream::new();
+    let mut data = vec![0; 32768];
+    r.fill(&mut data);
+    s.stored(false, 0, &data);
+    s.begin(true, 2);
+    s.header(r, &c);
+    let most = r.range(1, 5);
+    for _ in 0..r.pick(&[100, 1000]) {
+        for _ in 0..r.below(most) {
+            s.literal(&c, r.pick(&[100, 200]));
+        }
+        let (len_sym, len_extra) = (r.range(283, 284), r.below(1 << 5) as u32);
+        let (offset_sym, offset_extra) = (r.range(28, 29), r.below(1 << 13) as u32);
+        s.matched(&c, Match { len_sym, len_extra, offset_sym, offset_extra });
+    }
+    s.end(&c);
+    s.finish();
+    s
+}
+
 /// Codes for everything that a block can contain, static or dynamic
 pub fn all_symbols(r: &mut Rng) -> Codes {
     if r.one_in(3) {

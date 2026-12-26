@@ -64,8 +64,9 @@ type Window = [u8; find::FRONT + WINDOW + ROWS + 2 * find::PIECE + 32];
 /// Something about the same position in each segment
 type Row = [u8; LANES];
 
-/// A look-up for every position: it finds the last one with so many equal bytes, which are 3 to 7 or [`LONG_STRING`], in a table
-/// with so many entries for large inputs, as a power of 2. There is none for 0 bytes, and none after it.
+/// A look-up for every position: it finds the last one with so many equal bytes, which are 3 to 7 or
+/// [`LONG_STRING`](find::LONG_STRING), in a table with so many entries for large inputs, as a power of 2. There is none for 0 bytes,
+/// and none after it.
 type Round = (u8, u8);
 type Rounds = [Round; 4];
 

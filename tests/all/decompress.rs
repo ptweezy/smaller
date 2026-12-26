@@ -205,6 +205,14 @@ fn long_static_blocks() {
 }
 
 #[test]
+fn long_symbols() {
+    random_cases(500, |t| {
+        let s = random::long_symbols(&mut t.rng);
+        t.check_valid(Format::Raw, &s.bytes, &s.out);
+    });
+}
+
+#[test]
 fn any_order() {
     // A few streams again and again. Many begin with the same blocks or have nearly the same codes, and some are wrong. What
     // one of them leaves behind in the decompressor must not change what comes out of the next.
@@ -306,6 +314,9 @@ fn gzip_headers() {
         for bit in (0..8 * header).filter(|&bit| bit % step(bit / 8) == 0) {
             s[bit / 8] ^= 1 << (bit % 8);
             t.check(Format::Gzip, &s, 1000);
+            if bit < 80 {
+                t.check(Format::Gzip, &s[..10], 1000);
+            }
             s[bit / 8] ^= 1 << (bit % 8);
         }
     });

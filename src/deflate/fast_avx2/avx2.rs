@@ -1,4 +1,4 @@
-//! The passes with AVX2. See [`plain`](super::plain) for what they do.
+//! The passes with AVX2. See `plain.rs` for what they do.
 use super::*;
 use crate::mem::{load128, load256, store128, store256};
 use core::arch::x86_64::*;

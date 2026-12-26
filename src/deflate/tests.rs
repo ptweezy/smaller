@@ -1,4 +1,5 @@
-//! Random inputs with random matches, cut into random blocks. `SEEDS=100000 cargo test deflate` runs more of them.
+//! Random inputs with random matches, cut into random blocks. `SEEDS=100000 cargo test deflate` runs more of them, and
+//! with `SEED=2`, it is the next 100000. `SEEDS=1 SEED=5` only runs number 5.
 //!
 //! Miri is about a thousand times slower, so each level only gets a few small cases there. A new test with many cases or
 //! large inputs needs `cfg!(miri)`, too.
@@ -39,10 +40,18 @@ fn for_all_levels(f: impl Fn(u32, Compressor) + Sync) {
 /// Of tests with many cases, each level takes some.
 const SHARE: usize = 7;
 
+/// The numbers of the random cases, usually so many
+fn cases(usual: u64) -> impl Iterator<Item = u64> {
+    let number = |name, default| std::env::var(name).map_or(default, |s| s.parse::<u64>().unwrap());
+    let count = number("SEEDS", usual);
+    let first = number("SEED", 1).saturating_sub(1) * count + 1;
+    first..first + count
+}
+
 /// The random cases for a level. In Miri, there is a single one.
 fn seeds(level: u32) -> impl Iterator<Item = u64> {
-    let all = std::env::var("SEEDS").map_or(if cfg!(miri) { SHARE as u64 } else { 300 }, |s| s.parse().unwrap());
-    (1..=all).filter(move |seed| (seed + level as u64).is_multiple_of(SHARE as u64))
+    let all = cases(if cfg!(miri) { SHARE as u64 } else { 300 });
+    all.filter(move |seed| (seed + level as u64).is_multiple_of(SHARE as u64))
 }
 
 pub(crate) struct Random(pub(super) u64);
@@ -61,8 +70,9 @@ impl Random {
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
     }
+    /// The same on 32-bit systems, so that a seed means the same case everywhere
     pub(crate) fn below(&mut self, n: usize) -> usize {
-        self.next() as usize % n
+        (self.next() % n as u64) as usize
     }
     /// The size of an input or of a block in it. In Miri, all are small, but none is tiny, as there are only a few.
     fn input_size(&mut self, n: usize) -> usize {
@@ -251,10 +261,9 @@ pub(super) fn check(packed: &[u8], content: &[u8], what: &str) {
 
 #[test]
 fn random_matches() {
-    let seeds = std::env::var("SEEDS").map_or(if cfg!(miri) { 3 } else { 300 }, |s| s.parse().unwrap());
     let mut scratch = Memory::default();
     simd_and_plain(|| {
-        for seed in 1..=seeds {
+        for seed in cases(if cfg!(miri) { 3 } else { 300 }) {
             let case = random_case(seed);
             if case.input.is_empty() {
                 continue;
