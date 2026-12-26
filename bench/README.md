@@ -13,6 +13,14 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 
 `setup.sh DIR [NAMES]` downloads the test data and the other libraries' sources, and builds them. Without names, it takes zlib, zlib-ng, ISA-L, libslz, and libdeflate with and without all open pull requests that make it faster. `all` takes everybody, and `NEWEST=1` in the environment the newest version of each. If something can't be downloaded or built, it says so at the end and fails. With `all`, only the test data has to be complete, because no machine can build every library. It needs Git, Python 3, CMake, Make, GCC and Clang, and on x86 also NASM. The other scripts look for all of this in `~/bench-data`, or in the folder that `BENCH_DATA` names.
 
+Where others use the same machine, or where the tests should run on other ones, these variables tell the scripts how:
+
+| Variable | Meaning |
+|---|---|
+| `BENCH_LOCK` | A command that waits until the machine is free, and then runs what comes behind it: `$BENCH_LOCK [-s] LABEL COMMAND...`. With `-s`, others with `-s` may run at the same time, such as builds. By default, nothing waits. `time.sh`, `run.py` and `run_baseline.sh` use it |
+| `BENCH_JOB` | For `run.py MACHINE@HOST`, a program that runs commands on other machines: `start HOST [-s] [--copy DIR] LABEL -- SCRIPT` copies a folder there, starts the command in the copy and prints an id, `wait ID [-n LINES]` waits until it has ended and prints the end of its output, and `fetch ID FILE... --to DIR` gets files from there. Its own file in a copy is called `.bench-job` |
+| `BENCH_JOB_DIR` | The folder on those machines where that program puts its copies, such as `~/jobs` |
+
 | Script | What it does |
 |---|---|
 | `time.sh` | builds variants of this library and times them beside others |
@@ -25,7 +33,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `memory.c` | measures how much memory a library needs |
 | `unsafe.py FOLDER...` | counts the unsafe code of Rust crates |
 | `results.py` | writes the page of the full benchmark, with pictures that `chart.py` draws |
-| `cpus.sh` | times this library beside the fastest others in the tests that compare CPUs, in about four minutes |
+| `cpus.sh` | times this library beside the fastest others in the tests that compare CPUs, in about five minutes |
 | `cpus.py` | adds up those numbers, and makes `RESULTS.md`, the tables in `docs/design.md` and their pictures |
 | `quick.py`, `top.py`, `report.py` | print results as tables |
 | `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` |
@@ -88,7 +96,7 @@ cargo run --release --features prof --example profile -- 20 /tmp/streams/shapes-
 ## On GitHub's machines
 
 - The workflow "Run a command" (`.github/workflows/run.yml`) runs any command on them, with a prepared benchmark if needed.
-- "Performance" (`performance.yml`) compares every push with the version before, and nightly also with the newest versions of other libraries. It also says how many bytes each part of the library has, and what has changed. [ci/performance](../ci/performance/README.md) has its scripts and says what they can see.
+- "Performance" (`performance.yml`) compares every push with the version before, and before a release and, unless `ci/nights.py` leaves it out, every night also with the newest versions of other libraries. It also says how many bytes each part of the library has, and what has changed. [ci/performance](../ci/performance/README.md) has its scripts and says what they can see.
 - "Benchmark" (`benchmark.yml`) runs `compare.sh` on several kinds of machines. Each job says which CPU it had.
 
-Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job, and the results in this repository will come from other machines.
+Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job. The results page uses these machines only for CPUs that aren't at hand otherwise, such as those of servers.

@@ -4,7 +4,8 @@ You choose a version, write down what is new, and push a tag. GitHub's machines 
 them, and make a draft of the release. You look at the draft, and publish it. Nobody else sees the draft before that, but the runs
 on GitHub, their logs and the packages in them are public all the time, as for every push.
 
-Everything that a release does also happens in a rehearsal, and in every night in which something is new. So when the last night
+Everything that a release does also happens in a rehearsal, and in every night in which something is new, except for what
+`ci/nights.py` leaves out then. So when the last night
 was green, a release is mostly waiting.
 
 ## Once, before the first release
@@ -83,7 +84,7 @@ that, delete the tag, and go back to step 3. As long as nothing is published, a 
 
 **Another job fails.** Its last lines say why.
 
-- *"The job was not acquired by Runner of type hosted"*: there was no machine. After three tries, `repeat.yml` gives up. Then wait an
+- *"The job was not acquired by Runner of type hosted"*: there was no machine. After three more tries, `repeat.yml` gives up. Then wait an
   hour, and press "Re-run failed jobs".
 - *A download that failed, or a machine that disappeared*: "Re-run failed jobs". What has passed isn't done again, and the packages
   stay the same. They are kept for 7 days. After that, only "Re-run all jobs" helps.
@@ -111,11 +112,13 @@ version can't be used again.
 
 ## The nightly run
 
-`nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It starts at 9:23 UTC if the main branch has
-changed since the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's
-machines change. `ci/release/night.py` decides, and its summary says why. `ci/nights.py` lists what the nights leave out for now, and
-why. The rest are about 60 jobs with 11 hours of work. A night takes about two hours, and at most 8 of the 20 machines that an
-account gets at once for all of its repositories. The others are there for what is pushed meanwhile.
+`nightly.yml` does the same as a rehearsal, except for what `ci/nights.py` leaves out, and with more work for the exhaustive
+tests. It runs if the main branch has changed since
+the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's machines change. It
+is due at 2:41 UTC, but GitHub often starts such runs six hours late or more. `ci/release/night.py` decides, and its summary says
+why. `ci/nights.py` lists what the nights leave out for now, and why. The rest are about 60 jobs with 11 hours of work. A night
+takes about two hours, and at most 9 of the 20 machines that an account gets at once for all of its repositories. The others are
+there for what is pushed meanwhile.
 
 If it fails, GitHub sends a mail, but only to one person: the one who has last changed the line with `cron` in `nightly.yml`, or has
 switched the workflow on again. This person has to have mails for workflows switched on (see above). Everybody else sees a red cross
@@ -143,7 +146,7 @@ poisoned one, a test could say that all is well when it isn't. It can't change a
 **Something of somebody else.** Our workflows only use actions of GitHub itself (`actions/...`), each pinned to a commit, so that nobody
 can exchange it afterwards. But many tests run things that come from elsewhere: images of other systems, compilers, engines for
 JavaScript. So they only start after the checksums of all packages are written down. Before that, nothing runs but our own code and
-what comes from Rust, Ubuntu and Alpine Linux.
+what comes from Rust and Ubuntu.
 
 **A test that changes the packages.** Every job of a run can delete artifacts of the same run and put others in their place. But no
 job can change the output of another one. So the job "Checksums" takes the checksum of all checksums as its output, called the seal,

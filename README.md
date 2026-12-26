@@ -16,10 +16,10 @@ A DEFLATE, zlib and gzip library in Rust.
 
 | Part | State |
 |---|---|
-| Decompression | Works for whole buffers and for streams in pieces, with preset dictionaries. On x86-64 CPUs with AVX2 and on 64-bit ARM, blocks of more than a few KB are decoded in ten places at once, except on small ARM cores like those of a Raspberry Pi 4 |
-| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 8. Level 0 stores the data, 1 to 3 are the fast ones, and 4 to 8 look at every position for smaller output. Levels for the smallest output come next |
+| Decompression | Works for whole buffers and for streams in pieces, with preset dictionaries. On x86-64 CPUs with AVX2 and on 64-bit ARM, blocks of more than a few KB are decoded in ten places at once, except on small ARM cores like those of a Raspberry Pi 4 or 5 |
+| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 9. Level 0 stores the data, 1 to 3 are the fast ones, 4 to 8 look at every position for smaller output, and the output of 9 is nearly always the smallest of all levels, however long that takes. Something between 8 and 9 comes next |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
-| Binary size | The library has 75 KB of code and tables on x86-64 and 59 KB on 64-bit ARM. With the levels that are still to come, it has to stay below 78 KB and 61 KB, which is what libdeflate has ([details](docs/design.md#the-library)). So all parts are being made smaller |
+| Binary size | The library has 76 KB of code and tables on x86-64 and 60 KB on 64-bit ARM. With one more level, it has to stay below 78 KB, which libdeflate 1.25 has on x86-64, and below 61 KB, which Ubuntu's libdeflate has on 64-bit ARM ([details](docs/design.md#the-library)). So all parts are being made smaller |
 
 [The results](RESULTS.md) show how it does beside the best other libraries on each CPU, and [what to improve next](RESULTS.md#what-to-improve-next). [The design](docs/design.md) explains how it works, with first measurements of each part, and what is planned.
 
@@ -59,9 +59,10 @@ It isn't on crates.io, so clone the repository to try it. It needs Rust 1.100 or
 
 - `cargo test` builds and tests it. [What the tests do](tests/README.md)
 - `cargo build --release -p zmash-capi` makes a C library out of it, with [this header](capi/include/zmash.h). That part needs unsafe code for C's pointers.
+- `wasm/` makes [a package for JavaScript](wasm/README.md), with WebAssembly, for browsers, Node.js, Deno and Bun.
 - `bench/` compares it with [other libraries](bench/README.md).
 
-A project that has zmash as a dependency gets neither the compiler settings in [.cargo/config.toml](.cargo/config.toml) nor those for a release build in [Cargo.toml](Cargo.toml). zmash works the same without them, but its code is up to a quarter larger. You can copy the `[build]` section into the `.cargo/config.toml` of your project, and `lto`, `codegen-units` and `panic` into the `[profile.release]` of its `Cargo.toml`. There, they apply to all of your crates, and a future compiler may refuse the options for LLVM.
+A project that has zmash as a dependency doesn't get the compiler settings of this repository. Without them, zmash is as fast on average, and up to 15% slower in a few cases, such as checksums of some hundred bytes. But it takes more room: a program for x86-64 that compresses and decompresses grows by 102 KB instead of 83. `lto = "fat"` in the `[profile.release]` of your project's `Cargo.toml` makes that 97 KB, and is enough for the full speed. For the smallest code, take that whole section from [Cargo.toml](Cargo.toml), and the `[build]` section of [.cargo/config.toml](.cargo/config.toml). The latter only belongs together with the other settings: alone, it makes decompression up to 14% slower. All of this applies to every crate of your project, and a future compiler may refuse the options for LLVM.
 
 ## Licence
 

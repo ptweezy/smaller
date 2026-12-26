@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# cpus.sh [compress|decompress|pieces|checksums] - times this library beside the fastest others on this machine, in the tests that the tables
-# of docs/design.md and RESULTS.md are made from, and prints one line per measurement. Takes about four minutes, or with a word, only
-# this part of them.
-# The other libraries and the test data come from "setup.sh ~/bench-data" (or the folder that BENCH_DATA names).
+# cpus.sh [compress|decompress|pieces|checksums|smallest|files] - times this library beside the fastest others on this machine, in the tests that
+# the tables of docs/design.md and RESULTS.md are made from, and prints one line per measurement. Takes about five minutes, or with a word,
+# only this part of them. "smallest" are the other libraries that make the smallest output, whatever it takes: one round of about a minute, or
+# five on the slowest CPUs. "files" is only done when asked for: the table of the smallest output, file by file, is the same for all CPUs.
+# It takes about ten minutes on four cores, and cpus.py adds it as "files".
+# The other libraries and the test data come from 'TAGS="gccn clangn" setup.sh ~/bench-data all' (or the folder that BENCH_DATA names).
+# It names those that are missing, and does without them.
 #   BUILT=1  uses what was built last time.  BUILD_ONLY=1  stops after building.  CPU=N  runs on this one (Linux, default 2)
 # Example: bench/cpus.sh >raw.tsv; bench/cpus.py add zen5 raw.tsv; bench/cpus.py
 set -eu
 cd "$(dirname "$0")/.."; R=$PWD; PATH=$HOME/.cargo/bin:$PATH; what=${1:-all}
+case $what in all | compress | decompress | pieces | checksums | smallest | files) ;; *) echo "cpus.sh: there is no part called $what" >&2; exit 2;; esac
 B=${BENCH_DATA:-~/bench-data}; to=$R/target/cpus; mkdir -p "$to"
 if [ "$(uname)" = Darwin ]; then X=dylib PIN= LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip"
 	cpu=$(sysctl -n machdep.cpu.brand_string)
@@ -32,9 +36,9 @@ t() {
 	(cd "$B/corpus/s1" && { $PIN "$to/bench" -R "$libs" "$@" -- * 2>"$to/err" || echo "cpus.sh: the benchmark for '$n' ended with exit code $?" >&2; } | sed "s/^/$n	/")
 	grep -E 'FAILED|skipped' "$to/err" >&2 || true
 }
-wants() { [ "$what" = all ] || [ "$what" = "$1" ]; }
+wants() { [ "$what" = all ] && [ "$1" != files ] || [ "$what" = "$1" ]; }
 if wants compress; then
-	libs=$to/zmash.$X; levels=(-L zmash=1,2,3,4,5,6,7,8)
+	libs=$to/zmash.$X; levels=(-L zmash=1,2,3,4,5,6,7,8,9)
 	add libdeflate-prs libdeflate+PRs=1,2,3,4,5,6,7,8,9,10,11,12; add libdeflate libdeflate=1; add isal isa-l=0,1,2,3
 	add libslz libslz=1; add zlib-ng zlib-ng=1,2,3,6,9; add zlib zlib=6,9
 	t c -m c -r 9 -T 45 "${levels[@]}"
@@ -48,10 +52,24 @@ if wants decompress; then
 fi
 if wants pieces; then
 	# gzip files that arrive bit by bit, like everything that a program gets from a network
-	libs=$to/zmash.$X; for l in isal zlib-ng zlib zlib-rs dougallj chromium cloudflare; do add $l; done 2>/dev/null
+	libs=$to/zmash.$X; for l in isal zlib-ng zlib zlib-rs dougallj chromium cloudflare; do add $l; done
 	for n in 1024 4096 65536; do t "s$n" -m ds -f gzip -k "$n,65536" -r 40 -T 6 -S "$(find_it zlib):6"; done
 fi
 if wants checksums; then
-	libs=$to/zmash.$X; for l in libdeflate isal zlib-ng zlib crcfast crc32fast dougallj; do add $l; done 2>/dev/null
+	libs=$to/zmash.$X; for l in libdeflate isal zlib-ng zlib crcfast crc32fast dougallj; do add $l; done
 	t k -m k -r 60 -T 6 -s 64,-64,1024,-1024,65536,0 -B 262144
+fi
+if wants smallest; then
+	libs= levels=(); add ect ect=9; add zopfli zopfli=15; libs=${libs#,}
+	t c -m c -r 1 "${levels[@]}"
+	t c -m c -r 1 -s 64,256,1024,4096 -B 32768 "${levels[@]}"
+fi
+if wants files; then
+	# Only sizes count here, so all cores work at once
+	libs=$to/zmash.$X levels=(-L zmash=9)
+	add libdeflate-prs libdeflate+PRs=12; add 7zip 7zip=10; add zultra; add zopfli zopfli=15; add ect ect=9,10060,30250
+	for d in s1 g1; do
+		(cd "$B/corpus/$d" && ls | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} "$to/bench" -R "$libs" -m c -r 1 "${levels[@]}" -- {} 2>"$to/err" | sed "s/^/f$d	/")
+		grep -E 'FAILED|skipped' "$to/err" >&2 || true
+	done
 fi

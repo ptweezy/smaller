@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Times all other libraries on this machine: run_baseline.sh OUTDIR CORPUSDIR RESULTS [PART...]
-# If there is a ~/bin/bench-lock, every part waits there for its turn. It is called like this: bench-lock run WHO COMMAND...
+# With BENCH_LOCK (see README.md), every part waits there for its turn.
 set -u
 OUT=$1; CO=$2; RES=$3; shift 3; mkdir -p "$RES"; cd "$OUT" || exit 1
 host=$(hostname -s); X=so; [ "$(uname -s)" = Darwin ] && X=dylib
-LOCK=; [ -x ~/bin/bench-lock ] && LOCK="$HOME/bin/bench-lock run"
+LOCK=${BENCH_LOCK:-}
 PIN=; command -v taskset >/dev/null && PIN="taskset -c ${CPU:-2}"
 G=gccn C=clangn; [ -d gccn ] || [ -d clangn ] || G=gcc C=clang # setup.sh only makes the last two
 [ $X = dylib ] && G=$C

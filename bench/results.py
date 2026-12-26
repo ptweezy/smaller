@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""results.py [OPTION...] [DIR] - writes RESULTS.md and its pictures from the numbers that run.py has collected in DIR.
+"""results.py [OPTION...] [DIR] - writes a page of the full benchmark, and its pictures, from the numbers that run.py has collected in
+DIR. RESULTS.md is another page, which cpus.py makes.
 
   -n NAME  the library that is compared with all others. Default: zmash
-  -o FILE  where to write the page. Default: RESULTS.md in this checkout. The pictures go to docs/ beside it.
+  -o FILE  where to write the page. Default: full.md in this checkout. The pictures go to docs/ beside it.
   -s DIR   the sources of the other libraries, to count their unsafe code. Default: $BENCH_DATA/libraries/src
 
 DIR is $BENCH_DATA/results/COMMIT by default, like in run.py.
@@ -32,7 +33,7 @@ PIECES = "The files of 1 MB as streams: input and room for the output come in pi
 TESTS = {  # what they are called, and what one has to know about them
     "d-whole": ("files of 1 MB", f"{FILES_1M}, compressed by zlib -6, libdeflate -12, libdeflate -1 and ISA-L -1."),
     "d-full": ("large files", SILESIA),
-    "d-kinds": ("20 other kinds of data", KINDS),
+    "d-kinds": ("other kinds of data", KINDS),
     "d-made": (
         "streams of many compressors",
         "The files of 1 MB again. Every compressor makes other kinds of blocks. ISA-L -10 is its fastest level with static "
@@ -51,9 +52,9 @@ TESTS = {  # what they are called, and what one has to know about them
     "ds-4k": ("in pieces of 4 KB", f"{PIECES} 4 KB."),
     "c-whole": ("files of 1 MB", f"{FILES_1M}."),
     "c-full": ("large files", SILESIA),
-    "c-kinds": ("20 other kinds of data", KINDS),
+    "c-kinds": ("other kinds of data", KINDS),
     "c-max": ("the smallest output", "The files of 1 MB, beside the compressors that take as long as they like."),
-    "c-max-kinds": ("the smallest output, 20 other kinds of data", KINDS),
+    "c-max-kinds": ("the smallest output, other kinds of data", KINDS),
     "c-max-1024": ("the smallest output, pieces of 1 KB", "From all over the files of 1 MB."),
     "c-new": ("1 KB with a new compressor each time", "What it takes to make its context and to free it counts, too."),
     "cs-64k": ("in pieces of 64 KB", f"{PIECES} 64 KB."),
@@ -469,7 +470,7 @@ def by_cpu(machines, data, us, rows):
 def smallest(data, us):
     """Lines about who makes the smallest output, for the second table"""
     lines = []
-    for name, what in (("c-max", "files of 1 MB"), ("c-max-kinds", "20 other kinds of data"), ("c-max-1024", "pieces of 1 KB")):
+    for name, what in (("c-max", "files of 1 MB"), ("c-max-kinds", "other kinds of data"), ("c-max-1024", "pieces of 1 KB")):
         if name not in data:
             continue
         d = next(iter(data[name].values()))
@@ -690,7 +691,7 @@ def main():
     options = dict(options)
     folder = args[0].rstrip("/") if args else os.path.expanduser(f"{run.DATA}/results/{run.commit()}")
     text, pictures = document(options.get("-n", "zmash"), folder, options.get("-s", os.path.expanduser(f"{run.DATA}/libraries/src")))
-    page = os.path.abspath(options.get("-o", f"{run.ROOT}/RESULTS.md"))
+    page = os.path.abspath(options.get("-o", f"{run.ROOT}/full.md"))
     for path, content in {page: text, **pictures}.items():
         path = os.path.join(os.path.dirname(page), path)
         os.makedirs(os.path.dirname(path), exist_ok=True)

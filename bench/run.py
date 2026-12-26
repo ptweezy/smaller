@@ -6,7 +6,7 @@ for each test: the three fastest decoders, and any other one that is the fastest
 levels that no other one beats on both speed and size, for all files together or for some file. libdeflate, ISA-L and zlib
 always take part. TEST can be a pattern such as 'd-*'. Default: all tests.
 
-The tests are cut into parts of about a minute. If there is a ~/bin/bench-lock, each part waits there for its turn, so
+The tests are cut into parts of about a minute. With BENCH_LOCK (see README.md), each part waits there for its turn, so
 that other work gets in between. The results go to DIR/MACHINE/TEST.PART.tsv, and a part that has its file already is
 skipped: the same command goes on where an interrupted one stopped. results.py makes a page of them.
 
@@ -19,14 +19,14 @@ skipped: the same command goes on where an interrupted one stopped. results.py m
   -l       only show the parts, and who takes part
 
 BENCH_DATA is the folder that setup.sh has made, by default ~/bench-data. With a HOST, everything happens there, in a copy
-of this checkout. That needs the same folder there, and a ~/bin/bench-job that copies, starts, waits and fetches.
+of this checkout. That needs the same folder there, and BENCH_JOB and BENCH_JOB_DIR (see README.md).
 
 The names say what is measured: c and d are compression and decompression, cs and ds the same in pieces, k is checksums.
 Behind that come the sizes or kinds of the inputs. In "new", every call gets a new context, which is part of the time, and
 in "plain", x86 CPUs pretend to have nothing newer than SSE2. That only works on some of them, and needs libraries built
 for all CPUs (build_libraries.sh with gcc and clang). "sizes" and "memory" are about the libraries themselves (sizes.py, memory.c).
 """
-import csv, fnmatch, getopt, glob, os, re, shutil, subprocess, sys
+import csv, fnmatch, getopt, glob, os, re, shlex, shutil, subprocess, sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -54,7 +54,7 @@ FILES = {  # of the libraries whose file has another name
 MAIN = ["libdeflate", "isa-l", "zlib"]  # the most similar ones: they take part in everything that they can do
 IN_MEMORY = [*MAIN, "zlib-ng", "zlib-rs", "miniz", "miniz_oxide", "libslz", "wuffs", "7zip", "zopfli", "ect"]  # whose memory is measured
 SMALL = [64, 256, 1024, 4096, 16384, 65536]
-KINDS = "[gn]1"  # g1 is what corpus.py makes, and n1 are the real files that the results in this repository are from
+KINDS = "[gn]1"  # g1 is what corpus.py makes, and n1 can have more files of your own
 # Who makes streams for d-made, at which levels. ISA-L's level 10 is explained in its adapter, and "shapes" in its own.
 MAKERS = {
     "zlib": [1, 9], "libdeflate": [1, 6, 12], "isa-l": [1, 3, 10], "zlib-ng": [1, 6], "libslz": [1], "7zip": [9],
@@ -246,12 +246,15 @@ def run(host, what, script, shared=False, copy=False, fetch=()):
     script = SHELL + script
     label = f"{RUN}: {what}"
     if not host:
-        lock = os.path.expanduser("~/bin/bench-lock")
-        turn = [lock, "run", *["-s"] * shared, f"{os.uname().nodename.split('.')[0]}/{label}"] if os.path.exists(lock) else []
+        lock = shlex.split(os.environ.get("BENCH_LOCK", ""))
+        turn = [*lock, *["-s"] * shared, f"{os.uname().nodename.split('.')[0]}/{label}"] if lock else []
         return subprocess.run([*turn, "bash", "-c", script], cwd=ROOT).returncode == 0, ROOT
-    job, to = os.path.expanduser("~/bin/bench-job"), f"{ROOT}/target/run/{host}"
+    job, copies, to = os.environ.get("BENCH_JOB"), os.environ.get("BENCH_JOB_DIR"), f"{ROOT}/target/run/{host}"
+    if not job or not copies:
+        sys.exit("run.py: for another host, BENCH_JOB and BENCH_JOB_DIR have to be set (see bench/README.md)")
+    job = os.path.expanduser(job)
     if not copy:  # with several jobs in the queue, only one can be in the folder with the build
-        script = f'B=$(cd ~/bench-work/{built}; pwd); [ "$PWD" = "$B" ] || rsync -a --delete --exclude=.bench-job "$B/" ./\n{script}'
+        script = f'B=$(cd {copies}/{built}; pwd); [ "$PWD" = "$B" ] || rsync -a --delete --exclude=.bench-job "$B/" ./\n{script}'
     start = [job, "start", host, *["-s"] * shared, *["--copy", ROOT] * copy, label, "--", script]
     id = subprocess.run(start, cwd=ROOT, stdout=subprocess.PIPE, text=True).stdout.strip()
     if not id:

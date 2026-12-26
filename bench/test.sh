@@ -41,9 +41,10 @@ if [ "$(uname)" = Linux ]; then # its malloc and that of the sanitizers don't ge
 fi
 
 # All scripts together, as bench/README.md explains it: a baseline, a run beside the libraries from it, and the page. The
-# system's zlib is the only other library, and the files are small. The names of the folders have the library's name in them,
-# which has gone wrong before. HOME is an empty folder: whoever runs this has the machine's lock already, if there is one.
+# system's zlib is the only other library, and the files are small. The names of the folders have the library's name in them, so
+# this also finds a script that takes one for the other. Whoever runs this may have the lock already, so it asks for none.
 export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CPU=${CPU:-1}
+unset BENCH_LOCK BENCH_JOB BENCH_JOB_DIR
 rm -rf "$to/zmash"; export HOME=$to/zmash/home BENCH_DATA=$to/zmash/data; out=$BENCH_DATA/libraries/out
 mkdir -p "$HOME" "$out"/{gcc,clang} "$BENCH_DATA"/{libraries/src,corpus/{s1,n1,silesia}}
 cc -O2 -fPIC -shared -DRNAME='"zlib"' bench/adapters/ad_zlib.c -lz -o "$out/gcc/zlib.$X"; cp "$lib" "$out/gcc/"; cp "$out"/gcc/* "$out/clang/"; cp "$to/bench" "$out/"

@@ -2,7 +2,6 @@
 # time.sh "VARIANT ..." "LIBRARY ..." BENCH_ARGS... - builds variants of this library and times them beside others on this machine.
 #   VARIANT  NAME[@DIR][:RUSTC_FLAGS]    another checkout, flags joined by +, e.g. "now native:-Ctarget-cpu=native old@/tmp/old"
 #            The flags come on top of those in .cargo/config.toml. If RUSTFLAGS is set, even to nothing, it replaces those.
-#            NAME@DIR:c:COMPILER[:FLAGS] a checkout of the old C version
 #   LIBRARY  TAG/NAME, a library that build_libraries.sh has built, e.g. clangn/libdeflate
 # Example: time.sh now "clang/libdeflate clang/isal" -m d -r 25 -S gcc/zlib:6 -- ~/bench-data/corpus/s1/*
 #   (-S and the libraries are relative to $OUT, by default ~/bench-data/libraries/out, which "setup.sh ~/bench-data" makes.)
@@ -11,8 +10,8 @@ set -u
 R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-data/libraries/out}; D=$R/target/time; mkdir -p "$D"
 if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip" PIN=
 else X=so LINK="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections" PIN="taskset -c ${CPU:-2}"; fi
-# Timings wait until the machine is ours alone, builds only until nobody else is timing.
-H=$(hostname -s); locked() { local s= w=$1; [ "$1" = -s ] && { s=-s w=$2; shift; }; shift; if [ -x ~/bin/bench-lock ]; then ~/bin/bench-lock run $s "$H/$(basename "$R"): $w" "$@"; else "$@"; fi; }
+# With BENCH_LOCK (see README.md), timings wait until the machine is ours alone, and builds only until nobody else is timing.
+H=$(hostname -s); locked() { local s= w=$1; [ "$1" = -s ] && { s=-s w=$2; shift; }; shift; if [ -n "${BENCH_LOCK:-}" ]; then $BENCH_LOCK $s "$H/$(basename "$R"): $w" "$@"; else "$@"; fi; }
 PATH=$HOME/.cargo/bin:$PATH
 [ $# -ge 2 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
 vs=$1 rv=$2; shift 2; l=
@@ -21,9 +20,6 @@ for v in $vs; do
 	# Its own adapter knows what a version can do. It gets this benchmark's header, though.
 	own=$D/$n.own/adapters; mkdir -p "$own"; cp "$R/bench/library.h" "$own/.."; cp "$d/bench/adapters/ad_zmash.c" "$own/" || exit 1
 	if [ -n "${BUILT:-}" ]; then :
-	elif [[ $f == c:* ]]; then
-		IFS=: read -r _ cc cf <<<"$f"
-		locked -s "build $n, ~1 min" $cc -std=gnu11 -O3 -fPIC ${cf//+/ } -fvisibility=hidden $LINK -DRNAME="\"$n\"" -I"$d/include" "$own/ad_zmash.c" "$d"/src/*.c -o "$D/$n.$X" || exit 1
 	else
 		( cd "$d" && # Cargo takes a project's settings from where it is started
 			if [ -n "${RUSTFLAGS+set}" ]; then export RUSTFLAGS="$RUSTFLAGS ${f//+/ }" f=; fi; f=${f//+/"','"}
