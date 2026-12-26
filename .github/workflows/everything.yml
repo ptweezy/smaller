@@ -5,8 +5,8 @@
 # code of other people. docs/releasing.md says more about it.
 #
 # The long tests wait for the short ones, however those end. An account gets 20 machines at once for all of its repositories, and
-# a night leaves two of them free. So each workflow has a limit for its own jobs then, "max-parallel": 9 for the exhaustive tests and
-# one more for AVX-512, 4 for the systems, 2 for the emulators, and 2 for the performance. A release takes what it can get.
+# a night leaves six of them free. So each workflow has a limit for its own jobs then, "max-parallel": 7 for the exhaustive tests and
+# one more for AVX-512, 2 for the systems, 2 for the emulators, and 2 for the performance. A release takes what it can get.
 name: Everything
 
 on:
