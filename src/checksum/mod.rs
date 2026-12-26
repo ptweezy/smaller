@@ -18,19 +18,6 @@ mod plain;
 #[cfg(test)]
 mod tests;
 
-/// The weights 64 down to 1 of the bytes in 64, for Adler-32, and 64 zeros. The bytes from `64 - r` on are positive up to
-/// the first `r`.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-static WEIGHTS: [u8; 128] = {
-    let mut t = [0; 128];
-    let mut i = 0;
-    while i < 64 {
-        t[i] = 64 - i as u8;
-        i += 1;
-    }
-    t
-};
-
 /// Continues a CRC-32. The first `crc` is 0.
 #[allow(unreachable_code)] // The plain code is for all other CPUs.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
@@ -102,6 +89,31 @@ fn first(sum: u32, data: &[u8], f: fn(u32, &[u8]) -> u32) -> u32 {
 /// Continues an Adler-32. The first `adler` is 1.
 #[allow(unreachable_code)] // The plain code is for all other CPUs.
 pub fn adler32(adler: u32, data: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use crate::cpu::{Avx2, Avx512, Features, Pclmul, Vnni};
+        let f = Features::so_far();
+        if let Some(cpu) = Avx512::of(f) {
+            return adler_x86::adler_avx512(cpu, adler, data);
+        }
+        if !f.known() {
+            return first(adler, data, adler32);
+        }
+        if data.len() >= 16 {
+            if let Some(cpu) = Vnni::of(f) {
+                return adler_x86::adler_vnni(cpu, adler, data);
+            }
+            if let Some(cpu) = Avx2::of(f) {
+                return adler_x86::adler_avx2(cpu, adler, data);
+            }
+            if let Some(cpu) = Pclmul::of(f) {
+                return adler_x86::adler_sse(cpu, adler, data);
+            }
+            // CPUs from before 2010
+            core::hint::cold_path();
+            return data.chunks(15).fold(adler, plain::adler_short);
+        }
+    }
     if data.len() < 16 {
         return plain::adler_short(adler, data);
     }
@@ -116,27 +128,6 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
             return adler_arm::adler_dotprod(cpu, adler, data);
         }
         return adler_arm::adler_neon(Neon::get(), adler, data);
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    {
-        use crate::cpu::{Avx2, Avx512, Features, Sse2, Vnni};
-        if data.len() > adler_x86::MOST {
-            return adler_x86::parts(adler, data);
-        }
-        let f = Features::so_far();
-        if !f.known() {
-            return first(adler, data, adler32);
-        }
-        if let Some(cpu) = Avx512::of(f) {
-            return adler_x86::adler_avx512(cpu, adler, data);
-        }
-        if let Some(cpu) = Vnni::of(f) {
-            return adler_x86::adler_vnni(cpu, adler, data);
-        }
-        if let Some(cpu) = Avx2::of(f) {
-            return adler_x86::adler_avx2(cpu, adler, data);
-        }
-        return adler_x86::adler_sse2(Sse2::get(), adler, data);
     }
     plain::adler(adler, data)
 }

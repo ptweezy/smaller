@@ -137,11 +137,17 @@ fn long() {
     } else {
         &[
             4096,
+            5503,
+            5504,
+            5505,
             16383,
             16384,
             16385,
             32767,
             32832,
+            45055,
+            45056,
+            45057,
             49151,
             65537,
             98305,
@@ -332,7 +338,7 @@ fn lengths() {
     }
 }
 
-/// Adler-32 with NEON alone, which `adler32` never chooses on Apple's systems. It is for 16 bytes or more.
+/// Adler-32 with NEON alone, which `adler32` never chooses on Apple's systems
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[test]
 fn neon_alone() {
@@ -340,7 +346,7 @@ fn neon_alone() {
     let mut rng = Rng::new(9);
     let (short, long) = if cfg!(miri) { (100, 1000) } else { (1000, 40_000) };
     let data = rng.bytes(long);
-    for n in (16..=short).chain([long - 100, long]) {
+    for n in (0..=short).chain([long - 100, long]) {
         let (a, d) = (rng.adler(), &data[..n]);
         assert_eq!(neon(a, d), judge_adler(a, d), "{n} seed {}", seed());
     }

@@ -373,6 +373,7 @@ pub(crate) use vectors::*;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod ends {
+    use super::{load512, table};
     use core::arch::x86_64::*;
 
     /// The last 64 bytes of a slice, or all of it with zeros before them if it is shorter
@@ -401,7 +402,28 @@ mod ends {
     #[repr(align(64))]
     pub(crate) struct Countdown(pub(crate) [u8; 128]);
 
-    /// Miri shows here that this load reads nothing outside of the slice.
+    /// The last 256 bytes of a slice, or all of it with zeros before them if it is shorter. No branch depends on the length.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) fn last4x512(s: &[u8]) -> [__m512i; 4] {
+        let Some(most) = s.len().min(256).checked_sub(1) else { return [_mm512_setzero_si512(); 4] };
+        // The number of bytes after each one, up to the end of the slice: 63 down to 0 in the last vector, and 64 more in each
+        // before it. The bytes with more than `most` after them are missing.
+        let t = table(&COUNTDOWN);
+        let more = |after| _mm512_add_epi8(after, _mm512_set1_epi8(t.0[0] as i8));
+        let after3 = load512(t.0[1..].first_chunk::<64>().unwrap());
+        let after2 = more(after3);
+        let after1 = more(after2);
+        let start = s.as_ptr().wrapping_add(s.len()).wrapping_sub(256);
+        let load = |i: usize, after| {
+            let k = _mm512_cmple_epu8_mask(after, _mm512_set1_epi8(most as i8));
+            // SAFETY: the load reads only the bytes whose bits are set in `k`. Together, they are the last 256 of `s`, or all.
+            unsafe { _mm512_maskz_loadu_epi8(k, start.wrapping_add(64 * i).cast()) }
+        };
+        [load(0, more(after1)), load(1, after1), load(2, after2), load(3, after3)]
+    }
+
+    /// Miri shows here that these loads read nothing outside of the slice.
     #[cfg(test)]
     mod tests {
         use super::super::*;
@@ -409,9 +431,12 @@ mod ends {
 
         simd_fn! {
             Avx512 = "avx512f,avx512bw,avx512vl";
-            fn load(s: &[u8]) -> [u8; 64] {
-                let mut a = [0; 64];
-                store512(&mut a, last512(s));
+            fn load(s: &[u8]) -> [[u8; 64]; 5] {
+                let mut a = [[0; 64]; 5];
+                let [x, y, z, w] = last4x512(s);
+                for (a, x) in a.iter_mut().zip([x, y, z, w, last512(s)]) {
+                    store512(a, x);
+                }
                 a
             }
         }
@@ -419,10 +444,12 @@ mod ends {
         #[test]
         fn any_length() {
             let Some(cpu) = Avx512::get() else { return };
-            for len in 0..130 {
+            for len in (0..130).chain(180..330) {
                 let s: Box<[u8]> = (0..len).map(|i| i as u8 | 1).collect();
-                let expected = core::array::from_fn(|i| (len + i).checked_sub(64).map_or(0, |i| s[i]));
-                assert_eq!(load(cpu, &s), expected, "{len}");
+                let last: [u8; 256] = core::array::from_fn(|i| (len + i).checked_sub(256).map_or(0, |i| s[i]));
+                let [four @ .., one] = load(cpu, &s);
+                assert_eq!(four.as_flattened(), last, "{len}");
+                assert_eq!(one, last[192..], "{len}");
             }
         }
     }
