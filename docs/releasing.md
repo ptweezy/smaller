@@ -114,7 +114,7 @@ version can't be used again.
 `nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It starts at 9:23 UTC if the main branch has
 changed since the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's
 machines change. `ci/release/night.py` decides, and its summary says why. `ci/nights.py` lists what the nights leave out for now, and
-why. The rest are about 65 jobs with 15 hours of work. A night takes about three hours, and at most 8 of the 20 machines that an
+why. The rest are about 60 jobs with 11 hours of work. A night takes about two hours, and at most 8 of the 20 machines that an
 account gets at once for all of its repositories. The others are there for what is pushed meanwhile.
 
 If it fails, GitHub sends a mail, but only to one person: the one who has last changed the line with `cron` in `nightly.yml`, or has

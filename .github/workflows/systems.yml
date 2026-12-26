@@ -68,7 +68,7 @@ jobs:
     timeout-minutes: ${{ matrix.minutes }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.workflow == 'Nightly' && 1 || 20 }} # everything.yml says why.
+      max-parallel: ${{ github.workflow == 'Nightly' && 2 || 20 }} # everything.yml says why.
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.jobs || '[]') }}
     defaults:
