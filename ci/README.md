@@ -20,7 +20,7 @@ Everything here runs on GitHub's machines, and most of it also on your own.
 | `benchmark.yml`, `run.yml` | by hand | the speed of two versions on several machines, or any command: see [bench/README.md](../bench/README.md) |
 
 A push has to be answered quickly, so its nine jobs take about a quarter of an hour, and everything that takes longer waits for the
-night. All but `everything.yml` can be started by hand (`gh workflow run NAME.yml --ref BRANCH`), and most have the input `only`:
+night or a release. The nights leave out what `nights.py` lists. All but `everything.yml` can be started by hand (`gh workflow run NAME.yml --ref BRANCH`), and most have the input `only`:
 a regular expression that chooses some of the jobs or platforms. [How to make a release](../docs/releasing.md)
 
 ## Packages
@@ -86,24 +86,24 @@ can still be tested in a program for another one. Then the place of the test sta
 ## How the workflows fit together
 
 `everything.yml` calls the others in this order: `packages` and `bundles`, then a job that writes down the checksums of all
-files, then all tests, then a job that writes the notes. If something can't be built, it doesn't start the tests. The workflows
-that it calls keep to this:
+files, then all tests, then a job that writes the notes. If something can't be built, it doesn't start the tests. In a night, it
+still starts those that don't need the packages. The workflows that it calls keep to this:
 
-- They have the triggers `workflow_dispatch` and `workflow_call`, with the same inputs. `only` chooses jobs or platforms. If it
+- They have the triggers `workflow_dispatch` and `workflow_call`, with the same inputs, except for `rust`, which only the first has. `only` chooses jobs or platforms. If it
   chooses none, nothing runs, and that isn't an error. With `reuse`, the packages are artifacts of the same run.
 - They get no more rights than `contents: read`, and no secrets. A workflow that asks for more can't be called.
 - They have no `concurrency` that depends on `github.workflow`, because that is the name of the caller here. If the runs for a push
   should cancel each other, the group needs the event in its name, so that they don't cancel the ones of the night or a release.
-- Before the checksums, nothing runs that comes from outside, except for the tools of the machine, of Rust and of Linux
-  distributions. `packages` and `bundles` can't use a cache. The tests of `bundles` need programs from elsewhere, so this
-  workflow is called twice: first with `test: false`, and after the checksums with `reuse: true`.
+- Before the checksums, nothing runs that comes from outside, except for the tools of the machine, of Rust and of Ubuntu.
+  `packages` and `bundles` can't use a cache. Their tests need programs from elsewhere, so these two are called twice: first with
+  `test: false`, and after the checksums with `reuse: true`.
 - Artifacts have unique names that start with what is in them. They are uploaded with `overwrite: true`, because a job that is
   started again uploads them again:
 
 | | |
 |---|---|
 | `packages-*`, `bundles-*` | archives, each with its `.json` file, and nothing else |
-| `tested-*` | the files that `ci/tested.sh` writes, `*.jsonl`. The same file name can be in several of them |
+| `tested-*` | the files that `ci/tested.sh` writes, `*.jsonl`, and `*.output`, what the compressor made on each platform, which `exhaustive/same.py` compares. The same file name can be in several of them |
 | `performance-*` | raw numbers, and tables in `*.md` files, which get into the notes of the release |
 
 - A job that only sums up what others did is called "Summary" or "Table". If a job had no machine and one of these failed for

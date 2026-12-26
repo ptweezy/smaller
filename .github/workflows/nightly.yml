@@ -6,9 +6,10 @@ run-name: ${{ github.event_name == 'schedule' && 'Night' || 'Nightly, by hand' }
 
 on:
   schedule:
-    # It takes at most 8 of the 20 machines that an account gets at once, for about two hours. At this time, it is night in
-    # America and still morning in Europe. Not at a full hour, because many others start then.
-    - cron: '23 9 * * *'
+    # It takes at most 9 of the 20 machines that an account gets at once, for about two hours. GitHub starts such runs when it has
+    # time for them, often six hours late or more. Then it is night in America and still morning in Europe. Not at a full hour,
+    # because many others are due then.
+    - cron: '41 2 * * *'
   workflow_dispatch:
     inputs:
       only:

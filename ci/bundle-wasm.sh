@@ -14,7 +14,8 @@ rm -rf "$dir"; mkdir -p "$dir"
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS "${!CARGO_TARGET_@}" "${!CARGO_PROFILE_@}"
 export RUSTC_BOOTSTRAP=1 CARGO_INCREMENTAL=0 CARGO_UNSTABLE_ADVANCED_ENV=true
 flags=("--remap-path-prefix=$PWD=zmash" "--remap-path-prefix=$(rustc --print sysroot)=rust")
-# All browsers have had SIMD since 2023. With it, the module compresses 4% faster, and is 1 to 2% smaller.
+# All browsers have had SIMD since 2023. With it, levels 1 to 8 have the match finders for ARM, which take 13 KB of the module. With
+# Node.js, they are up to 1.5 times as fast as those without SIMD, and with Safari's engine, up to twice as fast.
 flags+=(-Ctarget-feature=+simd128)
 # The size after compression matters most here. So there are no texts for panics, and Rust's own functions, such as those that
 # sort, are the small variants. With the level "s", the module would be another 5% smaller, but only half as fast.

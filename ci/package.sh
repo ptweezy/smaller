@@ -2,12 +2,13 @@
 # package.sh TARGET [OUTDIR] - builds the C library for one of Rust's platforms (see targets.py) and packs it up.
 #   It makes zmash-VERSION-TARGET.tar.gz (.zip for Windows) in OUTDIR (target/packages), and a .json file with the same
 #   name that says what is in it. README.md describes both. It needs rustup's components rust-src and llvm-tools, and for a few
-#   platforms a linker of Ubuntu's (targets.py --linkers). With REUSE=1, it keeps a package that is there already.
+#   platforms a linker of Ubuntu's (targets.py --linkers). With REUSE=1, it keeps a package that is there already. FLAGS are more
+#   options for rustc, for packages that are only for tests.
 # The same commit and compiler make the same bytes, on every computer and in every folder.
 # For Apple's systems and Windows, package-apple.sh and package-windows.sh make the libraries. They get the target and a folder,
 # and put the libraries into lib/ and bin/ there. Everything else in a package is the same for all.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,6s/^# \{0,1\}//p' "$0"; exit 2; }
 cd "$(dirname "$0")/.."
 target=$1 out=${2:-target/packages}
 value() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" Cargo.toml | head -1; }
@@ -37,7 +38,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS "${!CARGO_TARGET_@}" "${!CARGO_PROFILE_@
 export CARGO_TARGET_DIR=$work/build CARGO_INCREMENTAL=0 LC_ALL=C
 # These are added to what the library's own .cargo/config.toml has. RUSTFLAGS would take its place. With the unstable setting,
 # this can be a list, and the names of folders can have spaces.
-CARGO_BUILD_RUSTFLAGS=$(printf "'%s', " "--remap-path-prefix=$PWD=$lib" "--remap-path-prefix=$sysroot=rust" $flags)
+CARGO_BUILD_RUSTFLAGS=$(printf "'%s', " "--remap-path-prefix=$PWD=$lib" "--remap-path-prefix=$sysroot=rust" $flags ${FLAGS:-})
 export CARGO_BUILD_RUSTFLAGS="[$CARGO_BUILD_RUSTFLAGS]" CARGO_UNSTABLE_ADVANCED_ENV=true
 
 # compiler_builtins has the functions that small CPUs need for divisions and the like. objects.py takes those out that the

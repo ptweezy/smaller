@@ -140,7 +140,7 @@ jobs:
             target/performance/*.md
             target/performance/raw/
 
-  # Beside other libraries, before a release and every night
+  # Beside other libraries, before a release and, unless ci/nights.py leaves this out, every night
   others:
     name: ${{ matrix.name }}
     needs: [plan, compare] # so that the limit for a night counts for both together

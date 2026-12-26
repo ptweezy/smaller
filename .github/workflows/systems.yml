@@ -1,6 +1,6 @@
 # Tests on Windows, on Apple's systems, on BSDs and others in virtual machines, on many Linux distributions, and with many C
-# compilers. They run every night and before a release (everything.yml calls this), or by hand. ci/systems/run.py has the list of
-# what runs where, and runs it on your own computer, too.
+# compilers. They run before a release and, except for what ci/nights.py leaves out, every night (everything.yml calls this), or by
+# hand. ci/systems/run.py has the list of what runs where, and runs it on your own computer, too.
 name: Systems
 
 on:

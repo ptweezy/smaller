@@ -1,6 +1,6 @@
 # Tests on other CPUs, on older x86 CPUs, without an operating system, as WebAssembly and on Android, all of it on Linux. It
-# runs every night and before a release (everything.yml calls this), or by hand. ci/emulators/platforms.txt has the list, and
-# ci/emulators/run.py does the work, on your own computer, too.
+# runs before a release and, except for what ci/nights.py leaves out, every night (everything.yml calls this), or by hand.
+# ci/emulators/platforms.txt has the list, and ci/emulators/run.py does the work, on your own computer, too.
 name: Emulators
 
 on:

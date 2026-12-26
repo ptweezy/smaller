@@ -1,5 +1,6 @@
-# Tests that take longer than anybody wants to wait after a push. They run every night and before a release (everything.yml calls
-# this), or by hand. ci/exhaustive/run.py has the list of what runs, and runs it on your own computer, too.
+# Tests that take longer than anybody wants to wait after a push. They run before a release and, except for what ci/nights.py leaves
+# out, every night (everything.yml calls this), or by hand. ci/exhaustive/run.py has the list of what runs, and runs it on your own
+# computer, too.
 name: Exhaustive tests
 
 on:

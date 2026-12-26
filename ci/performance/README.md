@@ -1,7 +1,8 @@
 # Does a change make the library slower or larger?
 
-`performance.yml` answers that after every push to `main` and for every pull request. Every night and before a release, it also
-times other libraries. Each job shows its table on the page of the run, and keeps all numbers in an artifact `performance-*`.
+`performance.yml` answers that after every push to `main` and for every pull request. Before a release and, unless `ci/nights.py`
+leaves that out, every night, it also times other libraries. Each job shows its table on the page of the run, and keeps all numbers
+in an artifact `performance-*`.
 
 | Job | When | What | Fails if |
 |---|---|---|---|
@@ -19,7 +20,7 @@ that makes something a lot faster, write that commit there: what gets lost of it
     gh workflow run performance.yml --ref BRANCH -f only=compare -f old=main
 
 `test.py` tests the scripts themselves, and `bench/setup.sh`, with made-up times, versions and libraries. `test.yml` runs it after
-every push, and so does the job `Plan` here.
+every push, and the job `Plan` here runs it before a release, every night, and when somebody starts this workflow by hand.
 
 ## If it fails
 
@@ -50,8 +51,8 @@ is timed, too. If the machine code hasn't changed, it says so and is done.
 
 ## What it can see, and what it can't
 
-Versions that were slower on purpose, and others with the same code in other places, on the machines where this runs. Each
-comparison had 19 cases, and 11 of them were really slower by that much:
+Versions that are slower on purpose, and others with the same code in other places, on the machines where this runs. Each
+comparison has 19 cases, and 11 of them are really slower by that much:
 
 | | EPYC 7763 | Neoverse N2 | M1 |
 |---|---:|---:|---:|

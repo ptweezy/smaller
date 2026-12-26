@@ -1,7 +1,7 @@
 # Tests in emulators
 
-`platforms.txt` lists the platforms, and `run.py` tests them. GitHub's machines do that every night and before a release
-(`.github/workflows/emulators.yml`). On your own computer:
+`platforms.txt` lists the platforms, and `run.py` tests them. GitHub's machines do that before a release and, except for what
+`ci/nights.py` leaves out, every night (`.github/workflows/emulators.yml`). On your own computer:
 
     ci/emulators/run.py --list                                 # all of them, with the compilers and emulators
     ci/emulators/run.py '^s390x-unknown-linux-gnu$'            # one platform, on all CPUs that the table has for it
@@ -24,8 +24,8 @@ machine of GitHub.
 - **Which CPU the library sees**: it looks for special instructions when it starts. The test `cpu::features` compares what it
   finds with what Rust's standard library says, and `run.py` with the column `features` of the table.
 - **The same output**: `tests/portable.c` and the test `plain::fingerprints` print numbers for what the compressor makes. They
-  have to be the same on all platforms with the same kind of CPU: x86-64 with AVX2, 64-bit ARM with NEON, or anything else. The
-  last job of the workflow (`run.py --summary`) compares them.
+  have to be the same on all platforms with the same kind of CPU: x86-64 with AVX2, x86-64 without it, 64-bit ARM with NEON, or
+  anything else. The last job of the workflow (`run.py --summary`) compares them.
 
 ### Systems that aren't at hand
 
@@ -42,6 +42,11 @@ package for the platform goes into a program that starts when the emulated compu
 of these CPUs have no computer in QEMU with enough memory for the test. Their programs run in QEMU's emulation of the CPU alone,
 and ask nothing of Linux.
 
+**64-bit ARM with 32-bit pointers**, as on Apple Watch, is tested this way, too. The instructions are the same as with 64-bit pointers,
+but neither QEMU nor Linux loads such programs. So `bare/wide.py` puts them into files for 64-bit pointers, with all addresses below
+4 GB. The table has them a second time, with a library that stops when a number gets too large for its type or a `debug_assert!()`
+is wrong.
+
 These programs also say how much memory the library takes, for each level and to decompress, with a little data and with more than
 two windows. The summary of a run has a table with that. The input and the output come on top of it, because the test has them in
 memory, all at once. Programs that work with pieces don't need to.
@@ -51,7 +56,7 @@ memory, all at once. Programs that work with pieces don't need to.
 Some platforms run in several places, which the table names in front of the emulator:
 
 - Containers with **old distributions** (`elsewhere.sh`): does the shared library load with their C library? (`ci/systems/` has many
-  more, but not for other CPUs.)
+  more, for x86-64 and 64-bit ARM.)
 - **Alpine Linux's C library**, which is musl, for eight kinds of CPUs (`alpine.sh`). QEMU loads it instead of the computer's.
 - **A Linux without `/lib` and `/usr`**, as in NixOS and Guix (`elsewhere.sh`)
 - **gVisor** (`elsewhere.sh`), a sandbox that many clouds use. It has its own kernel, written in Go.
@@ -71,7 +76,7 @@ library that there is nothing, and `run.py` looks at all instructions that QEMU 
 
 ## What isn't tested here
 
-- **No emulator** knows C-SKY, AIX, or ARM64 with 32-bit addresses.
+- **No emulator** knows C-SKY or AIX.
 - **No library** can be built for some platforms. `ci/targets.py --not` lists them, with the reasons.
 - **Most packages for PCs with other systems**, and those for Clang's sanitizers: `ci/packages/test.sh` tests them.
 - **Apple's systems and Windows, BSDs, Solaris and others in virtual machines**: that is what `ci/systems/` does.

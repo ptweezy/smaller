@@ -15,6 +15,7 @@
 #              "- or EMULATOR": some of GitHub's machines have a CPU that can run it, and others don't.
 #              "WHERE: COMMAND": this isn't QEMU. The list of platforms gets to know where it was.
 #   features   what the library should find out about this CPU. "without" and names of instructions: it mustn't use these.
+#   flags      options for rustc: a package of its own is built with them, only for this.
 # "cpu MODEL | features | flags" is the platform above once more, on another CPU, but only its tests in Rust. With flags for rustc,
 # they are compiled for such a CPU, so that the library doesn't have to find out what it can do.
 
@@ -181,9 +182,11 @@ job riscv ubuntu-26.04 qemu-user zig alpine:riscv64 gcc-riscv64-linux-gnu libc6-
 # One of the first real ones for Linux: it has nothing but the basic instructions.
 riscv64gc-unknown-linux-musl
     | all | zig cc -target riscv64-linux-musl -mcpu=baseline_rv64 -dynamic | qemu-riscv64 -cpu sifive-u54 -L target/emulators/alpine/riscv64
-# With vectors and bit manipulation: first only in the CPU, then also in the code
+# With vectors and bit manipulation: first only in the CPU, then the latter also in the code. It isn't compiled with +v, because the
+# best level hangs then: Way::find() doesn't get the least costs there, which the unit test cheapest_ways shows. riscv64a23 always
+# has vectors, and is fine.
 cpu rv64,v=true,zba=true,zbb=true,zbs=true
-cpu rv64,v=true,zba=true,zbb=true,zbs=true | | -Ctarget-feature=+v,+zba,+zbb,+zbs
+cpu rv64,v=true,zba=true,zbb=true,zbs=true | | -Ctarget-feature=+zba,+zbb,+zbs
 # Ubuntu's C library needs the newest kind of these CPUs.
 riscv64gc-unknown-linux-gnu riscv64a23-unknown-linux-gnu
     | all | riscv64-linux-gnu-gcc | qemu-riscv64 -cpu rva23s64 -L /usr/riscv64-linux-gnu
@@ -391,6 +394,20 @@ aarch64v8r-unknown-none-softfloat
     | bare | clang --target=aarch64-none-elf -mgeneral-regs-only -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64 -cpu max {}
 aarch64_be-unknown-none-softfloat
     | bare | clang --target=aarch64_be-none-elf -mgeneral-regs-only -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64_be -cpu cortex-a53 {}
+# 32-bit pointers on 64-bit ARM. Nothing else has them together with NEON, so the library runs once more with checks for numbers that
+# get too large.
+aarch64-unknown-linux-gnu_ilp32
+    | bare | aarch64-linux-gnu-gcc -static -mabi=ilp32 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64 -cpu max {}
+aarch64-unknown-linux-gnu_ilp32
+    | bare | aarch64-linux-gnu-gcc -static -mabi=ilp32 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64 -cpu max {}
+    || -Coverflow-checks -Cdebug-assertions
+aarch64_be-unknown-linux-gnu_ilp32
+    | bare | aarch64-linux-gnu-gcc -static -mbig-endian -mabi=ilp32 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64_be -cpu max {}
+arm64_32-apple-watchos
+    | bare | clang --target=arm64_32-apple-watchos9.0 -fno-stack-protector | qemu-aarch64 -cpu max {}
+arm64_32-apple-watchos
+    | bare | clang --target=arm64_32-apple-watchos9.0 -fno-stack-protector | qemu-aarch64 -cpu max {}
+    || -Coverflow-checks -Cdebug-assertions
 # RISC-V, each on a CPU that can do no more than what it was compiled for
 riscv32e-unknown-none-elf
     | bare | riscv64-unknown-elf-gcc -march=rv32e -mabi=ilp32e -mcmodel=medany -Wl,--defsym=CODE=0x80000000

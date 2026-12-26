@@ -7,6 +7,7 @@
  * With USER_MODE, the program runs on Linux or in an emulator of the CPU alone, so it can't touch anything of the system.
  */
 #include "bare.h"
+#include <string.h>
 
 #ifdef _WIN32
 
@@ -64,11 +65,16 @@ _Noreturn void machine_stop(int failed)
 #elif defined(__arm__) || defined(__aarch64__) || defined(__riscv)
 
 /* The same operations on all of them: https://github.com/ARM-software/abi-aa/blob/main/semihosting/semihosting.rst */
+#  ifdef __aarch64__
+typedef uint64_t word;	/* also with 32-bit pointers */
+#  else
+typedef unsigned long word;
+#  endif
 static long semihosting(long operation, const void *argument)
 {
 #  if defined(__aarch64__)
 	register long x0 __asm__("x0") = operation;
-	register const void *x1 __asm__("x1") = argument;
+	register word x1 __asm__("x1") = (uintptr_t)argument;
 	__asm__ volatile("hlt #0xf000" : "+r"(x0) : "r"(x1) : "memory");
 	return x0;
 #  elif defined(__riscv)
@@ -95,7 +101,7 @@ void machine_print(const char *text) { semihosting(4, text); }
 _Noreturn void machine_stop(int failed)
 {
 	/* 0x20026 says that the program has ended, and is followed by its exit code. */
-	const long reason[2] = { 0x20026, failed };
+	const word reason[2] = { 0x20026, (word)failed };
 	for (;;)
 		semihosting(0x20, reason);
 }
@@ -147,11 +153,39 @@ __asm__(".section .start, \"ax\"\n"
 #  endif
 	".previous");
 
+#elif defined(__APPLE__)
+
+char heap_start[80 << 20];
+_Alignas(16) char stack_bottom[64 << 10];
+/* what Apple's own C library has beside bare.c's functions */
+void bzero(void *to, size_t n);
+void bzero(void *to, size_t n) { memset(to, 0, n); }
+void memset_pattern16(char *to, const char *pattern, size_t n);
+void memset_pattern16(char *to, const char *pattern, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		to[i] = pattern[i % 16];
+}
+int sysctlbyname(const char *name, int *value, size_t *size, const void *new_value, size_t new_size);
+int sysctlbyname(const char *name, int *value, size_t *size, const void *new_value, size_t new_size)
+{
+	(void)name, (void)size, (void)new_value, (void)new_size;
+	*value = 1;	/* The emulated CPU has all extensions. */
+	return 0;
+}
+__asm__(".globl _start\n .p2align 2\n"
+	"_start: adrp x0, _stack_bottom@PAGE\n add x0, x0, _stack_bottom@PAGEOFF\n add sp, x0, #16, lsl #12\n b _bare_main\n");
+
 #elif defined(__aarch64__)
 
+#  ifdef __ILP32__
+/* This is how Linux says what the CPU can do. The emulated one can do everything. */
+unsigned long getauxval(unsigned long what);
+unsigned long getauxval(unsigned long what) { (void)what; return ~0ul; }
+#  endif
 __asm__(".section .start, \"ax\"\n"
 	".global _start\n"
-	"_start: ldr x0, =stack_top\n mov sp, x0\n"
+	"_start: ldr w0, =stack_top\n mov sp, x0\n"	/* It is below 4 GB. */
 #  ifdef SHADOW_STACK	/* It goes up from here. The library doesn't need all of the heap. */
 	"ldr x18, =heap_end - 4096\n"
 #  endif

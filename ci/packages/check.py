@@ -43,6 +43,7 @@ NEEDS = {
     r"powerpc64-ibm-aix": r"\.(abort|[cm]alloc|free|memcmp|___(bzero|memmove|memset)64)",  # AIX has its own names for some of them.
     r"sparc-.*-none-elf": r"\.u?(div|mul|rem)",  # The first SPARCs can't multiply, so every C compiler for them has these.
     r"wasm32-wasip3": r"__wasm_[gs]et_stack_pointer",
+    r"wasm32-wali-linux-musl": r"bcmp",  # a memcmp() that only looks for equality. objects.py renames it for the others.
     r".*-apple-.*": r"(__)?bzero|memset_pattern16|sysctlbyname",
     # Every compiler for Windows has one of these to make room on the stack. Microsoft's C library defines _fltused, for all code
     # with floating point. __imp_malloc and the like must not be among them, because they only work in programs that have the C

@@ -47,7 +47,7 @@ def timed(title, minutes, command, **env):
 
 # What the jobs do. The tests are those in tests/ and fuzz/ (see tests/README.md). They try all sets of CPU features by themselves:
 # everything that the CPU has, without the newest instructions, and so on. On GitHub, no job should take more than 20 minutes with
-# the usual amount of work. Every night, it is three times as much.
+# the usual amount of work. Every night, it is three times as much, except for what ci/nights.py leaves out.
 LINUX = {"x86_64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
 # What the library has code for and not every x86 machine has, with the names in /proc/cpuinfo: see src/cpu.rs
 NEWER = {"AVX-512": ("avx512_vbmi2", "avx512_vnni", "vpclmulqdq"), "AVX-VNNI": ("avx_vnni",)}

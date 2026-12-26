@@ -2,7 +2,7 @@
 """promises.py [CHECK...] - looks whether what the documentation says is true. Without an argument, it does all checks:
 
 documentation   cargo doc has nothing to complain about, and the examples in the README and in the documentation of the crate run
-c               examples in C in the README and in docs/ compile, and those with a main() run
+c               examples in C in the README, in docs/ and in the comments of zmash.h compile, and those with a main() run
 links           links from one file to another in all Markdown files lead somewhere
 functions       the header for C, the shared library and the static one have the same functions
 unsafe          only the modules that src/lib.rs names have unsafe code
@@ -52,21 +52,31 @@ def documentation():
 @check
 def c():
     output("cargo", "build", "-q", "--release", "-p", "zmash-capi")
-    count, folder = 0, ROOT / "target/promises"
+    count, folder, header = 0, ROOT / "target/promises", ROOT / "capi/include/zmash.h"
     folder.mkdir(parents=True, exist_ok=True)
-    for path in markdown():
-        for code in re.findall(r"^```c\n(.*?)^```", path.read_text(), re.M | re.S):
-            count += 1
-            source, program = folder / f"{count}.c", folder / str(count)
-            whole = re.search(r"\bmain\s*\(", code)
+    examples = [(path, code) for path in markdown() for code in re.findall(r"^```c\n(.*?)^```", path.read_text(), re.M | re.S)]
+    # In the header, they are the lines of comments that begin with a tab. They use the arguments of the functions around them.
+    examples += [(header, re.sub(r"^ \*", "", code, flags=re.M)) for code in re.findall(r"(?:^ \*\t.*\n)+", header.read_text(), re.M)]
+    for path, code in examples:
+        count += 1
+        source, program = folder / f"{count}.c", folder / str(count)
+        whole = re.search(r"\bmain\s*\(", code)
+        if path == header:
+            arguments = "zmash_stream_compressor *c, zmash_stream_decompressor *d, const void *in, size_t in_size, zmash_flush flush, FILE *file"
+            code = f"static void example({arguments})\n{{\n\tzmash_status status;\n\tconst void *out;\n\tsize_t out_size;\n{code}\t(void)status;\n}}\n"
+            code += f"void call({arguments});\nvoid call({arguments}) {{ example(c, d, in, in_size, flush, file); }}\n"
+            source.write_text(f'#include "zmash.h"\n#include <stdio.h>\n{code}')
+        else:
             source.write_text(code if whole else f'#include "zmash.h"\n#include <stdlib.h>\nvoid example(void);\nvoid example(void)\n{{\n{code}}}\n')
-            link = ["target/release/libzmash.a", "-o", program] if whole else ["-c", "-o", program]
-            fine, text = run(os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Icapi/include", source, *link)
-            if fine and whole:
-                fine, text = run(program)
-                text += "It doesn't return 0."
-            if not fine:
-                problems.append(f"{path.relative_to(ROOT)}: this example doesn't work:\n{code}\n{text}")
+        link = ["target/release/libzmash.a", "-o", program] if whole else ["-c", "-o", program]
+        fine, text = run(os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Werror", "-Icapi/include", source, *link)
+        if fine and whole:
+            fine, text = run(program)
+            text += "It doesn't return 0."
+        if not fine:
+            problems.append(f"{path.relative_to(ROOT)}: this example doesn't work:\n{code}\n{text}")
+    if not count:
+        problems.append("There are no examples in C.")
     return f"{count} examples in C"
 
 

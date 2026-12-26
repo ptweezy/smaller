@@ -106,6 +106,18 @@ _Noreturn void abort(void)
 	test_print("abort() was called.\n");
 	machine_stop(1);
 }
+/* With debug assertions, the library says here why it calls abort(). */
+ptrdiff_t write(int file, const void *text, size_t n);
+ptrdiff_t write(int file, const void *text, size_t n)
+{
+	char one[2] = { 0 };
+	(void)file;
+	for (size_t i = 0; i < n; i++) {
+		one[0] = ((const char *)text)[i];
+		test_print(one);
+	}
+	return (ptrdiff_t)n;
+}
 _Noreturn void bare_fault(void)
 {
 	test_print("The CPU can't go on: an instruction that it doesn't have, or a wrong address.\n");

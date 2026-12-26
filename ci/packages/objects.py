@@ -78,6 +78,8 @@ def main():
 
     with open(ours, "rb") as f:
         magic = f.read(4)
+    if magic == b"\0asm":  # llvm-objcopy can't change names in WebAssembly files. If LLVM knows that there is a bcmp(), it can stay.
+        c_library = {}
     if magic[:2] == b"\x01\xf7" and not keep:  # llvm-objcopy can't change files for AIX. But this one is fine as it is.
         shutil.copyfile(ours, f"{NAME}.o")
     else:

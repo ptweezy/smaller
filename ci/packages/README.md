@@ -42,7 +42,7 @@
    in this list are tried every time. The log shows the errors that they have now, and the end of it says so if one can be built.
    That doesn't mean yet that it works.
 3. If a new platform's system has shared libraries, it needs a line in `C_LIBRARY`.
-4. Change the version in `packages.yml`.
+4. Change the version in `packages.yml` and `bundles.yml`.
 
 ## To build a package again
 

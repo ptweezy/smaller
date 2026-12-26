@@ -111,6 +111,9 @@ list() { printf '%s, ' "$@" | sed 's/, $//'; }
 {
 	echo "${#tested[@]} tests of packages passed on this computer: $(list "${tested[@]:-none}")."
 	[ ${#skipped[@]} = 0 ] || printf '\n%s not tested: %s.\n' ${#skipped[@]} "$(list "${skipped[@]}")"
-	[ ${#failed[@]} = 0 ] || printf '\n**%s failed: %s.**\n' ${#failed[@]} "$(list "${failed[@]}")"
+	[ ${#failed[@]} = 0 ] || {
+		printf '\n**%s failed: %s.** The log says why, below "== " and the name. ' ${#failed[@]} "$(list "${failed[@]}")"
+		echo 'To repeat it: `ci/packages/run.py REGEX && ci/packages/test.sh REGEX`, with the platform as the regular expression.'
+	}
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ ${#failed[@]} = 0 ]

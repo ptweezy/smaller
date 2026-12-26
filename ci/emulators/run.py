@@ -80,7 +80,7 @@ def read_table():
     return [Platform(job, number, times[name] > 1, name, *columns) for number, (job, name, *columns) in enumerate(found)], tools
 
 
-def run(p, command, minutes=10, **env):
+def run(p, command, minutes=10, again=False, **env):
     """Runs this with its output in the platform's log, and returns the output. Raises Failed if it fails."""
     shown = " ".join([f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(c) for c in command])
     with open(p.log, "a+", errors="replace") as log:
@@ -103,6 +103,9 @@ def run(p, command, minutes=10, **env):
         output = log.read()
         if (seconds := time.time() - begin) > 5:
             log.write(f"({seconds:.0f} s)\n")
+    # Now and then, QEMU ends itself with this when a 32-bit program gets and gives back a lot of memory. So that gets another try.
+    if code != 0 and not again and "page_find_range_empty: Assertion" in output:
+        return run(p, command, minutes, True, **env)
     if code != 0:
         raise Failed(f"{shown}\n  {'exit code ' if isinstance(code, int) else ''}{code}")
     return output
@@ -183,9 +186,9 @@ def where(p):
 
 
 def kind(p):
-    """The library has three ways to look for matches, and each has an output of its own. Returns which one this platform gets."""
-    if p.name.startswith("aarch64") and not re.search("_be|softfloat", p.name):
-        return "with NEON"
+    """The library has four ways to look for matches, and each has an output of its own. Returns which one this platform gets."""
+    if re.match("aarch64|arm64", p.name) and not re.search("_be|softfloat", p.name) or "-Ctarget-feature=+simd128" in p.flags:
+        return "with NEON"  # WebAssembly's SIMD is nearly the same.
     # Those without an operating system are built without SSE2, and in SGX, programs can't ask what the CPU can do.
     if p.name.startswith("x86_64") and p.tests != "bare" and "sgx" not in p.name:
         if p.sees is None:  # The tests haven't said it, so this is a program for this computer.
@@ -193,7 +196,7 @@ def kind(p):
                 p.sees = f.read().upper()
         if "AVX2" in p.sees.split():
             return "with AVX2"
-    return "without AVX2 and NEON"
+    return "with x86-64, but no AVX2" if p.name.startswith("x86_64") else "without x86-64 and NEON"
 
 
 def this_cpu():
@@ -208,9 +211,12 @@ built = {}  # packages and programs with tests. Several CPUs and places can have
 def package(p):
     """Builds the package for this platform, if necessary, and returns its file name and the folder with what is in it."""
     with building[p.name]:
-        if p.name not in built:
-            built[p.name] = run(p, ["ci/package.sh", p.name], REUSE=os.environ.get("REUSE", "")).splitlines()[-1]
-    archive = built[p.name]
+        if p.flags:  # Nobody else gets such a package.
+            archive = run(p, ["ci/package.sh", p.name, os.path.join(p.folder, "package")], FLAGS=" ".join(p.flags)).splitlines()[-1]
+        else:
+            if p.name not in built:
+                built[p.name] = run(p, ["ci/package.sh", p.name], REUSE=os.environ.get("REUSE", "")).splitlines()[-1]
+            archive = built[p.name]
     run(p, ["tar", "-C", p.folder, "-xzf", archive])
     (folder,) = glob.glob(os.path.join(p.folder, "zmash-*"))
     return archive, folder
@@ -285,11 +291,19 @@ def test_bare(p, archive, unpacked):
     elif p.name.startswith("wasm"):
         link = ["-Wl,--no-entry", "-Wl,--export=bare_main", "-Wl,--import-undefined", "-Wl,-z,stack-size=65536",
                 "-Wl,--initial-memory=134217728"]
+    elif "apple" in p.name:
+        link = ["-fuse-ld=lld", "-Wl,-e,_start", "-Wl,-no_fixup_chains"]
     else:
-        link = ["-Wl,-z,noexecstack", f"-Wl,-T,{BARE}/bare.ld", "-lgcc" if "gcc" in p.compiler else "-fuse-ld=lld"]
+        link = ["-Wl,-z,noexecstack", f"-Wl,-T,{BARE}/bare.ld"]
+        if "gcc" not in p.compiler:
+            link.append("-fuse-ld=lld")
+        elif "ilp32" not in p.name:  # Its library doesn't have this kind, which needs nothing of it.
+            link.append("-lgcc")
     run(p, [compiler(p), "-std=c11", "-O2", "-Wall", "-Wextra", "-ffreestanding", "-fno-builtin", "-nostdlib",
             "-DFREESTANDING", "-DROUNDS=100", "-I" + BARE, f"-I{unpacked}/include",
             f"{BARE}/start.c", f"{BARE}/bare.c", "tests/portable.c", library, *link, "-o", program])
+    if re.search("ilp32|64_32", p.name):
+        run(p, [f"{BARE}/wide.py", program, program])
     if "-system-" in emulator[0]:
         emulator[1:1] = ["-display", "none", "-no-reboot", "-net", "none"]
         if not re.search("x86|i386|loongarch", emulator[0]):
@@ -299,7 +313,8 @@ def test_bare(p, archive, unpacked):
     p.memory = {what: [int(heap), int(stack)] for what, heap, stack in re.findall(r"^  (.+): (\d+) bytes, and (\d+) of", output, re.M)}
     # Some of these platforms do have a system, such as NuttX and Fuchsia.
     foreign = "" if re.search("none|uefi|wasm", p.name) else "in a program for "
-    run(p, ["ci/tested.sh", p.name, how(p), "package", foreign + where(p), archive])
+    if not p.flags:
+        run(p, ["ci/tested.sh", p.name, how(p), "package", foreign + where(p), archive])
     p.done.append("package" + (" in a program without a system" if foreign else ""))
 
 
@@ -376,10 +391,18 @@ def all_tests(p, half=0, **env):
         skip.append("compress::sizes_before")
     if not os.path.exists(os.path.join(ROOT, "tests", "all", "big.rs")):
         raise Failed("run.py leaves out the tests in tests/all/big.rs, but there is no such file")
-    output = run(p, [*emulator, program, "--nocapture", *(a for name in skip for a in ("--skip", name))], 15,
-                 SHARE=f"{part}/{parts}", **settings)
-    tests = sum(map(int, re.findall(r"^test result: ok\. (\d+) passed", output, re.M)))
-    checks = max(map(int, re.findall(r"^checks: (\d+)", output, re.M)), default=0)
+    runs = [[]]
+    if p.name.startswith("mips") and "64" not in p.name:
+        # A program only has 1 GB for new memory there, and QEMU 8 ends itself soon after all of that has been in use once. So each test
+        # gets a process of its own.
+        names = re.findall(r"^(\S+): test$", run(p, [*emulator, program, "--list"], 5, **settings), re.M)
+        runs = [[name, "--exact"] for name in names if not any(s in name for s in skip)]
+    tests = checks = 0
+    for which in runs:
+        output = run(p, [*emulator, program, "--nocapture", *which, *(a for name in skip for a in ("--skip", name))], 15,
+                     SHARE=f"{part}/{parts}", **settings)
+        tests += sum(map(int, re.findall(r"^test result: ok\. (\d+) passed", output, re.M)))
+        checks += max(map(int, re.findall(r"^checks: (\d+)", output, re.M)), default=0)
     if not tests or not checks:  # also if a failure hasn't made it into the exit code
         raise Failed("the tests haven't passed, or didn't check anything")
     p.done.append(f"{tests} tests, {checks} checks")

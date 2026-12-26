@@ -690,7 +690,7 @@ print({json.dumps(nights)!r})"""
 
 
 class Repeat(Folder):
-    """Like run 51731291840 of this repository, for which there was no Mac"""
+    """A run for which GitHub has no Mac"""
 
     NOTE = {"annotation_level": "failure", "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
     BUSY = {"annotation_level": "notice", "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}

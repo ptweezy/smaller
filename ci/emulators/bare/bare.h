@@ -18,8 +18,11 @@ _Noreturn void bare_fault(void);
 #  define heap_start __heap_base
 #  define heap_end __heap_end
 #endif
-#ifdef _WIN32	/* UEFI */
+#ifdef _WIN32	/* UEFI. Its linker doesn't take bare.ld, and neither does Apple's. */
 extern char heap_start[8 << 20], *stack_bottom;
+#  define heap_end (heap_start + sizeof(heap_start))
+#elif defined(__APPLE__)
+extern char heap_start[80 << 20], stack_bottom[64 << 10];
 #  define heap_end (heap_start + sizeof(heap_start))
 #else
 extern char stack_bottom[], heap_start[], heap_end[];	/* from bare.ld */
