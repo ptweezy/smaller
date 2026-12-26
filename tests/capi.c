@@ -69,6 +69,24 @@ static void test_memory(void)
 	left = -1;
 	zmash_decompressor_free(d);
 	CHECK(!in_use);
+	zmash_stream_decompressor *s = NULL;
+	for (n = 0; !s; n++) {
+		left = n;
+		s = zmash_stream_decompressor_new(ZMASH_RAW);
+		left = -1;
+	}
+	CHECK(n > 1);
+	/* This one is the same, but after ZMASH_NO_MEMORY, the stream has to start again. */
+	left = out = 0;
+	CHECK(zmash_stream_decompress(s, NULL, 0, &out, 1, NULL, NULL) == ZMASH_NEEDS_INPUT);
+	CHECK(zmash_stream_decompress(s, packed, 3, &out, 1, NULL, NULL) == ZMASH_NO_MEMORY);
+	left = -1;
+	CHECK(zmash_stream_decompress(s, packed, 3, &out, 1, NULL, NULL) == ZMASH_NO_MEMORY);
+	zmash_stream_decompressor_reset(s, ZMASH_RAW, NULL, 0);
+	CHECK(zmash_stream_decompress(s, packed, 2, &out, 1, NULL, NULL) == ZMASH_NEEDS_INPUT && out == 'a');
+	CHECK(zmash_stream_decompress(s, packed + 2, 1, NULL, 0, NULL, NULL) == ZMASH_DONE);
+	zmash_stream_decompressor_free(s);
+	CHECK(!in_use);
 	for (int level = ZMASH_MIN_LEVEL; level <= ZMASH_MAX_LEVEL; level++) {
 		zmash_compressor *c = NULL;
 		for (n = 0; !c; n++) {
@@ -160,13 +178,60 @@ static void test_stream(int level, zmash_format f, const unsigned char *packed, 
 	zmash_stream_compressor_free(s);
 }
 
+/* A stream of n bytes that stands for the text, in pieces */
+static void test_pieces(zmash_stream_decompressor *s, zmash_format f, const unsigned char *packed, size_t n)
+{
+	unsigned char out[200];
+	size_t used = 1, written = 1, left = n + 7, i;
+	const void *in = packed, *chunk;
+	zmash_status r;
+
+	/* All at once, with other bytes behind it, and then once more */
+	zmash_stream_decompressor_reset(s, f, NULL, 0);
+	CHECK(zmash_stream_decompress(s, packed, n + 7, out, sizeof(out), &used, &written) == ZMASH_DONE);
+	CHECK(used == n && written == size && !memcmp(out, text, size));
+	CHECK(zmash_stream_decompress(s, packed, n, out, sizeof(out), &used, &written) == ZMASH_DONE);
+	CHECK(!used && !written);
+	CHECK(zmash_stream_decompress_chunk(s, &in, &left, &chunk, &written) == ZMASH_DONE);
+	CHECK(in == packed && left == n + 7);
+
+	/* Byte by byte, on both sides. Whoever doesn't want to know the sizes passes null pointers. */
+	zmash_stream_decompressor_reset(s, f, NULL, 0);
+	written = 0;
+	for (i = 0; i < n; i++) {
+		r = zmash_stream_decompress(s, packed + i, 1, NULL, 0, NULL, NULL);
+		while (r == ZMASH_NEEDS_OUTPUT)
+			r = zmash_stream_decompress(s, NULL, 0, out + written++, 1, NULL, NULL);
+		CHECK(r == (i + 1 < n ? ZMASH_NEEDS_INPUT : ZMASH_DONE));
+	}
+	CHECK(written == size && !memcmp(out, text, size));
+
+	/* Without copies */
+	zmash_stream_decompressor_reset(s, f, NULL, 0);
+	written = 0;
+	while ((r = zmash_stream_decompress_chunk(s, &in, &left, &chunk, &used)) == ZMASH_NEEDS_OUTPUT) {
+		CHECK(used && written + used <= size && !memcmp(chunk, text + written, used));
+		written += used;
+	}
+	CHECK(r == ZMASH_DONE && written == size);
+	CHECK(in == packed + n && left == 7);
+
+	/* The text is its own dictionary here, and for a raw stream, it doesn't matter if nobody uses that. */
+	if (f == ZMASH_RAW) {
+		zmash_stream_decompressor_reset(s, f, text, size);
+		CHECK(zmash_stream_decompress(s, packed, n, out, size, &used, &written) == ZMASH_DONE);
+		CHECK(used == n && written == size && !memcmp(out, text, size));
+	}
+}
+
 int main(void)
 {
 	const zmash_format formats[] = { ZMASH_RAW, ZMASH_ZLIB, ZMASH_GZIP };
 	unsigned char packed[200], out[200];
 
 	zmash_decompressor *d = zmash_decompressor_new();
-	CHECK(d);
+	zmash_stream_decompressor *s = zmash_stream_decompressor_new(ZMASH_RAW);
+	CHECK(d && s);
 	CHECK(!zmash_compressor_new(ZMASH_MIN_LEVEL - 1) && !zmash_compressor_new(ZMASH_MAX_LEVEL + 1));
 	CHECK(!zmash_stream_compressor_new(-1, ZMASH_RAW) && !zmash_stream_compressor_new(ZMASH_MAX_LEVEL + 1, ZMASH_RAW));
 	for (int level = ZMASH_MIN_LEVEL; level <= ZMASH_MAX_LEVEL; level++) {
@@ -194,11 +259,16 @@ int main(void)
 			CHECK(zmash_decompress(d, f, packed, n, out, size - 1, NULL, NULL) == ZMASH_NO_SPACE);
 			CHECK(zmash_decompress(d, f, packed, n, NULL, 0, NULL, NULL) == ZMASH_NO_SPACE);
 			CHECK(zmash_decompress(d, f, NULL, 0, out, size, NULL, NULL) == ZMASH_TRUNCATED);
+			test_pieces(s, f, packed, n);
 			if (f == ZMASH_RAW)
 				packed[0] |= 6;	/* There is no such type of block. */
 			else
 				packed[1] ^= 1;	/* another check value or signature */
 			CHECK(zmash_decompress(d, f, packed, n, out, size, NULL, NULL) == ZMASH_BAD_DATA);
+			zmash_stream_decompressor_reset(s, f, NULL, 0);
+			CHECK(zmash_stream_decompress(s, packed, n, out, size, &used, &written) == ZMASH_BAD_DATA);
+			CHECK(!used && !written);
+			CHECK(zmash_stream_decompress(s, packed, n, out, size, NULL, NULL) == ZMASH_BAD_DATA);
 
 			/* nothing */
 			n = zmash_compress(c, f, NULL, 0, packed, sizeof(packed));
@@ -210,6 +280,8 @@ int main(void)
 	}
 	zmash_decompressor_free(d);
 	zmash_decompressor_free(NULL);
+	zmash_stream_decompressor_free(s);
+	zmash_stream_decompressor_free(NULL);
 	zmash_compressor_free(NULL);
 	zmash_stream_compressor_free(NULL);
 

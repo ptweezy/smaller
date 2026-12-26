@@ -9,7 +9,7 @@ use crate::util::memory::Guarded;
 use crate::util::random::{Filler, all_symbols};
 use crate::util::rng::Rng;
 use crate::util::stream::*;
-use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor};
+use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor, StreamDecompressor};
 use std::io::Write;
 use zmash::{Decompressed, Flush, Format};
 
@@ -135,6 +135,17 @@ impl Repeated {
         assert!(output[..from] == start.output, "wrong output at the start");
         assert!(output[middle.end - unit.output.len()..middle.end] == unit.output, "wrong output in the middle");
         assert!(output[middle.end..size] == end.output, "wrong output at the end");
+
+        // The same in pieces, where nobody needs so much memory. All input is one piece.
+        let Some(mut d) = StreamDecompressor::new(format) else { return };
+        subject::limit_features(variant);
+        let (mut rest, mut at) = (&input[..], 0);
+        while let Some(chunk) = d.next_chunk(&mut rest).unwrap() {
+            assert!(output[at..].starts_with(chunk), "wrong output behind byte {at} in pieces");
+            at += chunk.len();
+        }
+        subject::limit_features(!0);
+        assert_eq!((d.result(), rest.len(), at), (Ok(()), 0, size), "in pieces, {format:?}, features {variant:#x}");
     }
 }
 
@@ -254,6 +265,12 @@ fn compressible(r: &mut Rng) -> Vec<u8> {
     while unit.len() < MEGABYTE {
         let (n, b) = (r.skewed(3000), r.byte());
         unit.extend((0..n).map(|i| if i % 50 < 40 { b } else { i as u8 }));
+        // The encoder treats long runs of literals differently.
+        if r.one_in(8) {
+            let mut noise = vec![0; r.below(1000)];
+            r.fill(&mut noise);
+            unit.extend(noise);
+        }
     }
     unit.truncate(MEGABYTE);
     unit

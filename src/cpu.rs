@@ -374,6 +374,8 @@ macro_rules! cpu_types {
         #[allow(dead_code)]
         impl $name {
             pub(crate) const FEATURES: &str = $features;
+            /// Whether all CPUs have the features that this is compiled for. Then nobody needs the code for others.
+            pub(crate) const ALWAYS: bool = ALWAYS & $flag == $flag;
             #[inline(always)]
             pub(crate) fn get() -> Option<$name> {
                 has($flag).then_some($name(()))
