@@ -11,6 +11,6 @@ case $(uname -sm) in
 *) echo "no limit for this system"; exit;;
 esac
 cargo build -q --release -p zmash-capi
-size=$(size -A -d target/release/libzmash.so | awk '$1 == ".text" || $1 == ".rodata" || $1 == ".data.rel.ro" { s += $2 } END { print s }')
+size=$(size -A -d "${CARGO_TARGET_DIR:-target}/release/libzmash.so" | awk '$1 == ".text" || $1 == ".rodata" || $1 == ".data.rel.ro" { s += $2 } END { print s }')
 echo "$size bytes of code and read-only data, limit $limit"
 [ "$size" -le "$limit" ]

@@ -17,6 +17,9 @@
  *   -V A.so,...      decoders that check the compressors' output, too. The judge (judge.h) always does.
  *   -r ROUNDS        how often everything is timed (default 7)
  *   -T SECONDS       about how long all rounds may take together. Slow libraries then get fewer of them.
+ *   -a               all libraries get the same rounds (one is enough if the time is up), and one more column has the times
+ *                    of all rounds, with commas between. Whoever compares two libraries round by round isn't misled by a
+ *                    CPU that changes its speed.
  *   -x 1|2|3|4       makes the libraries believe that the CPU only has this x86-64 level: SSE2, SSE4.2 and PCLMULQDQ,
  *                    AVX2 and BMI2, or AVX-512 without its newer extensions. That works for those that ask CPUID at run
  *                    time (XGETBV still tells about AVX-512), on Linux and a CPU with the feature cpuid_fault. The C
@@ -70,7 +73,7 @@ typedef struct {
 } run;
 
 static const char *machine = "", *write_to, *mode = "c", *file_name;
-static int compressing, streaming, sums, new_contexts, fmt = R_RAW, rounds = 7;
+static int compressing, streaming, sums, new_contexts, all_times, fmt = R_RAW, rounds = 7;
 static size_t in_piece = 65536, out_piece = 65536, out_cap;
 static uint8_t *out, *back;	/* where the libraries write, and where their output is decoded for a check */
 static const char *const fmt_names[] = { "raw", "zlib", "gzip" }, *const suffixes[] = { "raw", "zlib", "gz" };
@@ -236,6 +239,13 @@ static void check_all(run *r, const piece *p, size_t n, size_t size)
 static void plan(run *r, int n, double time)
 {
 	double each = time / n;
+	if (all_times) {
+		double all = 0;
+		for (int i = 0; i < n; i++) all += r[i].first;
+		int can = time && time < all * rounds ? (int)(time / all) : rounds;
+		for (int i = 0; i < n; i++) r[i].planned = can ? can : 1;
+		return;
+	}
 	for (int again = 0; time && again < 20; again++) {
 		double used = 0;
 		int hungry = 0;
@@ -398,8 +408,9 @@ int main(int argc, char **argv)
 	double seconds = 0, spent = 0;
 	static run r[MAX_RUNS];
 
-	while ((o = getopt(argc, argv, "inm:f:s:B:k:L:S:w:V:r:T:t:R:x:")) != -1) switch (o) {
+	while ((o = getopt(argc, argv, "ianm:f:s:B:k:L:S:w:V:r:T:t:R:x:")) != -1) switch (o) {
 	case 'i': info = 1; break;
+	case 'a': all_times = 1; break;
 	case 'n': new_contexts = 1; break;
 	case 'm': mode = optarg; break;
 	case 'f': for (fmt = 2; fmt >= 0 && strcmp(optarg, fmt_names[fmt]); fmt--) {} if (fmt < 0) die("no such format:", optarg); break;
@@ -507,9 +518,12 @@ int main(int argc, char **argv)
 				for (int i = 0; i < n; i++) {
 					run *q = &r[i];
 					printf("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t", machine, mode, fmt_names[fmt], q->lib->name, q->level, by->name, file_name, listed, np, total, q->packed);
+					char *all = get(32 * (size_t)q->done + 1), *end = all;
+					for (int k = 0; all_times && k < q->done; k++) end += sprintf(end, "%c%.0f", k ? ',' : '\t', q->times[k]);
 					qsort(q->times, (size_t)q->done, sizeof(double), by_value);
 					if (q->failed) printf("FAILED\t-\t0\n");
-					else printf("%.0f\t%.0f\t%d\n", q->times[0], q->times[q->done / 2], q->done);
+					else printf("%.0f\t%.0f\t%d%s\n", q->times[0], q->times[q->done / 2], q->done, all);
+					free(all);
 					if (q->ctx) free_context(q->lib, q->ctx);
 					free(q->times);
 				}

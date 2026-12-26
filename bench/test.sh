@@ -16,7 +16,7 @@ cc $strict bench/test_judge.c -lz -o "$to/test_judge"; "$to/test_judge" 200
 
 bench/build_libraries.sh bench "$to" $tag zmash shapes | tee "$to/built"; no FAIL "$to/built"
 cc $strict bench/bench.c -ldl -o "$to/bench"
-: >"$to/data/empty"; printf x >"$to/data/byte"; head -c 200000 "$to/$tag/zmash.$X" >"$to/data/binary"; cat src/*.rs src/*/*.rs >"$to/data/text"
+: >"$to/data/empty"; printf x >"$to/data/byte"; head -c 100000 "$to/$tag/zmash.$X" >"$to/data/binary"; cat src/*.rs src/checksum/*.rs >"$to/data/text"
 lib=$to/$tag/zmash.$X shapes=$to/$tag/shapes.$X
 try() { # MODE ARGS...: nothing may fail, and there has to be a result if the library has this mode
 	"$to/bench" -m "$@" -r 2 -R "$lib" -- "$to"/data/* >"$to/out.tsv" 2>"$to/err" || { cat "$to/err"; exit 1; }
@@ -29,9 +29,12 @@ all=$shapes:1,$shapes:2,$shapes:3,$shapes:4,$shapes:5
 for m in d ds; do for more in "" -n; do try $m $more -s 0,1,64,1000 -B 20000 -S $all; done; done
 "$to/bench" -m d -w "$to/streams" -S $all -- "$to"/data/*
 try d -S "$to/streams/shapes-1,$to/streams/shapes-5"
-for f in raw zlib gzip; do for more in "" -n; do try c $more -f $f -s 0,1,64,1000 -B 20000; try cs $more -f $f -k 1000,77; try cs $more -f $f -k 1000,0; done; done
+# Few pieces are enough, because nothing is timed.
+for f in raw zlib gzip; do for more in "" -n; do try c $more -f $f -s 0,1,64,1000 -B 100; try cs $more -f $f -k 1000,77; try cs $more -f $f -k 1000,0; done; done
 try c -L zmash=0,99 # one that doesn't exist is left out
 try k -s 0,1,63,1000 -B 100000
+try k -a -s 1000 # The last column has the times of all rounds.
+awk -F '\t' 'split($15, times, ",") != $14 || $14 != 2 { exit 1 }' "$to/out.tsv" || { echo "-a doesn't say what every round took"; exit 1; }
 if [ "$(uname)" = Linux ]; then # its malloc and that of the sanitizers don't get along
 	cc -std=gnu11 -O2 -Wall -Wextra -rdynamic bench/memory.c -ldl -lpthread -o "$to/memory"
 	"$to/memory" "$shapes:3" "$to/data/text" "$lib" "$shapes" | tee "$to/out.tsv"; [ "$(wc -l <"$to/out.tsv")" -gt 6 ]
@@ -49,7 +52,7 @@ for d in s1/mozilla s1/text n1/text silesia/text; do cat "$to"/data/{text,binary
 bench/run_baseline.sh "$out" "$BENCH_DATA/corpus" "$BENCH_DATA/results/here" | tee "$to/out"
 if grep -qv " exit 0 " "$to/out"; then echo "Not all could be timed:"; cat "$BENCH_DATA"/results/here/*.err | sort | uniq -c | sort -rn | head -30; exit 1; fi
 if CI=1 bench/compare.sh . >"$to/out" 2>&1 || ! grep -q "/libslz.*No such file\|/libslz.*no such file" "$to/out"; then echo "compare.sh should stop, and say what is missing:"; cat "$to/out"; exit 1; fi
-run() { bench/run.py -q -o "$to/zmash/results" here '[!s]*'; } # all but the sizes, which need everybody's source code
+run() { bench/run.py -qqq -o "$to/zmash/results" here '[!s]*'; } # all but the sizes, which need everybody's source code
 run | grep -v skipped; run | grep "^Everything .*is there"
 cut -f 1 "$to/zmash/results/here/libraries.tsv" >"$to/out"; [ "$(sort -u "$to/out" | xargs)" = "zlib zmash" ]; [ "$(grep -c zmash "$to/out")" = 1 ]
 bench/run.py -k -o "$to/zmash/results" here sizes | grep -v ^FAIL # only of this library: with -O2, -O3, its own settings, and in Rust

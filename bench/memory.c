@@ -92,6 +92,8 @@ int main(int argc, char **argv)
 	char *level = argc > 3 ? strrchr(argv[1], ':') : NULL;
 	if (!level) die("usage: memory MAKER.so:LEVEL FILE A.so...", "");
 	*level++ = 0;
+	/* Otherwise, malloc gives whole pages for large sizes, but only until the first ones are freed: up to 4 KB more each. */
+	mallopt(M_MMAP_THRESHOLD, 32 << 20);
 	FILE *f = fopen(argv[2], "rb");
 	if (!f || fseek(f, 0, SEEK_END)) die("can't open", argv[2]);
 	size = (size_t)ftell(f); rewind(f);

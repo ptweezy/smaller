@@ -11,7 +11,7 @@ cd ~/bench-data/libraries/out
 python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 ```
 
-`setup.sh DIR [NAMES]` downloads the test data and the other libraries' sources, and builds them. Without names, it takes zlib, zlib-ng, ISA-L, libslz, and libdeflate with and without all open pull requests that make it faster. If something can't be downloaded or built, it says so at the end and fails. It needs Git, Python 3, CMake, Make, GCC and Clang, and on x86 also NASM. The other scripts look for all of this in `~/bench-data`, or in the folder that `BENCH_DATA` names.
+`setup.sh DIR [NAMES]` downloads the test data and the other libraries' sources, and builds them. Without names, it takes zlib, zlib-ng, ISA-L, libslz, and libdeflate with and without all open pull requests that make it faster. `all` takes everybody, and `NEWEST=1` in the environment the newest version of each. If something can't be downloaded or built, it says so at the end and fails. With `all`, only the test data has to be complete, because no machine can build every library. It needs Git, Python 3, CMake, Make, GCC and Clang, and on x86 also NASM. The other scripts look for all of this in `~/bench-data`, or in the folder that `BENCH_DATA` names.
 
 | Script | What it does |
 |---|---|
@@ -50,6 +50,7 @@ The top of `bench.c` explains all of them. The most important ones:
 | `-k in,out` | for `cs` and `ds`: the sizes of the pieces that input and room for output come in. With 0 for the output, every piece of input is a message, with a flush behind it |
 | `-r`, `-T`, `-B` | rounds, seconds and bytes per measurement |
 | `-w DIR` | only writes the streams to files |
+| `-a` | also prints the time of every round, so that two versions can be compared round by round |
 | `-n` | times every piece as if it were the only one: with a new context, or without any if the library has a way to do that. Otherwise, one context does all pieces |
 | `-x 1` | hides from the libraries what an x86 CPU can do beyond SSE2, so that they use their code for old CPUs |
 | `-i` | only says what the libraries can do |
@@ -87,7 +88,7 @@ cargo run --release --features prof --example profile -- 20 /tmp/streams/shapes-
 ## On GitHub's machines
 
 - The workflow "Run a command" (`.github/workflows/run.yml`) runs any command on them, with a prepared benchmark if needed.
+- "Performance" (`performance.yml`) compares every push with the version before, and nightly also with the newest versions of other libraries. It also says how many bytes each part of the library has, and what has changed. [ci/performance](../ci/performance/README.md) has its scripts and says what they can see.
 - "Benchmark" (`benchmark.yml`) runs `compare.sh` on several kinds of machines. Each job says which CPU it had.
-- "Test" (`test.yml`) runs for every push and doesn't time anything, but its job "Binary size" says how many bytes each part of the library has, and what has changed.
 
 Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job, and the results in this repository will come from other machines.

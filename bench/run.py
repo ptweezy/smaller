@@ -13,7 +13,7 @@ skipped: the same command goes on where an interrupted one stopped. results.py m
   -o DIR   for the results. Default: $BENCH_DATA/results/COMMIT, with the last commit that changed the library
   -b DIR   the baseline, with a folder for each machine. Default: $BENCH_DATA/results
   -f       run parts again that have a result
-  -q       for a quick look: only a third of the time for each test
+  -q       for a quick look: only a third of the time for each test, with -qq a ninth, and so on
   -k       keep what the last run on this machine has built, because nothing has changed since then
   -j N     have N jobs in the queue at the same time instead of one. That is faster where many others wait, too
   -l       only show the parts, and who takes part
@@ -355,6 +355,7 @@ def main():
         options, args = getopt.gnu_getopt(sys.argv[1:], "o:b:fqkj:l")
     except getopt.GetoptError as e:
         sys.exit(f"{e}\n\n{__doc__}")
+    quick = 3 ** options.count(("-q", ""))
     options = dict(options)
     if not args:
         sys.exit(__doc__)
@@ -366,9 +367,8 @@ def main():
     to = f"{options.get('-o') or os.path.expanduser(f'{DATA}/results/{commit()}')}/{machine}"
 
     all_tests = tests()
-    if "-q" in options:
-        for name, test in all_tests.items():
-            test.seconds /= 1 if name in UNTIMED else 3
+    for name, test in all_tests.items():
+        test.seconds /= 1 if name in UNTIMED else quick
     todo = [
         (name, test, part)
         for name, test in all_tests.items() if any(fnmatch.fnmatch(name, p) for p in patterns) and not (name in UNTIMED and machine in SAME_SIZES and name not in patterns)
