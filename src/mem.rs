@@ -309,6 +309,44 @@ mod vectors {
     use super::Plain;
     use core::arch::aarch64::*;
     vectors! { "neon": load128 store128 uint8x16_t; load256 store256 uint8x16x2_t; load128_32 store128_32 uint32x4_t; load128_16 store128_16 uint16x8_t; }
+    /// A constant that comes from memory. The compiler makes one that it knows with several instructions.
+    #[repr(align(16))]
+    pub(crate) struct Fixed128(pub(crate) [u64; 2]);
+    impl Fixed128 {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        pub(crate) fn load(&'static self) -> uint64x2_t {
+            const { assert!(size_of::<Self>() == 16 && align_of::<Self>() == align_of::<uint64x2_t>()) };
+            // SAFETY: size and alignment are right, and any bytes are fine for both types.
+            unsafe { core::ptr::from_ref(self).cast::<uint64x2_t>().read_volatile() }
+        }
+    }
+
+    /// Right before a loop of up to five instructions over `s`, this lets it begin at a multiple of 32 bytes. A Cortex-A76 fetches 32
+    /// bytes of code per cycle from such a place, and a loop across the border takes one cycle more for each round.
+    #[inline(always)]
+    #[allow(clippy::pointers_in_nomem_asm_block)] // Nothing gets read. The compiler has the bounds ready before because of them.
+    pub(crate) fn short_loop<T>(s: &[T]) {
+        let r = s.as_ptr_range();
+        #[cfg(miri)]
+        let _ = r;
+        // SAFETY: this only adds up to seven instructions that do nothing.
+        #[cfg(not(miri))]
+        unsafe {
+            core::arch::asm!(".p2align 5 /* {} {} */", in(reg) r.start, in(reg) r.end, options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    /// A vector that begins with `x` and has zeros after it. It goes there with a store and a load, not with a move between
+    /// registers.
+    #[cfg(not(target_vendor = "apple"))]
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(crate) fn through_memory(x: u32) -> uint32x4_t {
+        // SAFETY: this reads a local variable.
+        let x = unsafe { core::ptr::from_ref(&x).read_volatile() };
+        vsetq_lane_u32::<0>(x, vdupq_n_u32(0))
+    }
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),

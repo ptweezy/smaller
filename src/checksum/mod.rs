@@ -20,10 +20,7 @@ mod tests;
 
 /// The weights 64 down to 1 of the bytes in 64, for Adler-32, and 64 zeros. The bytes from `64 - r` on are positive up to
 /// the first `r`.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
-))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 static WEIGHTS: [u8; 128] = {
     let mut t = [0; 128];
     let mut i = 0;
@@ -41,14 +38,15 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     {
         use crate::cpu::{Crc, Features, Pmull};
         let f = Features::so_far();
+        // Apple's cores all have them, so there is nothing to find out there.
+        if let Some(cpu) = Crc::of(f)
+            && (!Crc::ALWAYS || cfg!(target_vendor = "apple") && Pmull::ALWAYS || f.known())
+        {
+            return crc_arm::crc_any(cpu, crc, data, f);
+        }
+        core::hint::cold_path();
         if !f.known() {
             return first(crc, data, crc32);
-        }
-        if let Some(cpu) = Pmull::of(f) {
-            return crc_arm::crc_pmull(cpu, crc, data);
-        }
-        if let Some(cpu) = Crc::of(f) {
-            return crc_arm::crc_crc32(cpu, crc, data);
         }
         // Without them, nobody finds out what the CPU can do.
         #[cfg(any(feature = "std", feature = "libc"))]

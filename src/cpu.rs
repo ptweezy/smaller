@@ -418,6 +418,8 @@ cpu_types! {
     Crc = CRC32, "neon,crc";
     /// Proof that the CPU has PMULL and the CRC32 instructions
     Pmull = PMULL | CRC32, "neon,aes,crc";
+    /// Proof that the CPU also has the SHA-3 instructions. These are cores from about 2020 on, which have more vector units.
+    Sha3 = SHA3 | PMULL | CRC32, "neon,aes,crc";
     /// Proof that the CPU has the dot product instructions
     Dotprod = DOTPROD, "neon,dotprod";
 }
