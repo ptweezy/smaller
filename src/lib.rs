@@ -32,13 +32,15 @@
 //! the inner loop of the decoder in assembly. Each block in there says why it is sound. Those modules are as small as possible,
 //! and everything that they offer to the others is safe to call. `prof` has some, too. It only exists for this repository's own
 //! tools, and reads the CPU's clock.
-#![no_std]
+#![cfg_attr(not(test), no_std)] // The generators in `tests/util` need it.
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(any(test, feature = "std"))]
-extern crate std;
+#[cfg(test)]
+extern crate self as zmash;
+#[cfg(feature = "std")]
+extern crate std; // This is what the generators of the integration tests call it.
 
 #[macro_use]
 mod prof;

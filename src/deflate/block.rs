@@ -18,6 +18,8 @@ use super::tables::SYMBOLS;
 use super::tokens::*;
 use super::write::write;
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, Zeroable, spoil};
 use crate::mem::{get, grow};
 use alloc::boxed::Box;
 
@@ -84,6 +86,24 @@ zeroable! {
         nothing: Counts,
         header: Header,
         table: Table,
+    }
+}
+
+#[cfg(test)]
+impl Memory {
+    /// Gets all memory that there can be, and puts junk into what an earlier stream may have changed.
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        Zeroable::spoil(grow(&mut self.list, 4 * list_len(CAPACITY)).unwrap(), junk);
+        let Work { pieces, scratch } = get(&mut self.work).unwrap();
+        let Scratch { counter, runs, litlen, offset, recent, nothing, header, table } = scratch;
+        assert!(counter.is_empty() && nothing.iter().all(|&n| n == 0));
+        spoil(pieces, junk);
+        spoil(runs, junk);
+        spoil(litlen, junk);
+        spoil(offset, junk);
+        spoil(recent, junk);
+        header.spoil(junk);
+        spoil(table, junk);
     }
 }
 

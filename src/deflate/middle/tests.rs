@@ -4,10 +4,21 @@ use super::super::tests::Random;
 use super::find::*;
 use super::simd::*;
 use super::*;
+use crate::mem::{Junk, spoil};
 use crate::{Compressor, Decompressor, Flush, Format, MAX_LEVEL, StreamCompressor};
 use std::format;
 use std::vec;
 use std::vec::Vec;
+
+impl Middle {
+    /// Puts junk into all that an earlier stream may have changed. The last position of a whole chunk gets compared with the
+    /// entry behind it, where there always is a 0.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        assert!(self.found.offset[CHUNK..].iter().all(|&offset| offset == 0));
+        spoil(self, junk);
+        self.found.offset[CHUNK..].fill(0);
+    }
+}
 
 /// The middle levels. In Miri, one of them has to be enough.
 fn levels() -> core::ops::RangeInclusive<u32> {

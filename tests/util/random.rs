@@ -95,7 +95,7 @@ impl<'a> Filler<'a> {
 
     /// Writes about `count` symbols, as long as the output has room.
     pub fn fill(&mut self, r: &mut Rng, s: &mut Stream, count: usize, max_out: usize) {
-        let (mut last, mut done, mut failed) = (None, usize::MAX, 0);
+        let (mut last_sym, mut last_match, mut done, mut failed) = (None, None, usize::MAX, 0);
         for _ in 0..count {
             let room = max_out.saturating_sub(s.out.len());
             failed = if s.out.len() == done { failed + 1 } else { 0 };
@@ -109,8 +109,8 @@ impl<'a> Filler<'a> {
                 continue;
             }
             let (literals, lengths) = (!self.literals.is_empty(), !self.lengths.is_empty() && !self.offsets.is_empty());
-            let sym = match (self.choice, last) {
-                (Choice::Repeat, Some((sym, _))) if !r.one_in(50) => sym,
+            let sym = match (self.choice, last_sym) {
+                (Choice::Repeat, Some(sym)) if !r.one_in(50) => sym,
                 (Choice::Fitting, _) => match self.litlen.as_ref().unwrap().pick(r) {
                     Some(s) => s,
                     None => continue,
@@ -127,13 +127,13 @@ impl<'a> Filler<'a> {
             };
             if sym < EOB {
                 s.literal(self.c, sym as u8);
-                last = Some((sym, None));
+                (last_sym, last_match) = (Some(sym), None);
                 continue;
             }
             if sym == EOB || sym > 285 {
                 continue;
             }
-            let again = last.and_then(|l| l.1).filter(|m: &Match| m.len_sym == sym && !r.one_in(100));
+            let again = last_match.filter(|m: &Match| m.len_sym == sym && !r.one_in(100));
             let Some(mut m) = again.or_else(|| self.any_match(r, sym)) else { continue };
             if done > 0 && r.one_in(self.far) {
                 // The first byte of the output, or of the window
@@ -153,7 +153,7 @@ impl<'a> Filler<'a> {
             }
             if m.len() <= room {
                 s.matched(self.c, m);
-                last = Some((sym, Some(m)));
+                (last_sym, last_match) = (Some(sym), Some(m));
             }
         }
     }

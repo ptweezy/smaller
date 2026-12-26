@@ -16,7 +16,23 @@ macro_rules! plain {
         // SAFETY: numbers
         unsafe impl Plain for $t {}
         // SAFETY: any bytes are valid
-        unsafe impl Zeroable for $t {}
+        unsafe impl Zeroable for $t {
+            #[cfg(test)]
+            fn spoil(all: &mut [$t], junk: &mut Junk) {
+                // The first ones, and then the same again and again: Miri copies faster than it runs code.
+                let mut done = all.len().min(if cfg!(miri) { 50 } else { 5000 });
+                for x in &mut all[..done] {
+                    let mut bytes = x.to_ne_bytes();
+                    junk(&mut bytes);
+                    *x = <$t>::from_ne_bytes(bytes);
+                }
+                while done < all.len() {
+                    let more = done.min(all.len() - done);
+                    all.copy_within(..more, done);
+                    done += more;
+                }
+            }
+        }
     )*};
 }
 plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
@@ -27,11 +43,39 @@ unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 ///
 /// # Safety
 /// That has to be true.
-pub(crate) unsafe trait Zeroable {}
+pub(crate) unsafe trait Zeroable: Sized {
+    /// Puts junk everywhere, but only valid values.
+    #[cfg(test)]
+    fn spoil(all: &mut [Self], junk: &mut Junk);
+}
 // SAFETY: zeros are valid for each element.
-unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {
+    #[cfg(test)]
+    fn spoil(all: &mut [[T; N]], junk: &mut Junk) {
+        T::spoil(all.as_flattened_mut(), junk);
+    }
+}
 // SAFETY: false
-unsafe impl Zeroable for bool {}
+unsafe impl Zeroable for bool {
+    #[cfg(test)]
+    fn spoil(all: &mut [bool], junk: &mut Junk) {
+        for x in all {
+            let mut byte = [0];
+            junk(&mut byte);
+            *x = byte[0] % 2 != 0;
+        }
+    }
+}
+
+/// Unit tests change what earlier inputs have left in memory, because nothing may depend on it. This writes the bytes for one
+/// number after the other.
+#[cfg(test)]
+pub(crate) type Junk<'a> = dyn FnMut(&mut [u8]) + 'a;
+/// Puts junk into all of this. Whoever has memory with something in it that has to stay does more than that.
+#[cfg(test)]
+pub(crate) fn spoil<T: Zeroable>(memory: &mut T, junk: &mut Junk) {
+    T::spoil(core::slice::from_mut(memory), junk);
+}
 
 /// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that.
 /// `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
@@ -44,7 +88,14 @@ macro_rules! zeroable {
         };
         // SAFETY: zeros are valid for all fields.
         #[allow(unsafe_code)]
-        unsafe impl crate::mem::Zeroable for $name {}
+        unsafe impl crate::mem::Zeroable for $name {
+            #[cfg(test)]
+            fn spoil(all: &mut [$name], junk: &mut crate::mem::Junk) {
+                for $name { $($f),* } in all {
+                    $(crate::mem::spoil($f, junk);)*
+                }
+            }
+        }
     };
     ($(#[$m:meta])* $v:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
         $(#[$m])*
@@ -233,12 +284,40 @@ mod vectors {
     vectors! { "sse2": load128 store128 __m128i; }
     vectors! { "avx": load256 store256 __m256i; }
     vectors! { "avx512f": load512 store512 __m512i; }
+
+    /// A table that the compiler can't look into. From one that it knows, it makes a copy of each vector, and of each part of
+    /// one that is needed, and these take more room than the table.
+    #[inline(always)]
+    #[allow(clippy::pointers_in_nomem_asm_block)] // Nothing gets read. If it said so, each use would be on its own.
+    pub(crate) fn table<T>(t: &'static T) -> &'static T {
+        #[cfg(not(miri))]
+        // SAFETY: this assembly code has no instructions, so the pointer stays the same.
+        unsafe {
+            let mut p: *const T = t;
+            core::arch::asm!("/* {} */", inout(reg) p, options(pure, nomem, nostack, preserves_flags));
+            &*p
+        }
+        #[cfg(miri)]
+        t
+    }
 }
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod vectors {
     use super::Plain;
     use core::arch::aarch64::*;
     vectors! { "neon": load128 store128 uint8x16_t; load256 store256 uint8x16x2_t; load128_32 store128_32 uint32x4_t; load128_16 store128_16 uint16x8_t; }
+    /// A constant that comes from memory. The compiler makes one that it knows with several instructions.
+    #[repr(align(16))]
+    pub(crate) struct Fixed128(pub(crate) [u64; 2]);
+    impl Fixed128 {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        pub(crate) fn load(&'static self) -> uint64x2_t {
+            const { assert!(size_of::<Self>() == 16 && align_of::<Self>() == align_of::<uint64x2_t>()) };
+            // SAFETY: size and alignment are right, and any bytes are fine for both types.
+            unsafe { core::ptr::from_ref(self).cast::<uint64x2_t>().read_volatile() }
+        }
+    }
 }
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
@@ -249,6 +328,7 @@ pub(crate) use vectors::*;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod ends {
+    use super::{load512, table};
     use core::arch::x86_64::*;
 
     /// The last 64 bytes of a slice, or all of it with zeros before them if it is shorter
@@ -264,7 +344,42 @@ mod ends {
         unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(64).cast()) }
     }
 
-    /// Miri shows here that this load reads nothing outside of the slice.
+    /// The numbers from 1 to 64
+    pub(crate) static COUNT: [u8; 64] = {
+        let mut t = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            t[i] = i as u8 + 1;
+            i += 1;
+        }
+        t
+    };
+
+    /// The same with 256 bytes, where no branch depends on the length
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) fn last4x512(s: &[u8]) -> [__m512i; 4] {
+        let n = s.len().min(256);
+        if n == 0 {
+            return [_mm512_setzero_si512(); 4];
+        }
+        let count = table(&COUNT);
+        let (counts, all) = (load512(count), _mm512_set1_epi8(count[63] as i8));
+        // How many bytes from the start of each vector on are missing. If it's more than 64, all of them are.
+        let missing0 = _mm512_set1_epi8((256 - n) as i8);
+        let missing1 = _mm512_subs_epu8(missing0, all);
+        let missing2 = _mm512_subs_epu8(missing1, all);
+        let missing3 = _mm512_subs_epu8(missing2, all);
+        let start = s.as_ptr().wrapping_add(s.len()).wrapping_sub(256);
+        let load = |i: usize, missing| {
+            let k = _mm512_cmpgt_epu8_mask(counts, missing);
+            // SAFETY: the load reads only the bytes whose bits are set in `k`. Together, these are the last n of `s`.
+            unsafe { _mm512_maskz_loadu_epi8(k, start.wrapping_add(64 * i).cast()) }
+        };
+        [load(0, missing0), load(1, missing1), load(2, missing2), load(3, missing3)]
+    }
+
+    /// Miri shows here that these loads read nothing outside of the slice.
     #[cfg(test)]
     mod tests {
         use super::super::*;
@@ -272,9 +387,12 @@ mod ends {
 
         simd_fn! {
             Avx512 = "avx512f,avx512bw,avx512vl";
-            fn load(s: &[u8]) -> [u8; 64] {
-                let mut a = [0; 64];
-                store512(&mut a, last512(s));
+            fn load(s: &[u8]) -> [[u8; 64]; 5] {
+                let mut a = [[0; 64]; 5];
+                let [x, y, z, w] = last4x512(s);
+                for (a, x) in a.iter_mut().zip([x, y, z, w, last512(s)]) {
+                    store512(a, x);
+                }
                 a
             }
         }
@@ -282,10 +400,12 @@ mod ends {
         #[test]
         fn any_length() {
             let Some(cpu) = Avx512::get() else { return };
-            for len in 0..130 {
+            for len in (0..130).chain(180..330) {
                 let s: Box<[u8]> = (0..len).map(|i| i as u8 | 1).collect();
-                let expected = core::array::from_fn(|i| (len + i).checked_sub(64).map_or(0, |i| s[i]));
-                assert_eq!(load(cpu, &s), expected, "{len}");
+                let last: [u8; 256] = core::array::from_fn(|i| (len + i).checked_sub(256).map_or(0, |i| s[i]));
+                let [four @ .., one] = load(cpu, &s);
+                assert_eq!(four.as_flattened(), last, "{len}");
+                assert_eq!(one, last[192..], "{len}");
             }
         }
     }

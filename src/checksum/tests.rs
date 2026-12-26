@@ -203,9 +203,12 @@ fn plain_code() {
     for n in (0..=short).chain(long.iter().copied()) {
         let d = &data[..n];
         let (c, a) = (rng.next() as u32, rng.adler());
-        assert_eq!(!super::plain::crc(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-        assert_eq!(!super::plain::crc_small(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        assert_eq!(super::plain::crc(c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        // Not all targets use these for every length, or at all.
+        assert_eq!(!super::plain::bytes(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        if n >= 48 {
+            assert_eq!(!super::plain::far(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        }
         assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
         if n < 16 {
             assert_eq!(super::plain::adler_short(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());

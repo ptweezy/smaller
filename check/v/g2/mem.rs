@@ -1,0 +1,388 @@
+//! The few things around memory that Rust only offers as unsafe functions, in a form that is safe to use:
+//! SIMD loads and stores that take arrays instead of pointers, large structures of zeros on the heap, and tables that are
+//! made once for the whole program.
+#![allow(dead_code)]
+use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
+use core::ptr::slice_from_raw_parts_mut;
+
+/// Types for which any bytes are a valid value, and which have no padding
+///
+/// # Safety
+/// That has to be true.
+pub(crate) unsafe trait Plain: Copy {}
+macro_rules! plain {
+    ($($t:ty)*) => {$(
+        // SAFETY: numbers
+        unsafe impl Plain for $t {}
+        // SAFETY: any bytes are valid
+        unsafe impl Zeroable for $t {
+            #[cfg(test)]
+            fn spoil(all: &mut [$t], junk: &mut Junk) {
+                // The first ones, and then the same again and again: Miri copies faster than it runs code.
+                let mut done = all.len().min(if cfg!(miri) { 50 } else { 5000 });
+                for x in &mut all[..done] {
+                    let mut bytes = x.to_ne_bytes();
+                    junk(&mut bytes);
+                    *x = <$t>::from_ne_bytes(bytes);
+                }
+                while done < all.len() {
+                    let more = done.min(all.len() - done);
+                    all.copy_within(..more, done);
+                    done += more;
+                }
+            }
+        }
+    )*};
+}
+plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
+// SAFETY: arrays have no padding between their elements
+unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
+
+/// Types for which zeros are a valid value. The macro `zeroable!` implements it for structures.
+///
+/// # Safety
+/// That has to be true.
+pub(crate) unsafe trait Zeroable: Sized {
+    /// Puts junk everywhere, but only valid values.
+    #[cfg(test)]
+    fn spoil(all: &mut [Self], junk: &mut Junk);
+}
+// SAFETY: zeros are valid for each element.
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {
+    #[cfg(test)]
+    fn spoil(all: &mut [[T; N]], junk: &mut Junk) {
+        T::spoil(all.as_flattened_mut(), junk);
+    }
+}
+// SAFETY: false
+unsafe impl Zeroable for bool {
+    #[cfg(test)]
+    fn spoil(all: &mut [bool], junk: &mut Junk) {
+        for x in all {
+            let mut byte = [0];
+            junk(&mut byte);
+            *x = byte[0] % 2 != 0;
+        }
+    }
+}
+
+/// Unit tests change what earlier inputs have left in memory, because nothing may depend on it. This writes the bytes for one
+/// number after the other.
+#[cfg(test)]
+pub(crate) type Junk<'a> = dyn FnMut(&mut [u8]) + 'a;
+/// Puts junk into all of this. Whoever has memory with something in it that has to stay does more than that.
+#[cfg(test)]
+pub(crate) fn spoil<T: Zeroable>(memory: &mut T, junk: &mut Junk) {
+    T::spoil(core::slice::from_mut(memory), junk);
+}
+
+/// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that.
+/// `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
+macro_rules! zeroable {
+    (@check $name:ident { $($f:ident: $t:ty),* $(,)? }) => {
+        const _: fn(&$name) = |s| {
+            fn zeroable<T: crate::mem::Zeroable>(_: &T) {}
+            let $name { $($f),* } = s; // This doesn't compile if a field is missing in the list.
+            $(zeroable($f);)* // This takes the real type of the field, whatever the list says.
+        };
+        // SAFETY: zeros are valid for all fields.
+        #[allow(unsafe_code)]
+        unsafe impl crate::mem::Zeroable for $name {
+            #[cfg(test)]
+            fn spoil(all: &mut [$name], junk: &mut crate::mem::Junk) {
+                for $name { $($f),* } in all {
+                    $(crate::mem::spoil($f, junk);)*
+                }
+            }
+        }
+    };
+    ($(#[$m:meta])* $v:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
+        $(#[$m])*
+        $v struct $name { $($(#[$fm])* $fv $f: $t),* }
+        zeroable! { @check $name { $($f: $t),* } }
+    };
+}
+
+/// A structure of zeros, made right on the heap, or `None` if memory runs out
+pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
+    const { assert!(size_of::<T>() != 0) };
+    // SAFETY: the memory has the size and alignment of T, and T allows zeros.
+    unsafe {
+        let p = zeros(Layout::new::<T>()).cast::<T>();
+        if p.is_null() { None } else { Some(Box::from_raw(p)) }
+    }
+}
+/// The same for so many bytes, at least one
+pub(crate) fn zeroed_bytes(len: usize) -> Option<Box<[u8]>> {
+    let layout = Layout::array::<u8>(len).ok().filter(|layout| layout.size() != 0)?;
+    // SAFETY: the memory has the size and alignment of the slice.
+    unsafe {
+        let p = zeros(layout);
+        if p.is_null() { None } else { Some(Box::from_raw(slice_from_raw_parts_mut(p, len))) }
+    }
+}
+/// Replaces a buffer by one of this size if it is shorter. What is in it stays at its start. `None` if memory runs out
+#[inline(never)]
+pub(crate) fn grow(buffer: &mut Box<[u8]>, size: usize) -> Option<&mut [u8]> {
+    if buffer.len() < size {
+        let mut new = zeroed_bytes(size)?;
+        new[..buffer.len()].copy_from_slice(buffer);
+        *buffer = new;
+    }
+    Some(buffer)
+}
+/// The part of both that is always the same
+///
+/// # Safety
+/// The size isn't 0.
+#[inline(never)]
+unsafe fn zeros(layout: Layout) -> *mut u8 {
+    // SAFETY: what the caller promises
+    unsafe { alloc_zeroed(layout) }
+}
+
+/// What is there already, or else new memory, or `None` if that runs out
+pub(crate) fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Option<&mut T> {
+    if memory.is_none() {
+        *memory = zeroed();
+    }
+    memory.as_deref_mut()
+}
+
+/// Something that never changes, and that `make` makes out of zeros
+pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
+    fn make(&mut self);
+}
+
+#[cfg(target_has_atomic = "ptr")]
+mod once {
+    use super::*;
+    use core::marker::PhantomData;
+    use core::ptr::null_mut;
+    use core::sync::atomic::{AtomicPtr, Ordering::*};
+
+    /// A [`Constant`] that is made when somebody first needs it, once for the whole program
+    pub(crate) struct Once<T>(AtomicPtr<T>);
+    /// What its users have for themselves
+    pub(crate) type Own<T> = PhantomData<T>;
+    pub(crate) const fn own<T>() -> Own<T> {
+        PhantomData
+    }
+
+    impl<T: Constant> Once<T> {
+        pub(crate) const fn new() -> Once<T> {
+            Once(AtomicPtr::new(null_mut()))
+        }
+
+        /// `None` if there is no memory for it
+        #[inline(always)]
+        pub(crate) fn get<'a>(&'static self, _: &'a mut Own<T>) -> Option<&'a T> {
+            self.ready().or_else(|| self.first())
+        }
+        #[inline(always)]
+        fn ready(&'static self) -> Option<&'static T> {
+            // SAFETY: only `first` stores something there: values that are complete, stay for ever, and never change.
+            // `Acquire` makes everything visible that was written before.
+            unsafe { self.0.load(Acquire).as_ref() }
+        }
+
+        /// Several threads can get here at the same time, but none waits for another, because that one could be suspended. So
+        /// each makes a value, and all take the one that is ready first.
+        #[cold]
+        #[inline(never)]
+        fn first(&'static self) -> Option<&'static T> {
+            let mut value = zeroed::<T>()?;
+            value.make();
+            let value = Box::into_raw(value);
+            if !self.store(value) {
+                // SAFETY: nobody else has seen it.
+                drop(unsafe { Box::from_raw(value) });
+            }
+            self.ready()
+        }
+
+        /// Stores a value if there is none yet.
+        #[cfg(not(all(target_arch = "aarch64", unix, not(target_feature = "lse"))))]
+        fn store(&self, value: *mut T) -> bool {
+            self.0.compare_exchange(null_mut(), value, Release, Relaxed).is_ok()
+        }
+        /// For ARM CPUs that may have no instruction for this, `compare_exchange` would bring 1.5 KB of the compiler's own library.
+        /// Here, two threads could store theirs at the same moment. Then both values stay: somebody may already use the first.
+        #[cfg(all(target_arch = "aarch64", unix, not(target_feature = "lse")))]
+        fn store(&self, value: *mut T) -> bool {
+            let first = self.0.load(Relaxed).is_null();
+            if first {
+                self.0.store(value, Release);
+            }
+            first
+        }
+    }
+}
+/// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own.
+#[cfg(not(target_has_atomic = "ptr"))]
+mod once {
+    use super::*;
+    use core::marker::PhantomData;
+
+    pub(crate) struct Once<T>(PhantomData<T>);
+    pub(crate) type Own<T> = Option<Box<T>>;
+    pub(crate) const fn own<T>() -> Own<T> {
+        None
+    }
+
+    impl<T: Constant> Once<T> {
+        pub(crate) const fn new() -> Once<T> {
+            Once(PhantomData)
+        }
+        pub(crate) fn get<'a>(&'static self, own: &'a mut Own<T>) -> Option<&'a T> {
+            if own.is_none() {
+                let mut value = zeroed::<T>()?;
+                value.make();
+                *own = Some(value);
+            }
+            own.as_deref()
+        }
+    }
+}
+pub(crate) use once::{Once, Own, own};
+
+#[cfg(test)]
+impl<T: Constant> Once<T> {
+    pub(crate) fn for_ever(&'static self) -> &'static T {
+        self.get(Box::leak(Box::new(own()))).unwrap()
+    }
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+/// SIMD vectors, which can be loaded from and stored to arrays of the same size at any address
+macro_rules! vectors {
+    ($features:literal: $($load:ident $store:ident $v:ty;)*) => {$(
+        #[target_feature(enable = $features)]
+        #[inline]
+        pub(crate) fn $load<A: Plain>(a: &A) -> $v {
+            const { assert!(size_of::<A>() == size_of::<$v>()) };
+            // SAFETY: the size is right, and any bytes are fine for both types.
+            unsafe { core::ptr::from_ref(a).cast::<$v>().read_unaligned() }
+        }
+        #[target_feature(enable = $features)]
+        #[inline]
+        pub(crate) fn $store<A: Plain>(a: &mut A, v: $v) {
+            const { assert!(size_of::<A>() == size_of::<$v>()) };
+            // SAFETY: the size is right, and any bytes are fine for both types.
+            unsafe { core::ptr::from_mut(a).cast::<$v>().write_unaligned(v) }
+        }
+    )*};
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod vectors {
+    use super::Plain;
+    use core::arch::x86_64::*;
+    vectors! { "sse2": load128 store128 __m128i; }
+    vectors! { "avx": load256 store256 __m256i; }
+    vectors! { "avx512f": load512 store512 __m512i; }
+}
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+mod vectors {
+    use super::Plain;
+    use core::arch::aarch64::*;
+    vectors! { "neon": load128 store128 uint8x16_t; load256 store256 uint8x16x2_t; load128_32 store128_32 uint32x4_t; load128_16 store128_16 uint16x8_t; }
+    /// A constant that comes from memory. The compiler makes one that it knows with several instructions.
+    #[repr(align(16))]
+    pub(crate) struct Fixed128(pub(crate) [u64; 2]);
+    impl Fixed128 {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        pub(crate) fn load(&'static self) -> uint64x2_t {
+            const { assert!(size_of::<Self>() == 16 && align_of::<Self>() == align_of::<uint64x2_t>()) };
+            // SAFETY: size and alignment are right, and any bytes are fine for both types.
+            unsafe { core::ptr::from_ref(self).cast::<uint64x2_t>().read_volatile() }
+        }
+    }
+}
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+#[allow(unused_imports)]
+pub(crate) use vectors::*;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod ends {
+    use core::arch::x86_64::*;
+
+    /// The last 64 bytes of a slice, or all of it with zeros before them if it is shorter
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    pub(crate) fn last512(s: &[u8]) -> __m512i {
+        let n = s.len().min(64);
+        if n == 0 {
+            return _mm512_setzero_si512();
+        }
+        let k = u64::MAX << (64 - n);
+        // SAFETY: the load reads only the bytes whose bits are set in `k`, the last n of `s`.
+        unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(64).cast()) }
+    }
+
+    /// Miri shows here that this load reads nothing outside of the slice.
+    #[cfg(test)]
+    mod tests {
+        use super::super::*;
+        use crate::cpu::Avx512;
+
+        simd_fn! {
+            Avx512 = "avx512f,avx512bw,avx512vl";
+            fn load(s: &[u8]) -> [u8; 64] {
+                let mut a = [0; 64];
+                store512(&mut a, last512(s));
+                a
+            }
+        }
+
+        #[test]
+        fn any_length() {
+            let Some(cpu) = Avx512::get() else { return };
+            for len in 0..130 {
+                let s: Box<[u8]> = (0..len).map(|i| i as u8 | 1).collect();
+                let expected = core::array::from_fn(|i| (len + i).checked_sub(64).map_or(0, |i| s[i]));
+                assert_eq!(load(cpu, &s), expected, "{len}");
+            }
+        }
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) use ends::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering::*};
+
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    zeroable! { struct Squares { squares: [u64; 100], } }
+    impl Constant for Squares {
+        fn make(&mut self) {
+            MADE.fetch_add(1, Relaxed);
+            for (n, square) in self.squares.iter_mut().enumerate() {
+                assert_eq!(*square, 0);
+                *square = (n * n) as u64;
+            }
+        }
+    }
+    static SQUARES: Once<Squares> = Once::new();
+
+    /// Many threads want it at once. Each gets the right values, whoever makes them, and after that, nobody makes them again.
+    #[test]
+    fn once() {
+        let is_right = |t: &Squares| t.squares.iter().enumerate().all(|(n, &square)| square == (n * n) as u64);
+        let check = || assert!((0..3).all(|_| SQUARES.get(&mut own()).is_some_and(is_right)));
+        std::thread::scope(|s| (0..8).for_each(|_| _ = s.spawn(check)));
+        let made = MADE.load(Relaxed);
+        assert!((1..=8).contains(&made));
+        check();
+        assert_eq!(MADE.load(Relaxed), made);
+    }
+}

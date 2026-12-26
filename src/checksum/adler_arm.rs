@@ -3,7 +3,7 @@
 //! Of n bytes x_0, x_1, ..., a gets the sum, and b gets n times the old a and the sum of (n - i) x_i. That's what the
 //! bytes weigh within their block, and the number of bytes after the block. Multiplications add up the first part. For
 //! the second one, the sum of all bytes so far goes into another sum before each block, as often as it has to count.
-use super::plain::{self, MOD};
+use super::plain::MOD;
 use crate::mem::load128;
 use core::arch::aarch64::*;
 
@@ -29,7 +29,8 @@ fn add<const N: usize>(a: u32, b: u32, blocks: usize, s: uint32x4_t, before: uin
     (less(a as u64 + vaddvq_u32(s) as u64), less(b))
 }
 
-/// The Adler-32 of a and b
+/// The Adler-32 of a and b. As a function, it is there only once.
+#[inline(never)]
 fn join(a: u32, b: u32) -> u32 {
     b % MOD << 16 | a % MOD
 }
@@ -90,9 +91,9 @@ fn start(
 }
 
 simd_fn! { Dotprod = "neon,dotprod";
-/// Continues an Adler-32 with the dot product.
+/// Continues an Adler-32 of 16 bytes or more with the dot product.
 pub(super) fn adler_dotprod(adler: u32, data: &[u8]) -> u32 {
-    let Some(first) = data.first_chunk() else { return plain::adler(adler, data) };
+    let Some(first) = data.first_chunk() else { return adler };
     // With fewer than two blocks, the call takes longer than it saves.
     let (odd, blocks) = data.split_at(if data.len() < 256 { data.len() } else { data.len() % 128 });
     let blocks = blocks.as_chunks().0;
@@ -101,9 +102,9 @@ pub(super) fn adler_dotprod(adler: u32, data: &[u8]) -> u32 {
 } }
 
 simd_fn! { Neon = "neon";
-/// Continues an Adler-32 with NEON alone, which all 64-bit ARM CPUs have.
+/// Continues an Adler-32 of 16 bytes or more with NEON alone, which all 64-bit ARM CPUs have.
 pub(super) fn adler_neon(adler: u32, data: &[u8]) -> u32 {
-    let Some(first) = data.first_chunk() else { return plain::adler(adler, data) };
+    let Some(first) = data.first_chunk() else { return adler };
     let zero = vdupq_n_u32(0);
     let (odd, blocks) = data.as_rchunks::<64>();
     let (mut a, mut b) = start(adler, first, odd, |p, x, w| {
@@ -132,7 +133,7 @@ pub(super) fn adler_neon(adler: u32, data: &[u8]) -> u32 {
             hi = vaddw_high_u16(hi, x);
         }
         // The weights within the eight are 4 to 1, and 4 more in the first half.
-        let w = vmovl_high_u16(vmovl_high_u8(load128(&super::WEIGHTS.as_chunks::<16>().0[3])));
+        let w = vmovl_high_u16(vmovl_high_u8(load128(&WEIGHTS.as_chunks::<16>().0[7])));
         let p = vaddq_u32(vshlq_n_u32::<3>(p), vmlaq_u32(vshlq_n_u32::<2>(lo), vaddq_u32(lo, hi), w));
         (a, b) = add::<64>(a, b, chunk.len(), s, before, p);
     }

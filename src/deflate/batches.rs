@@ -3,6 +3,8 @@
 use super::NoSpace;
 use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 
 /// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
 pub(super) type Window = [u8; (1 << 16) + 192];
@@ -46,6 +48,21 @@ zeroable! {
         /// A copy of the end of the input, and how long the last one was. Behind that, there are only zeros.
         copy: Window,
         used: usize,
+    }
+}
+
+#[cfg(test)]
+impl Space {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let Space { found, copy, used } = self;
+        assert!(found.end[0] == 0 && copy.iter().skip(*used).all(|&byte| byte == 0));
+        spoil(found, junk);
+        spoil(copy, junk);
+        spoil(used, junk);
+        found.end[0] = 0;
+        *used %= copy.len() + 1;
+        copy[*used..].fill(0);
     }
 }
 

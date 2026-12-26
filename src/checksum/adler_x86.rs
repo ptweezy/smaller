@@ -7,7 +7,7 @@
 use super::WEIGHTS;
 use super::plain::MOD;
 use crate::common::no_unrolling;
-use crate::mem::{last512, load128, load256, load512};
+use crate::mem::{COUNT, last4x512, last512, load128, load256, load512, table};
 use core::arch::x86_64::*;
 
 /// The most bytes for one call. The sums of all lanes stay below 2^32: 255 times 64 times the number of pairs of blocks,
@@ -29,89 +29,91 @@ pub(super) fn parts(mut adler: u32, mut data: &[u8]) -> u32 {
 /// Weights from `64 - at` down, with zeros after 1
 #[inline(always)]
 fn weights<const N: usize>(at: usize) -> &'static [u8; N] {
-    WEIGHTS[at..].first_chunk().unwrap()
+    table(&WEIGHTS).0[at..].first_chunk().unwrap()
 }
 
-/// The new Adler-32 after n bytes, from the byte sum and what else they add to b
-#[inline(always)]
-fn finish(adler: u32, n: usize, sum: u32, more: u64) -> u32 {
-    // The upper half of a product with 2^79 / MOD, rounded up, is right for all numbers below 2^63. The compiler's own way, for
-    // 64 bits, is longer.
-    const M: u64 = ((1u128 << 79) / MOD as u128) as u64 + 1;
-    let modulo = |x: u64| (x - ((x as u128 * M as u128 >> 79) as u64) * MOD as u64) as u32;
+/// The new Adler-32 after n bytes. The sum of the even lanes of `x` is their sum, that of the odd ones is what else they add
+/// to b, and both a and b are below 2^32 before the modulo.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn finish(adler: u32, n: usize, x: __m128i) -> u32 {
+    let x = _mm_cvtsi128_si64(_mm_add_epi32(x, _mm_unpackhi_epi64(x, x))) as u64;
     let (a, b) = (adler & 0xffff, adler >> 16);
-    modulo(b as u64 + n as u64 * a as u64 + more) << 16 | modulo((a + sum) as u64)
+    let b = b + n as u32 * a + (x >> 32) as u32;
+    b % MOD << 16 | (a + x as u32) % MOD
 }
 
-simd_fn! { Sse2 = "sse2";
-/// Continues an Adler-32 with 16 bytes or more. The bytes at each of the 16 places add up in 16-bit lanes, and get their
-/// weights after 128 blocks at most, before the lanes reach 2^15.
-pub(super) fn adler_sse2(adler: u32, data: &[u8]) -> u32 {
+simd_fn! { Pclmul = "pclmulqdq,sse4.1";
+/// Continues an Adler-32 with 16 bytes or more. This doesn't multiply without carries, but nearly every CPU with SSSE3 can.
+pub(super) fn adler_sse(adler: u32, data: &[u8]) -> u32 {
     let n = data.len();
     let Some(first) = data.first_chunk::<16>() else { return adler };
+    if n > MOST {
+        return parts(adler, data);
+    }
     let r = (n - 1) % 16 + 1;
     let zero = _mm_setzero_si128();
-    let words = |x| (_mm_unpacklo_epi8(x, zero), _mm_unpackhi_epi8(x, zero));
-    let dot = |x: (__m128i, __m128i), w: (__m128i, __m128i)| _mm_add_epi32(_mm_madd_epi16(x.0, w.0), _mm_madd_epi16(x.1, w.1));
+    let dot = |x, w| _mm_madd_epi16(_mm_maddubs_epi16(x, w), _mm_set1_epi16(1));
     let w = load128(weights::<16>(64 - r));
-    let x = _mm_and_si128(load128(first), _mm_cmpgt_epi8(w, zero));
-    let (mut s1, mut s2, mut d) = (_mm_sad_epu8(x, zero), zero, dot(words(x), words(w)));
-    let w = words(load128(weights::<16>(48)));
-    for blocks in data[r..].as_chunks::<16>().0.chunks(128) {
-        let mut columns = (zero, zero);
-        for x in blocks {
-            let x = load128(x);
-            s2 = _mm_add_epi64(s2, s1);
-            s1 = _mm_add_epi64(s1, _mm_sad_epu8(x, zero));
-            let (lo, hi) = words(x);
-            columns = (_mm_add_epi16(columns.0, lo), _mm_add_epi16(columns.1, hi));
-        }
-        d = _mm_add_epi32(d, dot(columns, w));
+    let x = _mm_sign_epi8(load128(first), w);
+    let (mut s1, mut s2, mut d) = (_mm_sad_epu8(x, zero), zero, dot(x, w));
+    let (v, w) = (load128(weights::<16>(32)), load128(weights::<16>(48)));
+    let (single, pairs) = data[r..].as_chunks::<16>().0.as_rchunks::<2>();
+    if let Some(x) = single.first() {
+        let x = load128(x);
+        d = _mm_add_epi32(_mm_add_epi32(d, _mm_slli_epi64::<4>(s1)), dot(x, w));
+        s1 = _mm_add_epi64(s1, _mm_sad_epu8(x, zero));
     }
-    let sum = |x| _mm_cvtsi128_si64(_mm_add_epi64(x, _mm_unpackhi_epi64(x, x))) as u64;
-    let d = _mm_add_epi32(d, _mm_srli_epi64::<32>(d));
-    finish(adler, n, sum(s1) as u32, 16 * sum(s2) + sum(d) as u32 as u64)
+    for [x, y] in pairs {
+        let (x, y) = (load128(x), load128(y));
+        s2 = _mm_add_epi64(s2, s1);
+        s1 = _mm_add_epi64(s1, _mm_add_epi64(_mm_sad_epu8(x, zero), _mm_sad_epu8(y, zero)));
+        let products = _mm_add_epi16(_mm_maddubs_epi16(x, v), _mm_maddubs_epi16(y, w));
+        d = _mm_add_epi32(d, _mm_madd_epi16(products, _mm_set1_epi16(1)));
+    }
+    // 2^16 is 15 modulo MOD.
+    s2 = _mm_sub_epi64(s2, _mm_mul_epu32(_mm_srli_epi64::<16>(s2), _mm_set1_epi64x(MOD as i64)));
+    d = _mm_add_epi32(d, _mm_slli_epi64::<5>(s2));
+    finish(adler, n, _mm_add_epi32(_mm_unpacklo_epi32(s1, d), _mm_unpackhi_epi32(s1, d)))
 } }
 
-/// The sum of the 64-bit lanes, without a carry from their lower halves to the upper ones
+/// `finish` for longer vectors
 #[target_feature(enable = "avx2")]
 #[inline]
-fn sum256(x: __m256i) -> u64 {
-    let x = _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
-    _mm_cvtsi128_si64(_mm_add_epi32(x, _mm_unpackhi_epi64(x, x))) as u64
+fn finish256(adler: u32, n: usize, x: __m256i) -> u32 {
+    finish(adler, n, _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x)))
 }
-/// The sums of the lanes of `d` and of `s1`, in the low and the high half
-#[target_feature(enable = "avx2")]
-#[inline]
-fn sums(d: __m256i, s1: __m256i) -> u64 {
-    sum256(_mm256_add_epi32(_mm256_unpacklo_epi32(d, s1), _mm256_unpackhi_epi32(d, s1)))
-}
+
+const SIXTEEN: u64 = 0x1010_1010_1010_1010;
 
 /// The versions for AVX2 and AVX-VNNI. `dot` gives the products of 32 bytes and their weights in 32-bit lanes, `block` those of
 /// `k` bytes with weights that are `e` less than the bytes need, and their sum.
 macro_rules! adler_ymm {
-    ($cpu:ident = $features:literal; $(#[$m:meta])* $name:ident, $k:literal, $e:literal, $dot:expr, $block:expr) => { simd_fn! { $cpu = $features;
+    ($cpu:ident = $features:literal; $(#[$m:meta])* $name:ident, $k:literal, $k_bits:literal, $e:literal, $dot:expr, $block:expr) => { simd_fn! { $cpu = $features;
         $(#[$m])*
         pub(super) fn $name(adler: u32, data: &[u8]) -> u32 {
             let n = data.len();
             let zero = _mm256_setzero_si256();
-            let mut more = 0;
-            let (x, w);
+            // The first 16 to 64 bytes, so that whole vectors are left: their last 16, and before those up to 48 in chunks from 0,
+            // 16 and 32 on. The table has zeros for the bytes that are among the last 16, too.
+            let (Some(first), Some(end)) = (data.first_chunk::<16>(), data.last_chunk::<16>()) else { return adler };
             let mut rest: &[[u8; 32]] = &[];
-            if let Some(first) = data.first_chunk::<32>() {
-                // The first 1 to 32 bytes, and whole vectors after them
-                let r = (n - 1) % 32 + 1;
-                w = load256(weights::<32>(64 - r));
-                x = _mm256_sign_epi8(load256(first), w);
-                rest = data[r..].as_chunks::<32>().0;
-            } else if let (Some(first), Some(last)) = (data.first_chunk::<16>(), data.last_chunk::<16>()) {
-                // The bytes before the last 16, and those
-                w = _mm256_set_m128i(load128(weights::<16>(48)), load128(weights::<16>(64 - n)));
-                x = _mm256_set_m128i(load128(last), _mm_sign_epi8(load128(first), load128(weights::<16>(80 - n))));
-            } else {
-                return adler;
-            }
-            let (mut s1, mut d) = (_mm256_sad_epu8(x, zero), $dot(x, w));
+            let (r, last) = match data.first_chunk::<64>() {
+                Some(b) if n > 64 => {
+                    let r = (n - 33) % 32 + 17;
+                    rest = data[r + 16..].as_chunks::<32>().0;
+                    (r, b[r..].first_chunk::<16>().unwrap())
+                }
+                _ => (n - 16, end),
+            };
+            let at = |i: usize| data.get(i..).and_then(|d| d.first_chunk::<16>()).unwrap_or(last);
+            let w = table(&WEIGHTS).0[64 - r..].first_chunk::<48>().unwrap();
+            let (x, y) = (_mm256_set_m128i(load128(at(16)), load128(first)), _mm256_set_m128i(load128(last), load128(at(32))));
+            let (v, w) = (load256(w.first_chunk::<32>().unwrap()), _mm256_set_m128i(load128(weights::<16>(48)), load128(w.last_chunk::<16>().unwrap())));
+            let (x, y) = (_mm256_sign_epi8(x, v), _mm256_sign_epi8(y, w));
+            let (v, w) = (_mm256_add_epi8(v, _mm256_set1_epi8(16)), _mm256_add_epi8(w, load256(const { &[SIXTEEN, SIXTEEN, 0, 0] })));
+            let mut s1 = _mm256_add_epi32(_mm256_sad_epu8(x, zero), _mm256_sad_epu8(y, zero));
+            let mut d = _mm256_add_epi32($dot(x, v), $dot(y, w));
             let (single, blocks) = rest.as_rchunks::<{ $k / 32 }>();
             for x in single {
                 let x = load256(x);
@@ -120,6 +122,10 @@ macro_rules! adler_ymm {
                 no_unrolling();
             }
             if !blocks.is_empty() {
+                if n > MOST {
+                    core::hint::cold_path();
+                    return parts(adler, data);
+                }
                 let mut s2 = zero;
                 if $e != 0 {
                     d = _mm256_sub_epi32(d, s1);
@@ -133,16 +139,18 @@ macro_rules! adler_ymm {
                 if $e != 0 {
                     d = _mm256_add_epi32(d, s1);
                 }
-                more = $k * (sums(s2, zero) & 0xffff_ffff);
+                // 2^16 is 15 modulo MOD.
+                let high = _mm256_srli_epi32::<16>(s2);
+                s2 = _mm256_add_epi32(_mm256_blend_epi16::<0xaa>(s2, zero), _mm256_sub_epi32(_mm256_slli_epi32::<4>(high), high));
+                d = _mm256_add_epi32(d, _mm256_slli_epi32::<{ $k_bits }>(s2));
             }
-            let s = sums(d, s1);
-            finish(adler, n, (s >> 32) as u32, more + (s & 0xffff_ffff))
+            finish256(adler, n, _mm256_add_epi32(_mm256_unpacklo_epi32(s1, d), _mm256_unpackhi_epi32(s1, d)))
         }
     } };
 }
 adler_ymm! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
 /// Continues an Adler-32 with 16 bytes or more.
-adler_avx2, 64, 0,
+adler_avx2, 64, 6, 0,
 |x, w| _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1)),
 |x: &[[u8; 32]; 2]| {
     let (x0, x1) = (load256(&x[0]), load256(&x[1]));
@@ -153,52 +161,85 @@ adler_avx2, 64, 0,
 adler_ymm! { Vnni = "avx2,avxvnni,bmi1,bmi2,lzcnt,popcnt";
 /// The same with dot products of bytes. Most of the byte sums come from some with ones, because Intel's cores have only one
 /// port for PSADBW, which other instructions need, too. The weights of a block are 127 down to 0, as they are signed numbers.
-adler_vnni, 128, 1,
+adler_vnni, 128, 7, 1,
 |x, w| _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x, w),
 |x: &[[u8; 32]; 4]| {
     let (x0, x1, x2, x3) = (load256(&x[0]), load256(&x[1]), load256(&x[2]), load256(&x[3]));
     let (w0, w1, c, ones) = (load256(weights::<32>(1)), load256(weights::<32>(33)), _mm256_set1_epi8(64), _mm256_set1_epi8(1));
     let (zero, dot) = (_mm256_setzero_si256(), |d, x, w| _mm256_dpbusd_avx_epi32(d, x, w));
-    let s = dot(dot(dot(_mm256_sad_epu8(x0, zero), x1, ones), x2, ones), x3, ones);
-    let p = dot(dot(dot(dot(zero, x0, _mm256_add_epi8(w0, c)), x1, _mm256_add_epi8(w1, c)), x2, w0), x3, w1);
-    (p, s)
+    // In halves, so that the end of a short input doesn't have to wait for so many products in a row
+    let s = |x, y| dot(_mm256_sad_epu8(x, zero), y, ones);
+    let p = |x, y, w0, w1| dot(dot(zero, x, w0), y, w1);
+    let products = _mm256_add_epi32(p(x0, x1, _mm256_add_epi8(w0, c), _mm256_add_epi8(w1, c)), p(x2, x3, w0, w1));
+    (products, _mm256_add_epi32(s(x0, x1), s(x2, x3)))
 } }
 
+/// `finish` for the byte sums and the products in 64-byte vectors
+#[target_feature(enable = "avx512f,avx2")]
+#[inline]
+fn finish512(adler: u32, n: usize, s1: __m512i, d: __m512i) -> u32 {
+    let x = _mm512_add_epi32(_mm512_unpacklo_epi32(s1, d), _mm512_unpackhi_epi32(s1, d));
+    finish256(adler, n, _mm256_add_epi32(_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64::<1>(x)))
+}
+
 simd_fn! { Avx512 = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
-/// Continues an Adler-32 with any number of bytes, in blocks of 128 like `adler_vnni`.
+/// Continues an Adler-32.
 pub(super) fn adler_avx512(adler: u32, data: &[u8]) -> u32 {
     let n = data.len();
-    let r = n.wrapping_sub(1) % 64 + 1;
-    let (Some(first), Some(rest)) = (data.get(..r), data.get(r..)) else { return adler };
-    let zero = _mm512_setzero_si512();
-    let w = load512(weights::<64>(0));
-    let x = last512(first);
-    let (mut s1, mut d) = (_mm512_sad_epu8(x, zero), _mm512_dpbusd_epi32(zero, x, w));
-    let mut more = 0;
-    let (single, blocks) = rest.as_chunks::<64>().0.as_rchunks::<2>();
-    if let [x] = single {
-        let x = load512(x);
-        d = _mm512_dpbusd_epi32(_mm512_add_epi32(d, _mm512_slli_epi32::<6>(s1)), x, w);
-        s1 = _mm512_add_epi32(s1, _mm512_sad_epu8(x, zero));
+    if n.wrapping_sub(1) < 64 {
+        let (zero, x) = (_mm512_setzero_si512(), last512(data));
+        let products = _mm512_dpbusd_epi32(zero, x, load512(weights::<64>(0)));
+        return finish512(adler, n, _mm512_sad_epu8(x, zero), products);
     }
-    let sums = |d, s1| {
-        let x = _mm512_add_epi32(_mm512_unpacklo_epi32(d, s1), _mm512_unpackhi_epi32(d, s1));
-        sum256(_mm256_add_epi32(_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64::<1>(x)))
-    };
-    if !blocks.is_empty() {
-        let w1 = load512(weights::<64>(1));
-        let w0 = _mm512_add_epi8(w1, _mm512_set1_epi8(64));
-        let mut s2 = zero;
-        d = _mm512_sub_epi32(d, s1);
-        for x in blocks {
-            let (x0, x1) = (load512(&x[0]), load512(&x[1]));
-            s2 = _mm512_add_epi32(s2, s1);
-            s1 = _mm512_add_epi32(s1, _mm512_dpbusd_epi32(_mm512_sad_epu8(x0, zero), x1, _mm512_set1_epi8(1)));
-            d = _mm512_add_epi32(d, _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, x0, w0), x1, w1));
-        }
-        d = _mm512_add_epi32(d, s1);
-        more = 128 * (sums(s2, zero) & 0xffff_ffff);
-    }
-    let s = sums(d, s1);
-    finish(adler, n, (s >> 32) as u32, more + (s & 0xffff_ffff))
+    long(adler, data)
 } }
+
+/// The same for more than 64 bytes, in rounds of 256. The first one has zeros before the first 1 to 256 bytes.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,bmi2")]
+#[inline(never)]
+fn long(adler: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let Some((first, rounds)) = data.split_at_checked(n.wrapping_sub(1) % 256 + 1) else { return adler };
+    // The weights of 128 bytes, 127 down to 0, as they are signed numbers. They come from what `last4x512` loads anyway.
+    let (count, zero) = (table(&COUNT), _mm512_setzero_si512());
+    let (ones, c64) = (_mm512_set1_epi8(count[0] as i8), _mm512_set1_epi8(count[63] as i8));
+    let w = _mm512_sub_epi8(c64, load512(count));
+    let v = _mm512_add_epi8(w, c64);
+    let dot = |d, x, w| _mm512_dpbusd_epi32(d, x, w);
+    let bytes = |x, y| dot(_mm512_sad_epu8(x, zero), y, ones);
+    let add = |x, y| _mm512_add_epi32(x, y);
+    // For the sums that go on from round to round. The compiler doesn't mix these additions with the others, which would make
+    // the way through a round longer. No lane reaches 2^32, so it's the same.
+    let go_on = |x, y| _mm512_add_epi64(x, y);
+
+    // `s1` gets the sum of all bytes, `half` that of the first half of each round, and `before` that of all before each round.
+    let [x0, x1, x2, x3] = last4x512(first);
+    let mut half = bytes(x0, x1);
+    let mut s1 = add(half, bytes(x2, x3));
+    let (mut d0, mut d2) = (dot(dot(zero, x0, v), x1, w), dot(dot(zero, x2, v), x3, w));
+    if n > 256 {
+        if n > MOST {
+            core::hint::cold_path();
+            return parts(adler, data);
+        }
+        // Four sums of products, because a dot product takes four cycles, and a round as well.
+        let (mut before, mut d1, mut d3) = (zero, zero, zero);
+        for x in rounds.as_chunks::<256>().0 {
+            let [x0, x1, x2, x3] = x.as_chunks::<64>().0 else { continue };
+            let [x0, x1, x2, x3] = [load512(x0), load512(x1), load512(x2), load512(x3)];
+            before = go_on(before, s1);
+            let b = bytes(x0, x1);
+            half = go_on(half, b);
+            s1 = go_on(s1, add(b, bytes(x2, x3)));
+            (d0, d1, d2, d3) = (dot(d0, x0, v), dot(d1, x1, w), dot(d2, x2, v), dot(d3, x3, w));
+        }
+        (d0, d2) = (add(d0, d1), add(d2, d3));
+        half = add(half, add(before, before));
+        if n > 5504 {
+            // 2^16 = 15 modulo MOD, and 128 times the sum has to stay below 2^32.
+            let high = _mm512_srli_epi32::<16>(half);
+            half = _mm512_sub_epi32(half, _mm512_mullo_epi32(high, _mm512_set1_epi32(MOD as i32)));
+        }
+    }
+    finish512(adler, n, s1, add(add(d0, d2), add(s1, _mm512_slli_epi32::<7>(half))))
+}
