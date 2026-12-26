@@ -37,7 +37,6 @@ src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 
 src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 2)  ->  *table.first_chunk_mut().unwrap() = [UNKNOWN; 17];
 src/inflate/mod.rs  const SMALL_OUTPUT: usize = 2048;  ->  const SMALL_OUTPUT: usize = 2049;
 src/deflate/tokens.rs  pub(crate) const ENTRIES: usize = 2048;  ->  pub(crate) const ENTRIES: usize = 2049;
-src/checksum/plain.rs  const FOLD_MIN: usize = 48;  ->  const FOLD_MIN: usize = 49;
 src/checksum/plain.rs  pub(super) const CHUNK: usize = 5504;  ->  pub(super) const CHUNK: usize = 5503;
 # Stored blocks get smaller by one byte, so 4 GB of random data take 5 bytes more.
 src/deflate/block.rs  pub(crate) const STORED_MAX: usize = 65535;  ->  pub(crate) const STORED_MAX: usize = 65534;
@@ -45,9 +44,6 @@ src/deflate/block.rs  pub(crate) const STORED_MAX: usize = 65535;  ->  pub(crate
 # ones, whose index has the extra bits of a length. The test long_symbols would notice 65.
 src/inflate/tables.rs  const SMALL_BITS: usize = 11;  ->  const SMALL_BITS: usize = 12;
 src/inflate/tables.rs  pub(super) const LITLEN_BITS: usize = 12;  ->  pub(super) const LITLEN_BITS: usize = 13;
-
-# Something is done once more than needed.
-src/cpu.rs  FEATURES.store(f, Relaxed);  ->  (nothing)
 
 # A value that nobody looks at, or that is there already, or that is replaced before anybody looks at it
 src/inflate/tables.rs  let mut num_lengths = 0;  ->  let mut num_lengths = 1;
