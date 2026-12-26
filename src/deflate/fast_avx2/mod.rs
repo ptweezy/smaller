@@ -51,6 +51,14 @@ const LONG: usize = 3;
 fn are_long(matches: usize, more: usize) -> bool {
     matches < 600 && 4 * more > matches
 }
+/// How many positions a slot has: `step`, or [`LONG`] if the last batch had `long` matches, or 1 in tables of numbers
+fn step_for(b: &Batch, long: bool, step: usize) -> usize {
+    match b.table {
+        true => 1,
+        _ if long => LONG,
+        _ => step,
+    }
+}
 /// Multiplier for the hash of 4 bytes
 const FACTOR: u32 = 0x9e37_79b1;
 /// The list of hits gets cut into so many parts of the same size.
@@ -115,9 +123,6 @@ zeroable! {
         chosen: [Row; HITS / LANES / 8],
         /// The numbers of the chosen matches that may go on behind the bytes that were compared
         open: List<u16>,
-        /// For each set of 8 bits: the numbers of those that are set, times 2 and times 2 plus 1. That moves the entries of
-        /// a list with 16 bits each to where they belong.
-        order: [[u16; 8]; 256],
         /// Whether the matches of the last batch were long
         long: bool,
     }
@@ -125,19 +130,7 @@ zeroable! {
 
 impl FastAvx2 {
     pub(crate) fn new() -> Option<Box<FastAvx2>> {
-        let mut finder = zeroed::<FastAvx2>()?;
-        for (bits, order) in finder.lists.order.iter_mut().enumerate() {
-            no_unrolling();
-            // One more bit says where to stop.
-            let (mut bits, mut n, mut number) = (bits | 1 << 8, 0, 0x0100);
-            while bits != 1 {
-                order[n % 8] = number;
-                n += bits & 1;
-                bits >>= 1;
-                number += 0x0202;
-            }
-        }
-        Some(finder)
+        zeroed()
     }
 
     #[inline(never)]
@@ -158,7 +151,7 @@ impl FastAvx2 {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, &mut move |b, found, _| {
+        batches::compress(step == 1, stream, space, &mut move |b, found, _| {
             avx2::passes(cpu, step, known, b, shift.wrapping_add(b.base as u32), table, lists, found)
         })
     }

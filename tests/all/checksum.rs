@@ -32,6 +32,14 @@ pub fn starts(t: &mut Tester) -> (u32, u32) {
     (t.rng.next64() as u32, (b << 16 | a) as u32)
 }
 
+/// The start from which both sums of an Adler-32 are `target` after the data
+fn start_for(t: &Tester, target: usize, data: &[u8]) -> u32 {
+    let sums = t.sums((0, 0), data).1 as usize;
+    let a = (target + ADLER - (sums & 0xffff)) % ADLER;
+    let b = (target + 2 * ADLER - (sums >> 16) - data.len() % ADLER * a % ADLER) % ADLER;
+    (b << 16 | a) as u32
+}
+
 #[test]
 fn known_values() {
     assert_eq!(subject::crc32(0, b"123456789"), 0xcbf4_3926);
@@ -50,6 +58,10 @@ fn every_length() {
         let places = if small() { &places[..1] } else { &places };
         let b = &mut Buffer::new(4096);
         check(t, b, crc, adler, &data, places);
+        // Random sums hardly ever are exactly at the modulus, or just beside it.
+        for target in [0, 1, ADLER - 1] {
+            check(t, b, 0, start_for(t, target, &data), &data, &places[..1]);
+        }
         // Bytes that are as different as possible, and the largest sums
         data.iter_mut().for_each(|x| *x = if *x < 128 { 0 } else { 255 });
         check(t, b, 0, LARGEST[0], &data, &places[..1]);
@@ -66,10 +78,11 @@ fn large_sums() {
     // after a chunk of some size, and maybe the last bytes, which don't fill a vector, are added before that.
     let chunks = [1024, 2032, 2048, 4096, 5504, 5552, 8192, 1 << 14, 1 << 15, 1 << 16, 1 << 17];
     let tails = [0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256];
-    let mut sizes: Vec<usize> = (0..200).map(|i| 5552 / 2 + 32 * i).chain((1..=100).map(|i| 4096 * i)).collect();
-    sizes.extend(chunks.iter().flat_map(|chunk| tails.map(|tail| chunk + tail)));
+    let mut sizes: Vec<_> = (0..200).map(|i| (5552 / 2, 32 * i)).chain((1..=100).map(|i| (4096 * i, 0))).collect();
+    sizes.extend(chunks.iter().flat_map(|&chunk| tails.map(|tail| (chunk, tail))));
     all_cases(sizes.len() as u64, |t| {
-        let n = sizes[t.case as usize];
+        let (chunk, tail) = sizes[t.case as usize];
+        let n = chunk + tail;
         let b = &mut Buffer::new(n);
         check(t, b, 0, LARGEST[0], &vec![255; n], &[Place::End]);
         check(t, b, 0, LARGEST[1], &vec![255; n], &[Place::Middle(1)]);
@@ -77,6 +90,10 @@ fn large_sums() {
         let (start, period) = (t.rng.pick(&[1, LARGEST[0] >> 16, LARGEST[0] << 16]), 1 << t.rng.below(10));
         let mixed: Vec<u8> = (0..n).map(|i| if i & period == 0 { 0 } else { 255 }).collect();
         check(t, b, 0, start, &mixed, &[Place::End]);
+        // Exactly at the modulus after a chunk, and at the end
+        for part in [&mixed[..chunk], &mixed] {
+            check(t, b, 0, start_for(t, 0, part), &mixed, &[Place::End]);
+        }
     });
 }
 

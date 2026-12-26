@@ -9,10 +9,11 @@
 //! for long runs only, because each new part costs a few mispredicted branches. The literals of a part, as well as the tokens in
 //! front of them, are whole groups of what gets counted and written at once.
 use super::block::Matches;
-use super::simd::{VECTORS, spread, used};
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use super::simd::spread_avx2;
+use super::simd::{AT_ONCE, VECTORS, spread};
 use super::tables::*;
 use crate::common::*;
-use core::hint::black_box;
 
 /// The number of an entry is above these bits.
 pub(crate) const ENTRY: u32 = 16;
@@ -51,7 +52,7 @@ pub(crate) const CAPACITY: usize = 1 << 16;
 pub(crate) type List = [[u8; 4]];
 /// The part of the list where the tokens of a batch go, up to 16 words at once. It has room for all matches and the literals between
 /// them, except for long ones.
-type View = [[u8; 4]; BATCH * LONG_RUN + 16];
+type View = [[u8; 4]; BATCH * LONG_RUN + AT_ONCE];
 /// How long the list has to be at least for so many bytes. No token has less than one byte, and only the ends of parts have more
 /// words.
 pub(crate) const fn list_len(bytes: usize) -> usize {
@@ -86,29 +87,16 @@ struct Next<'a> {
     bytes: &'a [u8],
 }
 
-#[inline(always)]
-fn prepare(batch: &mut Batch, next: &Next) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let Some(cpu) = crate::cpu::Avx2::get() {
-        return prepare_avx2(cpu, batch, next);
-    }
-    prepare_in::<4>(batch, next);
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
-fn prepare_avx2(batch: &mut Batch, next: &Next) {
-    prepare_in::<8>(batch, next)
-}}
-
 /// The compiler makes vectors out of `N` steps.
 #[inline(always)]
-fn prepare_in<const N: usize>(batch: &mut Batch, next: &Next) {
+fn prepare<const N: usize>(batch: &mut Batch, next: &Next) {
     let after = next.start[1..].as_chunks::<N>().0;
-    let from = next.start.as_chunks::<N>().0.iter().zip(after).zip(next.end.as_chunks::<N>().0);
-    let to = batch.tokens.as_chunks_mut::<N>().0.iter_mut().zip(batch.literals.as_chunks_mut::<N>().0);
-    for ((((start, after), end), offset), (tokens, literals)) in from.zip(next.offset.as_chunks::<N>().0).zip(to) {
+    let [start, end, offset] = [next.start, next.end, next.offset].map(|list| list.as_chunks::<N>().0);
+    let (tokens, literals) = (batch.tokens.as_chunks_mut::<N>().0, batch.literals.as_chunks_mut::<N>().0);
+    for i in 0..=next.last % BATCH / N {
         no_unrolling();
+        let (start, after, end, offset) = (&start[i], &after[i], &end[i], &offset[i]);
+        let (tokens, literals) = (&mut tokens[i], &mut literals[i]);
         for i in 0..N {
             let len = end[i].wrapping_sub(start[i]);
             // A float has the offset's symbol in its exponent and the highest bit below it, and then the extra bits.
@@ -134,14 +122,6 @@ fn float(x: u32) -> u32 {
 #[inline(never)]
 fn view(list: &mut List, at: usize) -> &mut View {
     list.get_mut(at..).and_then(|rest| rest.first_chunk_mut()).unwrap()
-}
-
-/// Puts the tokens of 8 literals into a list, which has 16 words more than a power of two.
-#[inline(always)]
-pub(crate) fn put_literals<const N: usize>(list: &mut [[u8; 4]; N], at: usize, bytes: &[u8; 8]) {
-    const { assert!((N - 16).is_power_of_two()) };
-    const { assert!(ENTRY == 16) };
-    spread(bytes, list[at % (N - 16)..].first_chunk_mut().unwrap());
 }
 
 /// The tokens in each part of a list, behind the words of its head, and the literals after them.
@@ -253,69 +233,73 @@ fn batch_of(list: &[u32], from: usize) -> &[u32; BATCH + 1] {
 
 /// Makes the tokens of the next matches and of the literals after each of them, from the word `at` of the list on. Returns
 /// where they end.
+#[inline(always)]
+fn next_matches(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(cpu) = crate::cpu::Avx2::get() {
+        return next_avx2(cpu, maker, list, at, batch, next);
+    }
+    next_plain(maker, list, at, batch, next)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
+fn next_avx2(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
+    next_in::<8>(maker, list, at, batch, next, |bytes, to| spread_avx2(bytes, to))
+}}
 #[inline(never)]
-fn next_matches(maker: &mut Maker, list: &mut List, mut at: usize, batch: &mut Batch, next: &Next) -> usize {
-    prepare(batch, next);
-    // The last one always counts as special, so that nothing is left behind the loop. There may be no match after it, so
-    // both the number of its literals and whether it is too long still have to be found out.
+fn next_plain(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
+    next_in::<4>(maker, list, at, batch, next, spread)
+}
+
+/// `spread` makes tokens of some literals.
+#[inline(always)]
+fn next_in<const N: usize>(
+    maker: &mut Maker,
+    list: &mut List,
+    mut at: usize,
+    batch: &mut Batch,
+    next: &Next,
+    spread: impl Fn(&[u8; AT_ONCE], &mut [[u8; 4]; AT_ONCE]),
+) -> usize {
+    prepare::<N>(batch, next);
+    // There may be no match after the last one, so both the number of its literals and whether it is too long still have to be
+    // found out.
     let last = next.last % BATCH;
-    let [low, high] = [0, 1].map(|half| used(&batch.literals.as_chunks().0[half]) as u64);
-    let mut special = (low | high << 32) & (!0 >> (BATCH - 1 - last)) | 1 << last;
     let len = next.end[last].wrapping_sub(next.start[last]);
     batch.literals[last] = next.literals as u32 | if len < (MIN_MATCH + ROWS) as u32 { 0 } else { LONG };
-    // Most matches are short, and followed by another match, so many can be copied at once. `shift` is how much further
-    // they are in the part of the list that is in view, which can also be a bit less.
-    let (mut from, mut shift) = (0, 0usize);
-    let mut to = view(list, at);
-    while special != 0 {
-        let i = special.trailing_zeros() as usize;
-        special &= special - 1;
-        loop {
-            let tokens: &[u32; 8] = batch.tokens[from % BATCH..].first_chunk().unwrap();
-            *to[shift.wrapping_add(from) % (BATCH * LONG_RUN)..].first_chunk_mut().unwrap() =
-                tokens.map(u32::to_le_bytes);
-            from += 8;
-            if likely(from > i) {
+    // `here` is how far the tokens go in the part of the list that is in view.
+    let (mut to, mut here) = (view(list, at), 0usize);
+    'matches: for i in 0..=last {
+        no_unrolling();
+        let (mut count, mut p) = (batch.literals[i] as usize, next.end[i] as usize);
+        to[here % (BATCH * LONG_RUN)] = batch.tokens[i].to_le_bytes();
+        here += 1;
+        // Up to 16 literals get copied without a look at their number, because CPUs often guess it wrong. The next match overwrites
+        // those that are too many.
+        while let Some(bytes) = next.bytes.get(p..p + AT_ONCE) {
+            no_unrolling();
+            let to = to[here % (BATCH * LONG_RUN)..].first_chunk_mut().unwrap();
+            spread(bytes.first_chunk().unwrap(), to);
+            if likely(count <= AT_ONCE) {
+                here += count;
+                continue 'matches;
+            }
+            if count >= LONG_RUN {
                 break;
             }
+            (here, p, count) = (here + AT_ONCE, p + AT_ONCE, count - AT_ONCE);
         }
-        from = i + 1;
-        let (mut count, p) = (batch.literals[i % BATCH] as usize, next.end[i % BATCH] as usize);
-        loop {
-            if likely(count < LONG_RUN)
-                && let Some(bytes) = next.bytes.get(p..p + LONG_RUN)
-            {
-                let groups = bytes.as_chunks::<8>().0;
-                let here = shift.wrapping_add(from);
-                put_literals(to, here, &groups[0]);
-                if count > 8 {
-                    let more = if count > 32 { &groups[1..] } else { &groups[1..4] };
-                    // That keeps this one loop on ARM.
-                    let more = if cfg!(target_arch = "aarch64") { black_box(more) } else { more };
-                    for (k, group) in more.iter().enumerate() {
-                        no_unrolling();
-                        put_literals(to, here.wrapping_add(8 + 8 * k), group);
-                    }
-                }
-                shift = shift.wrapping_add(count);
-                break;
-            }
-            // These can have any number of tokens, so the view moves on behind them.
-            at = at.wrapping_add(shift).wrapping_add(from);
-            let long = count >= LONG as usize;
-            at = if long {
-                long_match(list, at - 1, p as u32 - next.start[i % BATCH])
-            } else {
-                maker.literals(list, at, maker.matches.base + p, count)
-            };
-            (to, shift) = (view(list, at), 0usize.wrapping_sub(from));
-            if !long {
-                break;
-            }
+        // The others can have any number of tokens, so the view moves on behind them.
+        at += here;
+        if count >= LONG as usize {
+            at = long_match(list, at - 1, p as u32 - next.start[i]);
             count -= LONG as usize;
         }
+        at = maker.literals(list, at, maker.matches.base + p, count);
+        (to, here) = (view(list, at), 0);
     }
-    at.wrapping_add(shift).wrapping_add(from)
+    at + here
 }
 
 /// Puts the tokens of a match with more than 34 bytes into the list, two for up to 258 bytes, instead of the one that is there.

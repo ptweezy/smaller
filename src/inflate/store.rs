@@ -48,16 +48,16 @@ fn match_record(literals: u32, text: u32, len: u32, offset: u32, bits: u32) -> R
 #[cold]
 #[inline(never)]
 fn finish(t: &Tables, b: u64) -> Record {
-    let Ok(s) = t.step(b) else { return plain_record(UNKNOWN, 0, 1) };
-    let (bits, literals) = (s.bits, s.num_literals as u32);
-    let text = u16::from_le_bytes(s.literals) as u32 & ((1 << (8 * literals)) - 1);
-    if s.end {
-        plain_record(END_OF_BLOCK, 0, bits)
-    } else if s.len == 0 {
+    let s = t.step(b);
+    if s.len == 0 {
         // No short code starts like a long one, so with this rest, there isn't another literal in the record.
-        plain_record(literals << 6 | NO_OFFSET | text << 16 | bits << 9, b as u32, bits)
+        plain_record(s.entry, b as u32, s.bits)
+    } else if s.offset == 0 {
+        plain_record(UNKNOWN, 0, 1)
     } else {
-        match_record(literals, text, (s.len - MIN_MATCH) as u32, s.offset as u32, bits)
+        // There is no second literal in front of a match.
+        let text = s.entry >> 16 & 0xff;
+        match_record(s.num_literals as u32, text, (s.len - MIN_MATCH) as u32, s.offset as u32, s.bits)
     }
 }
 

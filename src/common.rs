@@ -52,6 +52,12 @@ pub(crate) fn no_unrolling() {
     core::hint::black_box(());
 }
 
+/// All bits if this is true. That's for places where an `if` would become a branch that CPUs can't predict.
+#[inline(always)]
+pub(crate) fn mask(b: bool) -> u32 {
+    (b as u32).wrapping_neg()
+}
+
 pub(crate) const BLOCK_STORED: u32 = 0;
 pub(crate) const BLOCK_STATIC: u32 = 1;
 pub(crate) const BLOCK_DYNAMIC: u32 = 2;

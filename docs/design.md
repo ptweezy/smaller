@@ -14,8 +14,8 @@ zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing li
 | Compression, 256 bytes and 1 KB | #501 -1 for speed, libdeflate -12 for size | At 256 bytes, level 1 is as fast as #501 -1 on Alder Lake and 1.3× as fast on the M4, at the same size. At 1 KB it is slower (0.57× and 0.75×), with 4% less output. From level 3 on, the output is smaller than that of libdeflate -12, at 7 to 11 times its speed | 1.5× at level 1 |
 | Levels 1 to 3 | #501 -1, ISA-L -3, libdeflate -2 | Level 1 is 1.2× and 1.4× as fast as #501 -1, with 1% less output. Levels 2 and 3 are 3.4× to 3.9× as fast as the best other one | 1.5× at level 1 |
 | Levels 4 to 8 | libdeflate -7 to -10 | 3.6× to 14× | the same with less code |
-| High levels | libdeflate -10 to -12 | planned: above a ratio of 2.88, other libraries make smaller output | 2× |
-| Smallest output | ECT -9, 0.6 to 0.9 MB/s | planned | smaller than ECT's, several times as fast |
+| High levels | libdeflate -10 to -12 | planned: level 9 makes smaller output than these, but is slower | 2× |
+| Smallest output | ECT -9, 0.6 to 0.9 MB/s | level 9: a ratio of 2.942 beside 2.943, several times as fast | smaller than ECT's with every file |
 | CRC-32, 1 MB | libdeflate and ISA-L, crc-fast on the M4 | a tie on x86, 1.1× on the M4 | 1.5× on Zen 5 |
 | Adler-32, 1 MB | libdeflate, dougallj's zlib on the M4 | 1.3× and 1.4× | the same, and more than a tie on Zen 5 |
 
@@ -28,7 +28,7 @@ In short: decoding and the levels from 2 to 8 win clearly on these machines. Not
 - CPUs without AVX2 or NEON, where the lead is smaller,
 - and the size of the library itself (see [The library](#the-library)).
 
-**All levels, whole files** (MB/s, all in one run, sorted by how small the output is):
+**Levels 1 to 8, whole files** (MB/s, all in one run, sorted by how small the output is):
 
 | | Ratio | Zen 5 | Alder Lake | M4 |
 |---|---:|---:|---:|---:|
@@ -143,7 +143,9 @@ Lanes start at guessed bit positions in one block. A DEFLATE decoder that starts
 
 ### 2. Small inputs
 
-Inputs of up to 1 to 4 KB, depending on the level, have a match finder of their own, on all CPUs and without AVX-512. There, everything that has to be done once per input costs as much as the data itself, and branches are hardly ever predicted. So nothing is cleared that isn't used, and the finder works in stages, with a dynamic program over all matches. Blocks with only a few literals and matches are written with static codes right from the list of matches, without counting symbols first.
+Inputs of up to 512 bytes to 4 KB, depending on the level, have a match finder of their own, on all CPUs and without AVX-512. There, everything that has to be done once per input costs as much as the data itself, and branches are hardly ever predicted. So nothing is cleared that isn't used, and the finder works in stages, with a dynamic program over all matches. Blocks with only a few literals and matches are written with static codes right from the list of matches, without counting symbols first.
+
+**Codes** have to be made for every other block, and that is most of the work in a small one. Symbols next to each other that occur about as often form a run and get the same length. So there are fewer lengths to find, and fewer to write into the header. Each run starts with the length that fits its share of the block, rounded so that there is always enough space, and what is left of the space goes to the runs that gain the most from a shorter codeword. Eight lists, one for each fraction of a bit, do that without sorting, and hardly any branch depends on the data. Then the table for writing gets its entries, eight at a time, only for symbols that are in use.
 
 | Ratio: MB/s on Alder Lake, M4 | 64 bytes | 256 bytes | 1 KB | 4 KB |
 |---|---|---|---|---|
@@ -170,9 +172,9 @@ The same passes run with NEON, with small differences: 11 and 20 bytes are compa
 
 Files that consist of long matches have [another finder](#5-long-matches-one-finder-for-all-levels). About half of the time goes into the block encoder, and two thirds for data with few matches.
 
-### 4. Middle levels: one candidate for each position, and the cheapest way through all of them
+### 4. Middle levels and level 9: the cheapest way through all matches
 
-Hash chains and binary trees jump around in memory, and the CPU guesses wrong at many of the steps. These levels use neither. They have the same structure as the fast ones, a chunk of 8 KB goes through one stage after the other, but no position is left out:
+**Levels 4 to 8** know one candidate for each position. Hash chains and binary trees jump around in memory, and the CPU guesses wrong at many of the steps. These levels use neither. They have the same structure as the fast ones, a chunk of 8 KB goes through one stage after the other, but no position is left out:
 
 1. **Look up** every position in a table that knows where the same 3 bytes were last, then in one for 5 bytes, and so on. Each length is a round. Only 8 bytes in both directions are compared, and the position keeps the longest of its matches.
 2. **Long matches** are mostly found at many positions next to each other. Their ends are looked up once for all of them.
@@ -184,6 +186,17 @@ One candidate for each position is enough, because a match can also end earlier,
 Tables of numbers look like texts at first, because most of their bytes are the same few. But they consist of matches of 3 bytes, and once these are found, the literals that are left are expensive. So at the start, and wherever the block encoder finds that the data has changed, there is one more look-up for the next 16 KB, for strings of 3 bytes. In such tables, it is worth up to 40% of the output in pieces of 4 KB, and 5 to 14% in whole files. In other data, it hardly ever happens.
 
 CPUs without AVX2 or NEON go through the same stages with ordinary instructions, one position after the other. A position's best way to the end is one 64-bit number: its cost on top, then where its match comes from, then how long that is. So the better way is the smaller number, and one byte more at the start of a match is an addition. The choice still has to wait for the position behind it, so it goes through two parts of the text at once.
+
+**Level 9** only has to be small. It works on up to 1 MB at a time:
+
+1. **Every match that could be useful.** There is a binary tree for each hash of 3 bytes. On the way down to where a position belongs, it meets the nearest match of every length. That is done once.
+2. **The cheapest way**, from back to front, if every symbol has a certain price. This time, all lengths up to the longest one are tried for each position. That is done 8 times. The prices are those of the symbols on the way before, which soon fit each other.
+3. **Blocks** are made from pieces of 512 bytes, by joining neighbours as long as that makes the output smaller. Each block has prices of its own. The ends of blocks are found on the way, too: near the end of a block, a position has two costs, one for each side, and the next pass looks a quarter of a block farther in both directions.
+4. **Codes that take less space.** What a code itself takes is a price, too. For each block of the last passes, a dynamic program finds lengths of codewords that make the header smaller by more than they make the data larger.
+
+Where prices start makes a difference. If some lengths are cheaper than their neighbours, then most matches can be cut so that they have one of these, and fewer lengths need codewords. This saves 0.3% in English text. And where a block would be smaller with literals only, it starts again from there, because otherwise matches would stay common in random digits, for example, just because literals are dear.
+
+The ratio is 2.942. Among other libraries, the smallest outputs are 2.943 (ECT, level 9) and 2.940 (Zopfli).
 
 ### 5. Long matches: one finder for all levels
 
@@ -219,8 +232,8 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 
 ## What is planned
 
-- **Smaller output than any other library.** Two more levels are to come. One goes beyond a ratio of 2.93, where libdeflate's levels 10 to 12 are, at twice their speed. It has more rounds of look-ups with longer matches, and several passes, in which the prices of the first one are used by the next. Matches of 11 different lengths up to 32 bytes are expected to give a ratio of 2.912 after one pass, and 25 lengths up to 258 bytes 2.937 after six. The other one only has to be small: smaller than Zopfli (2.940) and ECT (2.943), with binary trees that find the nearest match of every length.
-- **Decompression in pieces**, with one decoder for everything: it stops in front of what it can't complete, and goes on from there later. Among other libraries, ISA-L is the fastest at this on x86 (1239 MB/s on Zen 5 in pieces of 4 KB), and zlib-ng on the M4 (866 MB/s).
+- **A level between 8 and 9**, beyond a ratio of 2.93, where libdeflate's levels 10 to 12 are, at twice their speed. It has more rounds of look-ups with longer matches, and several passes, in which the prices of the first one are used by the next. Matches of 11 different lengths up to 32 bytes are expected to give a ratio of 2.912 after one pass, and 25 lengths up to 258 bytes 2.937 after six.
+- **Smaller output than any other library with every file**, at the highest level.
 - **Less code**, so that the library stays below its limit with everything in it (see [The library](#the-library)).
 - **Tiny inputs without leaving the registers.** Up to 64 bytes fit in one to four of them, depending on the CPU. A way that compares the block with all its shifted copies at once needs no hash table at all, and then writes static codes. It is expected to be 2.7 times as fast as #501 on Alder Lake, 3.0 times on the M4, and 5 times with AVX-512.
 - **CRC-32: add instead of multiply.** The 64th power of the multiple with five terms is a multiple, too, and there all distances are whole blocks of 64 bytes. Folding with it needs no shifts at all, only loads and XORs. Beside the usual multiplications, it uses both parts of the CPU at once. For inputs of 128 KB and more, 126 GB/s are expected on Zen 5, 1.5 times what the multiplier alone can do.
@@ -234,9 +247,9 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 - **Language**: Rust, without dependencies and without its standard library. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. A thin layer (`capi/`) makes a C library out of it.
 - **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part has a good version in plain code for all of them, including 32-bit and big-endian ones, and versions for the instructions that most CPUs have (AVX2, NEON). The best one is chosen at run time.
-- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. Ubuntu 26.04 has two sets of packages for x86-64. In the one for newer CPUs, libdeflate has 73 KB of code and read-only data and zlib 96 KB, and in the usual one 79 KB and 94 KB. On 64-bit ARM, it's 61 KB and 88 KB. libdeflate's own default build has 78 to 80 KB and 62 to 64 KB, depending on the compiler, and ISA-L's DEFLATE part alone has about 200 KB. So the limit for all levels together is 72 KB on x86-64 and 60 KB on 64-bit ARM. That isn't less than every build of those libraries: if a compiler makes everything as small as possible (`-Os`), libdeflate has 63 KB and zlib 58 KB on x86-64, and the older libdeflate in Ubuntu 24.04 has 62 KB. zmash has 76 KB and 58 KB. Decompression in pieces and the highest levels are still to come, so all parts are being made smaller. The compiler gets settings that keep it from making copies of loops and larger functions (`.cargo/config.toml`). Without them, the library would have 88 KB and 69 KB, and nothing would be faster by more than a few percent.
-- **API**: compression and decompression in one go, like libdeflate, and [compression in pieces](#compression-in-pieces).
-- **Levels**: 0 stored, 1 to 3 the pipeline (section 3), and 4 to 8 the cheapest way through one candidate for each position (section 4). Data with long matches has the same finder at all of them (section 5). Levels 4 to 8 make the same output with AVX2 and with NEON. At the others, the output depends on the CPU, because each CPU gets the method that suits it best.
+- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. Ubuntu 26.04 has two sets of packages for x86-64. In the one for newer CPUs, libdeflate has 73 KB of code and read-only data and zlib 96 KB, and in the usual one 79 KB and 94 KB. On 64-bit ARM, it's 61 KB and 88 KB. libdeflate's own default build has 78 to 80 KB and 62 to 64 KB, depending on the compiler, and ISA-L's DEFLATE part alone has about 200 KB. So the limit for all levels together is 72 KB on x86-64 and 60 KB on 64-bit ARM. That isn't less than every build of those libraries: if a compiler makes everything as small as possible (`-Os`), libdeflate has 63 KB and zlib 58 KB on x86-64, and the older libdeflate in Ubuntu 24.04 has 62 KB. zmash has 89 KB and 67 KB. That is more than libdeflate has, so all parts are being made smaller. The compiler gets settings that keep it from making copies of loops and larger functions (`.cargo/config.toml`). Without them, the library would be 11 to 12 KB larger, and nothing would be faster by more than a few percent.
+- **API**: compression and decompression in one go, like libdeflate, and both in pieces ([compression](#compression-in-pieces), [decompression](#decompression-in-pieces)).
+- **Levels**: 0 stored, 1 to 3 the pipeline (section 3), 4 to 8 the cheapest way through one candidate for each position, and 9 the smallest output (section 4). At levels 1 to 8, data with long matches has the same finder (section 5). Levels 4 to 8 make the same output with AVX2 and with NEON, and level 9 on every CPU. At the others, the output depends on the CPU, because each CPU gets the method that suits it best.
 - **Safety**: the decoder never reads or writes outside its buffers, for any input. Compression output never exceeds a bound known in advance.
 
 ## Compression in pieces
@@ -252,6 +265,29 @@ There is only one encoder here, too. A match finder gets a segment: a slice, and
 **Short messages** with a flush after each are common, and there, what has to be done once per segment takes more time than the data. So a block with only a few literals and matches gets the static codes without a look at others, which are hardly ever smaller there. No table is cleared and no window is copied for a segment, and the history only moves when there is twice as much as needed. The match finder for small inputs has the smallest fixed costs. For messages of up to 256 bytes, it takes 4 to 14 times fewer instructions than the middle levels, and its output is about as small. Compared to the fast levels, messages get 6 to 21% smaller, with 1.2 to 2 times as many instructions. So it takes over a stream when five segments in a row have at most 256 new bytes, or when the stream begins with such a segment, and it keeps the stream until a segment has more than 4 KB. The finder that takes over first has to go through the end of the history, up to 32 KB. So each time that the other one gets the stream back, twice as many short segments are needed for the next change. With a single limit for both, messages of 20 to 2000 bytes would take 1.7 times as many instructions at the middle levels as without all this. With these rules, they take less than half as many.
 
 **Memory** comes when it is first needed, all of it as zeros, and what nobody writes to takes no room in the system. A stream of up to 14 KB waits in 16 KB, any other one in 162 KB, of which one with flushes hardly ever uses more than 98. If the caller always has enough room for the output, there is no buffer for it. The tables of the static codes, 32 KB, serve all contexts. They come with the first one that needs them, and stay until the program ends. The match finder for small inputs has 0.1 MB, those of the fast levels up to 0.5 MB, and that of the middle levels 0.9 MB. The one for long matches has 0.2 MB, which only data like that needs. The block encoder needs 94 KB, and a list of tokens with 17 KB and 4 bytes for each byte of the largest segment so far, but not more than 272 KB. Blocks that get the static codes right away only need the list. So with short messages, a stream takes 140 to 390 KB. With large pieces, it's 1.1 MB at levels 1 to 3, and 1.6 MB from level 4 on.
+
+## Decompression in pieces
+
+There is only one decoder. It can stop in front of a header, a symbol or the checksum, and inside of a stored block, and go on from there later. What it has to remember then is the place, the tables of the block, and the few bytes of input that it couldn't use yet. Decompression in one go is the same with everything in view, so that the end of the input is an error and no reason to wait.
+
+**Output** goes into a window. It has the 32 KB that matches can go back to, and room for 64 KB more behind them, so no match is ever cut, and the loops don't notice where the caller's pieces end. When the room is used up, the last 32 KB move to the front. The caller gets a copy of what is new, or reads it right there. For the single loop, more room than that gains next to nothing (measured, MB/s, with input and output in pieces of the same size):
+
+| Room behind the 32 KB | 16 KB | 32 KB | 48 KB | 64 KB | 128 KB |
+|---|---:|---:|---:|---:|---:|
+| Neoverse N2, pieces of 4 KB | 899 | 921 | 924 | 928 | 929 |
+| Neoverse N2, pieces of 64 KB | 926 | 950 | 952 | 952 | 954 |
+| Xeon Platinum 8573C, pieces of 4 KB | 803 | 816 | 825 | 823 | 827 |
+| Xeon Platinum 8573C, pieces of 64 KB | 825 | 836 | 841 | 839 | 846 |
+| Alder Lake, pieces of 4 KB | | 907 | | 917 | 922 |
+| Alder Lake, pieces of 64 KB | | 963 | | 971 | 977 |
+
+If a buffer of the caller's has much more room than the 32 KB, the decoder writes the rest straight into it. It also does that at the start of a stream, because a stream that ends there doesn't need any window. Many programs use a new decompressor for every small stream, so the first window has only 3 KB, and the large one comes when that is full.
+
+**Input.** Whoever sends messages waits for the answer, so everything that a piece allows comes out right away. The fast loops load 8 bytes or more at a time and would have to stop well before the end of a piece. So its last bytes are copied, with zeros behind them, and the loops go on into those. As soon as they are past the end, they take back the last round, and the literals in it that are still there as a whole are decoded one by one. What is left, at most a part of a symbol or of a header, waits for the next piece. Only as much of that as it takes to complete it is copied behind it, and everything else is decoded where it is.
+
+**Tables.** Entries with two symbols pay off from about 1 KB of input on. With small pieces, nobody knows how much of a block is still to come, so the size of the last block says which tables to build. If a block turns out to be larger, it gets the other ones when the next piece comes.
+
+**Lanes.** Each time the decoder starts or goes on with a large block, one function decides whether it does so in lanes (`Parallel::block`). They need at least 1.5 KB of input in front of them (6 KB on 64-bit ARM servers, where the single loop is better), room for 1 KB of output, and a stream that looks long enough to pay for their memory. In small pieces, the single loop does everything, and in larger ones, the lanes do more and more: on the M4, pieces of 1 KB are decoded at 1.3 GB/s, 4 KB at 2.2, 64 KB at 2.6 and 1 MB at 3.3, like a whole stream. What the lanes have learned about the stream is part of its state. A round only takes as much input as there probably is room for. If its output doesn't fit after all, the rest of its records is dropped, and the next round starts there. So no records have to wait between two calls. As soon as a stream uses the lanes, which have a lot of memory for themselves, its window gets 128 KB of room instead of 64: the rounds are longer then, and pieces of 16 KB and more take 3 to 7% less time.
 
 ## Tests and results
 

@@ -57,6 +57,7 @@ fn in_groups(table: &Table, part: &Part, out: &mut BitWriter) {
     let not_extra = core::hint::black_box(!0 >> 16);
     let mut words = &part.0[HEAD - BEFORE..];
     loop {
+        let mut left = None;
         if let Some(mut tail) = out.tail() {
             while let Some(group) = words.first_chunk::<{ BEFORE + TRIPLE }>() {
                 let tokens: &[_; TRIPLE] = group.last_chunk().unwrap();
@@ -69,18 +70,27 @@ fn in_groups(table: &Table, part: &Part, out: &mut BitWriter) {
                 } else {
                     tokens.map(|token| whole_entry(table, token))
                 });
-                if unlikely(!Tail::fits(all.1)) || !tail.append(all) {
+                if unlikely(!Tail::fits(all.1)) {
                     break;
                 }
                 words = &words[TRIPLE..];
+                if !tail.append(all) {
+                    left = Some(all);
+                    break;
+                }
             }
             let state = tail.state();
             out.set(state);
         }
-        // One token if three have too many bits, and where the output begins and at the end
-        let Some(&[.., token]) = words.first_chunk::<{ BEFORE + 1 }>() else { break };
-        out.append(whole_entry(table, token));
-        words = &words[1..];
+        // Three tokens where the output begins or ends, and one if three have too many bits, or at the end
+        out.append(if let Some((word, bits)) = left {
+            word & !63 | bits & 63
+        } else if let Some(&[.., token]) = words.first_chunk::<{ BEFORE + 1 }>() {
+            words = &words[1..];
+            whole_entry(table, token)
+        } else {
+            break;
+        });
     }
     write_literals(table, part.1, out);
 }

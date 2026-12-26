@@ -1,13 +1,28 @@
 use super::super::ALONE;
 use super::super::bits::BitWriter;
 use super::super::block::Memory;
-use super::super::tests::{Random, check};
+use super::super::tests::{Random, check, old_positions};
 use super::*;
+use crate::mem::{Junk, spoil};
 use crate::{Compressor, Flush, Format, Status, StreamCompressor, compress_bound};
 use std::format;
 use std::vec::Vec;
 
 const LEVELS: core::ops::RangeInclusive<u32> = ALONE + 1..=ALONE + 3;
+
+impl FastArm {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastArm { table, used, work, space } = self;
+        let Work { slots, hits, rows, chosen } = work;
+        spoil(slots, junk);
+        spoil(hits, junk);
+        spoil(rows, junk);
+        spoil(chosen, junk);
+        space.spoil(junk);
+        old_positions(table, used, POSITION_BITS, ROUND, junk);
+    }
+}
 
 struct All(Vec<Compressor>);
 
@@ -163,12 +178,17 @@ fn like_plain() {
         fast.table.fill(0);
         slow.table.fill(0);
         let mut output = std::vec![0; compress_bound(Format::Raw, input.len())];
+        let mut r = Random(seed);
         let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
-            let what = format!("seed {seed}, batch at {} of {}", b.base + b.from, input.len());
+            // Some batches are done like tables of numbers, whatever they are.
+            let table = b.table || r.below(4) == 0;
+            let (b, step) = (&Batch { table, ..*b }, if table { 1 } else { step });
+            let what =
+                format!("seed {seed}, batch at {} of {}, step {step}, table {table}", b.base + b.from, input.len());
             let to = b.limit.min(b.from + BATCH);
             let base = (WINDOW_SIZE + b.base) as u32;
             let count = find(step, b, base, to, &mut fast.table, &mut fast.work);
-            let all = plain::find(step, b.window, base, b.from, to, &mut slow.table, &mut slow.work.hits);
+            let all = plain::find(step, b, base, to, &mut slow.table, &mut slow.work.hits);
             assert_eq!(count, all, "{what}");
             assert!(fast.table == slow.table, "{what}");
             assert_eq!(fast.work.hits.here[..count], slow.work.hits.here[..count], "{what}");
@@ -204,7 +224,7 @@ fn like_plain() {
         };
         let mut out = BitWriter::new(&mut output);
         let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        batches::compress(&mut stream, &mut space, &mut passes).unwrap();
+        batches::compress(step == 1, &mut stream, &mut space, &mut passes).unwrap();
         let n = stream.out.bits().bytes();
         check(&output[..n], &input, &format!("seed {seed}"));
     }

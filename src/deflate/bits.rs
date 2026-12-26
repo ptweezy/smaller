@@ -130,19 +130,15 @@ impl<'a> BitWriter<'a> {
     pub(crate) fn append(&mut self, entry: u64) {
         self.last = self.last.wrapping_shr(entry as u32) | entry & !63;
         self.size += entry & 63;
-        let end = self.size.div_ceil(8) as usize;
-        // The last 8 bytes
-        let mut bits = self.last.wrapping_shr(self.size.wrapping_neg() as u32 % 8);
-        let Some(out) = self.out.get_mut(..end) else { return };
-        if let Some(to) = out.last_chunk_mut() {
-            *to = bits.to_le_bytes();
-            return;
-        }
-        // At the start of the output, there are fewer.
-        for to in out.iter_mut().rev() {
-            no_unrolling();
-            *to = (bits >> 56) as u8;
-            bits <<= 8;
+        // The last 8 bytes, or the first ones while there aren't so many
+        let start = self.size.div_ceil(8).saturating_sub(8);
+        let bits = self.last.wrapping_shr((start * 8).wrapping_sub(self.size) as u32).to_le_bytes();
+        let Some(out) = self.out.get_mut(start as usize..) else { return };
+        if let Some(to) = out.first_chunk_mut() {
+            *to = bits;
+        } else if start == 0 {
+            // There is only room for fewer.
+            out.copy_from_slice(&bits[..out.len()]);
         }
     }
 

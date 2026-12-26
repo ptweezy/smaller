@@ -12,8 +12,6 @@ use core::ops::AddAssign;
 const TABLES: usize = 3;
 /// All tables have to be cleared and added up, which isn't worth it for fewer words and literals than this.
 const MANY: usize = 2048;
-/// The entries that a token can have, except for some symbols without a meaning
-const USED: usize = MATCHES + ROWS * COLUMNS;
 /// Prices come from the symbols of about so many bytes.
 const MEMORY: usize = 1 << 16;
 
@@ -38,6 +36,11 @@ zeroable! {
 }
 
 impl Counter {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.as_flattened().iter().all(|&n| n == 0)
+    }
+
     /// Counts all symbols of a piece, of which so many are `literals` that aren't tokens. Returns a bit for each row of matches in
     /// the table that is needed.
     pub(crate) fn count(&mut self, words: &[[u8; 4]], input: &[u8], literals: usize, symbols: &mut Counts) -> u32 {
@@ -75,19 +78,22 @@ impl Counter {
 /// Adds the counts of one table to those of the symbols, and clears it. Returns a bit for each row of matches that it has.
 #[inline(never)]
 fn collect(entries: &mut [Count; ENTRIES], symbols: &mut Counts) -> u32 {
-    add_all(&mut symbols[..SYMBOLS], entries);
+    let (of_symbols, of_matches) = entries.split_at_mut(MATCHES);
+    add_all(&mut symbols[..SYMBOLS], of_symbols);
+    of_symbols.fill(0);
     let (mut columns, mut rows) = ([0; COLUMNS], 0);
-    for (len, row) in entries[MATCHES..].as_chunks::<COLUMNS>().0.iter().enumerate().take(ROWS) {
+    for (len, row) in of_matches.as_chunks_mut::<COLUMNS>().0.iter_mut().enumerate().take(ROWS) {
         let mut sum: Count = 0;
         for i in 0..COLUMNS {
             columns[i] += row[i];
             sum += row[i];
         }
+        // Filling all rows at once takes longer on some CPUs.
+        *row = [0; COLUMNS];
         rows |= ((sum != 0) as u32) << len;
         symbols[LENGTHS + LENGTH_SLOT[len] as usize] += sum as u32;
     }
     add_all(&mut symbols[OFFSETS..], &columns);
-    entries[..USED].fill(0);
     rows
 }
 
@@ -97,8 +103,15 @@ pub(crate) fn extra_size(counts: &Counts) -> u64 {
     bits(&counts[LENGTHS + 8..], &EXTRA[8..])
 }
 
-/// The size of all codewords in a static block, for as many symbols
-pub(crate) fn static_size(counts: &Counts, litlens: u32, offsets: u32) -> u64 {
+/// How many symbols there are of each of the two codes
+#[inline(never)]
+pub(crate) fn sums(counts: &Counts) -> [u32; 2] {
+    [&counts[..OFFSETS], &counts[OFFSETS..SYMBOLS]].map(sum)
+}
+
+/// The size of all codewords in a static block
+pub(crate) fn static_size(counts: &Counts) -> u64 {
+    let [litlens, offsets] = sums(counts);
     // Static codewords of literals and lengths have 8 bits, except for those of 9 and 7. The others have 5.
     let [longer, shorter] = [144..256, 256..280].map(|symbols| sum(&counts[symbols]) as u64);
     8 * litlens as u64 + longer - shorter + 5 * offsets as u64
@@ -133,7 +146,7 @@ pub(crate) fn add_all<S: Copy + AddAssign, T: Copy + Into<S>>(to: &mut [S], coun
 /// The highest bits of a float are its logarithm, with straight lines between the powers of two. Those lines are short here,
 /// because the float is the fourth power of the number.
 #[inline(always)]
-fn log(x: u32) -> u32 {
+pub(crate) fn log(x: u32) -> u32 {
     if VECTORS { log_float(x) } else { log_int(x) }
 }
 #[inline(always)]

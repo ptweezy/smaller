@@ -17,8 +17,11 @@ pub struct Verdict {
     pub result: Result<Decompressed, DecompressError>,
     /// Another error that is as true as the first one
     pub or: Option<DecompressError>,
-    /// Everything that comes out in front of the end or the first error
+    /// Everything that comes out in front of the end or the first error. If that is the end of the input in a stored block,
+    /// what is there of the block counts, too, even if there is no room for it.
     pub output: Vec<u8>,
+    /// Only the error is known, and not the output in front of it.
+    pub only_error: bool,
     /// The number of input bits behind that
     pub left: u64,
 }
@@ -26,12 +29,15 @@ pub struct Verdict {
 pub fn decompress(format: Format, input: &[u8], room: usize) -> Verdict {
     let mut d = Decoder { input, pos: 0, room, output: Vec::new() };
     let result = d.wrapped(format);
-    let mut or = None;
-    if result == Err(NoSpace) {
-        let mut d = Decoder { input, pos: 0, room: room + (1 << 20), output: Vec::new() };
-        or = d.wrapped(format).err().filter(|&e| e != NoSpace);
-    }
-    Verdict { result, or, left: d.end().saturating_sub(d.pos), output: d.output }
+    let or = match result {
+        Err(NoSpace) => {
+            let mut d = Decoder { input, pos: 0, room: room + (1 << 20), output: Vec::new() };
+            d.wrapped(format).err().filter(|&e| e != NoSpace)
+        }
+        Err(Truncated) if d.output.len() > room => Some(NoSpace), // in a stored block
+        _ => None,
+    };
+    Verdict { result, or, left: d.end().saturating_sub(d.pos), output: d.output, only_error: false }
 }
 
 /// The tables in RFC 1951, section 3.2.5: the first length or offset, and the number of extra bits
@@ -202,7 +208,11 @@ impl Decoder<'_> {
         if head[0] != !head[2] || head[1] != !head[3] {
             return Err(BadData);
         }
-        let data = self.input.get(at + 4..at + 4 + len).ok_or(Truncated)?;
+        let there = &self.input[at + 4..];
+        let Some(data) = there.get(..len) else {
+            self.output.extend_from_slice(there);
+            return Err(Truncated);
+        };
         if self.output.len() + len > self.room {
             return Err(NoSpace);
         }

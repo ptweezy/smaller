@@ -15,6 +15,7 @@ publish = false
 [features]
 default = ["std"]
 # Finds the features of ARM CPUs at run time. Without it, or the next one, only those that the target always has are used.
+# It also has what works with the traits of std::io.
 std = []
 # Does the same without Rust's standard library, with functions of the operating system's C library. The C interface uses this.
 libc = []

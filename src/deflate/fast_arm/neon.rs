@@ -1,9 +1,9 @@
 //! The passes with NEON. See [`plain`](super::plain) for what they do.
+use super::super::table::Constants;
 use super::*;
 use crate::mem::*;
 use core::arch::aarch64::*;
 use core::hint::{black_box, cold_path};
-use core::ops::Range;
 
 /// `N` numbers from a place in a list. The place has to be below the largest power of two that fits in the list, so
 /// taking only the bits below it changes nothing, and nothing has to be checked.
@@ -51,22 +51,24 @@ fn pack(v: uint16x8_t, order: uint8x16_t) -> uint16x8_t {
 simd_fn! { Neon = "neon";
 pub(super) fn find(
     step: usize,
-    w: &Window,
+    b: &Batch,
     base: u32,
-    places: Range<usize>,
+    to: usize,
     table: &mut Table,
     work: &mut Work,
 ) -> usize {
-    let Work { hits, order, slots: all, .. } = work;
+    let orders = &b.constants.orders;
+    let Work { hits, slots: all, .. } = work;
     // Each round goes through 8 slots at once. What it does with them has five parts, each of them for another round than the next
     // one, so that a CPU has something to do while it waits for a long chain of results. The last part comes first.
     let size = 8 * step;
-    let rounds = places.len().div_ceil(size);
+    let rounds = (to - b.from).div_ceil(size);
     let slots = vmulq_u16(load128_16(&[0u16, 1, 2, 3, 4, 5, 6, 7]), vdupq_n_u16(step as u16));
-    let start = vdupq_n_u32(base.wrapping_add(places.start as u32).wrapping_sub(size as u32));
+    let start = vdupq_n_u32(base.wrapping_add(b.from as u32).wrapping_sub(size as u32));
     let (mut p, mut q) = (vaddw_u16(start, vget_low_u16(slots)), vaddw_high_u16(start, slots));
     // The first place of each slot, less `BACK`, for the part that needs it
-    let mut here = vaddq_u16(slots, vdupq_n_u16(places.start.wrapping_sub(BACK + (2 * DELAY + 2) * size) as u16));
+    let back = BACK + b.table as usize + (2 * DELAY + 2) * size;
+    let mut here = vaddq_u16(slots, vdupq_n_u16(b.from.wrapping_sub(back) as u16));
 
     // Where the 4 bytes are that begin at the first position of each slot, and the last two of them, for each position
     let slot = vdupq_n_u8(step as u8);
@@ -75,6 +77,8 @@ pub(super) fn find(
         load128(&[0u8, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]),
         slot,
     );
+    // If it's for strings of 3 bytes, the fourth one becomes 0, as such a high number stands for no byte.
+    let four = vorrq_u8(four, vreinterpretq_u8_u32(vdupq_n_u32((b.table as u32) << 31)));
     let four = [four, vmlaq_u8(four, vdupq_n_u8(4), slot)];
     let first = vmlaq_u8(
         load128(&[2u8, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3]),
@@ -92,12 +96,12 @@ pub(super) fn find(
     // too large.
     const NONE: u32 = 0x8080_8080;
     *all = [Slots { hash: [NONE as u64 * ((1 << 32) + 1); 2], new: [[NONE; 4]; 2], old: [[NONE; 4]; 2] }; 2 * DELAY];
-    let (mut n, mut set, mut at) = (0, 0, places.start);
+    let (mut n, mut set, mut at) = (0, 0, b.from);
     let zero = vdupq_n_u8(0);
     let (mut before, mut distance, mut bytes) = (vreinterpretq_u16_u8(zero), vreinterpretq_u16_u8(zero), uint8x16x2_t(zero, zero));
     for round in 0..rounds + 2 * DELAY + 2 {
         // Puts the hits into the list.
-        let shuffle = load128(&order[set & 0xff]);
+        let shuffle = load128(&orders[set & 0xff]);
         store128_16(part_mut::<_, 8, _>(&mut hits.here, n), pack(here, shuffle));
         store128_16(part_mut::<_, 8, _>(&mut hits.there, n), pack(vsubq_u16(here, before), shuffle));
         n += set >> 8;
@@ -131,12 +135,12 @@ pub(super) fn find(
         let other = vreinterpretq_u32_s32(vsubw_high_s16(vreinterpretq_s32_u32(q), wide));
         store128_32(&mut slots.new[0], vsliq_n_u32::<SHIFT>(new, g));
         store128_32(&mut slots.new[1], vsliq_n_u32::<SHIFT>(other, h));
-        store128_16(&mut slots.hash, vuzp2q_u16(halves(g), halves(h)));
+        store128_16(&mut slots.hash, vandq_u16(vuzp2q_u16(halves(g), halves(h)), vdupq_n_u16((b.hash >> 16) as u16)));
         let more = vdupq_n_u32(size as u32);
         (p, q) = (vaddq_u32(p, more), vaddq_u32(q, more));
 
         // Each slot takes the position with the largest last two bytes. This is minus its distance from the slot's start.
-        let next: &[[u8; 16]; 2] = w_at(w, at);
+        let next: &[[u8; 16]; 2] = w_at(b.window, at);
         bytes = uint8x16x2_t(load128(&next[0]), load128(&next[1]));
         if step != 1 {
             let key = |places| vreinterpretq_u16_u8(vqtbl2q_u8(bytes, places));
@@ -345,14 +349,14 @@ pub(super) fn trace(n: usize, rows: &mut Rows) {
 
 simd_fn! { Neon = "neon";
 pub(super) fn collect(b: &Batch, to: usize, n: usize, work: &mut Work, found: &mut Found) {
-    let Work { hits, rows, chosen, order, ones, .. } = work;
+    let (Work { hits, rows, chosen, .. }, Constants { orders, ones, .. }) = (work, b.constants);
     let Chosen { here, there, reach, end, long } = chosen;
     // Copy what was chosen, 8 hits at a time.
     let mut m = 0;
     for lane in 0..LANES {
         for (k, taken) in rows.taken.iter().take(n / 8).enumerate() {
             let (from, set) = (lane * (n / 8) + k, taken[lane] as usize);
-            let shuffle = load128(&order[set]);
+            let shuffle = load128(&orders[set]);
             store128_16(part_mut::<_, 8, _>(here, m), pack(load128_16(eight(&hits.here, from)), shuffle));
             store128_16(part_mut::<_, 8, _>(there, m), pack(load128_16(eight(&hits.there, from)), shuffle));
             store128_16(part_mut::<_, 8, _>(reach, m), pack(load128_16(eight(&hits.reach, from)), shuffle));
@@ -370,7 +374,7 @@ pub(super) fn collect(b: &Batch, to: usize, n: usize, work: &mut Work, found: &m
         let to = vshrq_n_u16::<11>(load128_16(eight(reach, i)));
         store128_16(eight_mut(end, i), vaddq_u16(load128_16(eight(here, i)), to));
         let set = bits(vceqq_u16(to, vdupq_n_u16(31)));
-        store128_16(part_mut::<_, 8, _>(long, count), pack(numbers, load128(&order[set & 0xff])));
+        store128_16(part_mut::<_, 8, _>(long, count), pack(numbers, load128(&orders[set & 0xff])));
         count += set >> 8;
         numbers = vaddq_u16(numbers, vdupq_n_u16(8));
     }
@@ -422,7 +426,7 @@ pub(super) fn collect(b: &Batch, to: usize, n: usize, work: &mut Work, found: &m
         let from = vmaxq_u16(from, vextq_u16::<7>(most, ends));
         most = ends;
         let set = bits(vcgtq_u16(vqsubq_u16(to, from), vdupq_n_u16(2)));
-        let shuffle = load128(&order[set & 0xff]);
+        let shuffle = load128(&orders[set & 0xff]);
         widen(part_mut(&mut found.start, last + 1), pack(from, shuffle), 1);
         widen(part_mut(&mut found.end, last + 1), pack(to, shuffle), 1);
         widen(part_mut(&mut found.offset, last + 1), pack(distance, shuffle), 0);

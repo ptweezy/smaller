@@ -21,65 +21,121 @@ pub(super) const VECTORS: bool = cfg!(any(
     all(target_feature = "neon", not(target_arch = "arm"))
 ));
 
-/// A bit for each count that isn't 0
+/// For each 16 counts, there is one more behind them: a bit for each count that isn't 0, and one for each that differs from the next
+/// one by more than [`NEAR`]. That only has to be right if both are below 32768.
 #[inline(never)]
-pub(super) fn used(counts: &[u32; 32]) -> u32 {
+pub(super) fn masks(counts: &[u32], used: &mut [[u16; 2]], far: &mut [[u16; 2]]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    return used_sse2(Sse2::get(), counts);
+    return masks_sse2(Sse2::get(), counts, used, far);
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-    return used_neon(Neon::get(), counts);
+    return masks_neon(Neon::get(), counts, used, far);
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
         all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
     )))]
-    counts.iter().rev().fold(0, |mask: u32, &count| mask << 1 | (count != 0) as u32)
+    masks_in(counts, used, far, |counts| {
+        counts.array_windows().rev().fold([0; 2], |[used, far], &[count, next]| {
+            [used << 1 | (count != 0) as u16, far << 1 | (count.abs_diff(next) > NEAR as u32) as u16]
+        })
+    });
+}
+/// How far apart two counts of the same thing can easily be by chance
+pub(crate) const NEAR: u8 = 5;
+
+#[inline(always)]
+fn masks_in(counts: &[u32], used: &mut [[u16; 2]], far: &mut [[u16; 2]], masks: impl Fn(&[u32; 17]) -> [u16; 2]) {
+    let mut rest = counts;
+    for (used, far) in used.as_flattened_mut().iter_mut().zip(far.as_flattened_mut()) {
+        let Some(group) = rest.first_chunk() else { break };
+        [*used, *far] = masks(group);
+        rest = &rest[16..];
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 simd_fn! { Sse2 = "sse2";
-fn used_sse2(counts: &[u32; 32]) -> u32 {
-    let counts = counts.as_chunks::<4>().0;
-    let load = |i: usize| load128(&counts[i]);
-    let sixteen = |i: usize| {
-        let (a, b) = (_mm_packs_epi32(load(i), load(i + 1)), _mm_packs_epi32(load(i + 2), load(i + 3)));
-        _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(a, b), _mm_setzero_si128())) as u32
-    };
-    !(sixteen(0) | sixteen(4) << 16)
+fn masks_sse2(counts: &[u32], used: &mut [[u16; 2]], far: &mut [[u16; 2]]) {
+    masks_in(counts, used, far, |counts| {
+        let load = |i: usize| load128(counts[i..].first_chunk::<4>().unwrap());
+        let eight = |i: usize| _mm_packs_epi32(load(i), load(i + 4));
+        let others = |a, b| !_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(a, b), _mm_setzero_si128())) as u16;
+        let far = |a, b| {
+            let more = _mm_add_epi16(_mm_sub_epi16(a, b), _mm_set1_epi16(NEAR as i16));
+            _mm_subs_epu16(more, _mm_set1_epi16(2 * NEAR as i16))
+        };
+        let (a, b) = (eight(0), eight(8));
+        [others(a, b), others(far(a, eight(1)), far(b, eight(9)))]
+    });
 }}
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
-fn used_neon(counts: &[u32; 32]) -> u32 {
-    let counts = counts.as_chunks::<4>().0;
-    let load = |i: usize| load128_32(&counts[i]);
-    let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-    let sixteen = |i: usize| {
-        let a = vqmovn_high_u32(vqmovn_u32(load(i)), load(i + 1));
-        let b = vqmovn_high_u32(vqmovn_u32(load(i + 2)), load(i + 3));
-        let all = vqmovn_high_u16(vqmovn_u16(a), b);
-        vandq_u8(vtstq_u8(all, all), bits)
-    };
-    let all = vpaddq_u8(sixteen(0), sixteen(4));
-    let all = vpaddq_u8(all, all);
-    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vpaddq_u8(all, all)))
+fn masks_neon(counts: &[u32], used: &mut [[u16; 2]], far: &mut [[u16; 2]]) {
+    masks_in(counts, used, far, |counts| {
+        let load = |i: usize| load128_32(counts[i..].first_chunk::<4>().unwrap());
+        let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let eight = |i: usize| vqmovn_high_u32(vqmovn_u32(load(i)), load(i + 4));
+        let narrow = |a, b| vqmovn_high_u16(vqmovn_u16(a), b);
+        let (a, b) = (eight(0), eight(8));
+        let used = narrow(a, b);
+        let far = narrow(vabdq_u16(a, eight(1)), vabdq_u16(b, eight(9)));
+        let all = vpaddq_u8(vandq_u8(vtstq_u8(used, used), bits), vandq_u8(vcgtq_u8(far, vdupq_n_u8(NEAR)), bits));
+        let all = vpaddq_u8(all, all);
+        let all = vreinterpretq_u16_u8(vpaddq_u8(all, all));
+        [vgetq_lane_u16::<0>(all), vgetq_lane_u16::<1>(all)]
+    });
 }}
+
+/// So many literals become tokens at once.
+pub(super) const AT_ONCE: usize = 16;
 
 /// Makes a word out of each byte, which gets into its bits from 16 on.
 #[inline(always)]
-pub(super) fn spread(bytes: &[u8; 8], to: &mut [[u8; 4]; 8]) {
+pub(super) fn spread(bytes: &[u8; AT_ONCE], to: &mut [[u8; 4]; AT_ONCE]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    return spread_sse2(Sse2::get(), bytes, to);
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return spread_neon(Neon::get(), bytes, to);
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
-    for i in 0..8 {
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+    )))]
+    for i in 0..AT_ONCE {
         to[i] = ((bytes[i] as u32) << 16).to_le_bytes();
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+simd_fn! { Sse2 = "sse2";
+fn spread_sse2(bytes: &[u8; AT_ONCE], to: &mut [[u8; 4]; AT_ONCE]) {
+    let ([a, b, c, d], []) = to.as_flattened_mut().as_chunks_mut::<16>() else { unreachable!() };
+    let (bytes, zero) = (load128(bytes), _mm_setzero_si128());
+    let (low, high) = (_mm_unpacklo_epi8(bytes, zero), _mm_unpackhi_epi8(bytes, zero));
+    store128(a, _mm_unpacklo_epi16(zero, low));
+    store128(b, _mm_unpackhi_epi16(zero, low));
+    store128(c, _mm_unpacklo_epi16(zero, high));
+    store128(d, _mm_unpackhi_epi16(zero, high));
+}}
+
+/// The same as [`spread`], for functions that need these instructions anyway
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn spread_avx2(bytes: &[u8; AT_ONCE], to: &mut [[u8; 4]; AT_ONCE]) {
+    for (bytes, to) in bytes.as_chunks::<8>().0.iter().zip(to.as_flattened_mut().as_chunks_mut::<32>().0) {
+        let bytes = _mm_cvtsi64_si128(i64::from_le_bytes(*bytes));
+        store256(to, _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(bytes)));
     }
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";
-fn spread_neon(bytes: &[u8; 8], to: &mut [[u8; 4]; 8]) {
-    let ([low, high], []) = to.as_flattened_mut().as_chunks_mut::<16>() else { unreachable!() };
-    let (words, zero) = (vmovl_u8(vcreate_u8(u64::from_le_bytes(*bytes))), vdupq_n_u16(0));
-    store128_16(low, vzip1q_u16(zero, words));
-    store128_16(high, vzip2q_u16(zero, words));
+fn spread_neon(bytes: &[u8; AT_ONCE], to: &mut [[u8; 4]; AT_ONCE]) {
+    let ([a, b, c, d], []) = to.as_flattened_mut().as_chunks_mut::<16>() else { unreachable!() };
+    let (bytes, zero) = (load128(bytes), vdupq_n_u16(0));
+    let (low, high) = (vmovl_u8(vget_low_u8(bytes)), vmovl_high_u8(bytes));
+    store128_16(a, vzip1q_u16(zero, low));
+    store128_16(b, vzip2q_u16(zero, low));
+    store128_16(c, vzip1q_u16(zero, high));
+    store128_16(d, vzip2q_u16(zero, high));
 }}
