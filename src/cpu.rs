@@ -47,6 +47,12 @@ mod features {
 ))]
 pub(crate) use features::*;
 
+/// All of them
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const ALL: u32 = BMI2 | AVX2 | PCLMUL | VPCLMUL | AVX512 | VNNI;
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+const ALL: u32 = CRC32 | PMULL | SHA3 | DOTPROD;
+
 /// The features that the code may be compiled with anyway
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const ALWAYS: u32 = {
@@ -153,8 +159,7 @@ fn detect() -> u32 {
     not(any(feature = "std", miri))
 ))]
 fn detect() -> u32 {
-    const ALL: u32 = CRC32 | PMULL | SHA3 | DOTPROD;
-    if ALWAYS & ALL == ALL {
+    if ALWAYS == ALL {
         return ALL;
     }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd"))]
@@ -273,27 +278,27 @@ mod found {
     #[cfg(test)]
     std::thread_local!(static LIMIT: core::cell::Cell<u32> = const { core::cell::Cell::new(!0) });
 
+    /// Finds out what the CPU can do, and remembers it.
     #[cold]
     #[inline(never)]
-    fn detect_now() -> u32 {
-        let f = detect() | ALWAYS | READY;
-        FEATURES.store(f, Relaxed);
-        f
+    pub(crate) fn detect_now() -> u32 {
+        FEATURES.store(detect() | ALWAYS | READY, Relaxed);
+        known_features()
     }
 
     /// All features as a bit mask
     #[inline(always)]
     pub fn cpu_features() -> u32 {
-        let f = FEATURES.load(Relaxed);
-        let f = if f != 0 { f } else { detect_now() };
-        #[cfg(test)]
-        let f = f & LIMIT.get() | ALWAYS | READY;
-        f
+        let f = known_features();
+        if f != 0 { f } else { detect_now() }
     }
 
     /// The same, but 0 if nobody has asked for the features before
     #[inline(always)]
     pub(crate) fn known_features() -> u32 {
+        if ALWAYS == super::ALL {
+            return ALWAYS | READY;
+        }
         let f = FEATURES.load(Relaxed);
         #[cfg(test)]
         let f = if f != 0 { f & LIMIT.get() | ALWAYS | READY } else { 0 };
@@ -354,11 +359,15 @@ impl Features {
     pub(crate) fn now() -> Features {
         Features(cpu_features())
     }
-    /// The same, or nothing if nobody has asked for the features before
+    /// The same, but none of them if nobody has asked before
     #[inline(always)]
-    pub(crate) fn known() -> Option<Features> {
-        let f = known_features();
-        (f != 0).then_some(Features(f))
+    pub(crate) fn so_far() -> Features {
+        Features(known_features())
+    }
+    /// Whether somebody has asked before
+    #[inline(always)]
+    pub(crate) fn known(self) -> bool {
+        self.0 != 0
     }
 }
 

@@ -40,7 +40,10 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     {
         use crate::cpu::{Crc, Features, Pmull};
-        let Some(f) = Features::known() else { return first(crc, data, crc32) };
+        let f = Features::so_far();
+        if !f.known() {
+            return first(crc, data, crc32);
+        }
         if let Some(cpu) = Pmull::of(f) {
             return crc_arm::crc_pmull(cpu, crc, data);
         }
@@ -57,7 +60,10 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
         if data.len() < 4 {
             return !plain::bytes(!crc, data);
         }
-        let Some(f) = Features::known() else { return first(crc, data, crc32) };
+        let f = Features::so_far();
+        if !f.known() {
+            return first(crc, data, crc32);
+        }
         if let Some(cpu) = Avx512::of(f) {
             return crc_x86::crc_avx512(cpu, crc, data);
         }
@@ -82,7 +88,7 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 #[cold]
 #[inline(never)]
 fn first(sum: u32, data: &[u8], f: fn(u32, &[u8]) -> u32) -> u32 {
-    crate::cpu::cpu_features();
+    crate::cpu::detect_now();
     f(sum, data)
 }
 
@@ -95,7 +101,10 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     {
         use crate::cpu::{Dotprod, Features, Neon};
-        let Some(f) = Features::known() else { return first(adler, data, adler32) };
+        let f = Features::so_far();
+        if !f.known() {
+            return first(adler, data, adler32);
+        }
         if let Some(cpu) = Dotprod::of(f) {
             return adler_arm::adler_dotprod(cpu, adler, data);
         }
@@ -107,7 +116,10 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
         if data.len() > adler_x86::MOST {
             return adler_x86::parts(adler, data);
         }
-        let Some(f) = Features::known() else { return first(adler, data, adler32) };
+        let f = Features::so_far();
+        if !f.known() {
+            return first(adler, data, adler32);
+        }
         if let Some(cpu) = Avx512::of(f) {
             return adler_x86::adler_avx512(cpu, adler, data);
         }
