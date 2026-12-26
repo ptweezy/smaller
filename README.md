@@ -21,7 +21,7 @@ A DEFLATE, zlib and gzip library in Rust.
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 | Binary size | **Not reached yet.** The library has 76 KB of code and tables on x86-64 and 58 KB on 64-bit ARM. The limit is 72 KB and 60 KB, which is a little less than the libdeflate that comes with Ubuntu 26.04, and there are still parts to come. So all of them are being made smaller |
 
-[The results](RESULTS.md) will show how it does beside the best other libraries, losses first. [The design](docs/design.md) explains how it works, with first measurements of each part, and what is planned.
+[The results](RESULTS.md) show how it does beside the best other libraries on each CPU, and [what to improve next](RESULTS.md#what-to-improve-next). [The design](docs/design.md) explains how it works, with first measurements of each part, and what is planned.
 
 ## Using it
 

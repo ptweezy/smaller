@@ -4,91 +4,87 @@ zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing li
 
 ## Where it stands
 
-"Best other library" is the fastest one whose output is at least as small. That includes two open pull requests for libdeflate, which no release contains: [#488](https://github.com/ebiggers/libdeflate/pull/488) for decoding, and [#501](https://github.com/ebiggers/libdeflate/pull/501) for level 1.
+How many times as fast zmash is as the best other library, on each CPU. "Best other library" is the fastest one whose output is at least as small, and where nothing else is as small, it says "smallest".
 
-| Area | Best other library | zmash, on Alder Lake and the M4 | Goal |
-|---|---|---|---|
-| Decoding, whole files | #488, or libdeflate where that has no lanes | 1.6× and 1.5× its speed | 1.7× and 1.5×, 1.9× on Zen 5 |
-| Decoding, up to 4 KB | libdeflate, at 64 bytes zlib-ng | 1.9× and 2.0× at 64 bytes, 1.1× and 1.3× at 1 KB | 1.5× |
-| Compression, 64 bytes | #501 -1 | 1.8× and 2.0× | 2.7× and 3.0×, 5× on Zen 5 |
-| Compression, 256 bytes and 1 KB | #501 -1 for speed, libdeflate -12 for size | At 256 bytes, level 1 is as fast as #501 -1 on Alder Lake and 1.3× as fast on the M4, at the same size. At 1 KB it is slower (0.57× and 0.75×), with 4% less output. From level 3 on, the output is smaller than that of libdeflate -12, at 7 to 11 times its speed | 1.5× at level 1 |
-| Levels 1 to 3 | #501 -1, ISA-L -3, libdeflate -2 | Level 1 is 1.2× and 1.4× as fast as #501 -1, with 1% less output. Levels 2 and 3 are 3.4× to 3.9× as fast as the best other one | 1.5× at level 1 |
-| Levels 4 to 8 | libdeflate -7 to -10 | 3.6× to 14× | the same with less code |
-| High levels | libdeflate -10 to -12 | planned: above a ratio of 2.88, other libraries make smaller output | 2× |
-| Smallest output | ECT -9, 0.6 to 0.9 MB/s | planned | smaller than ECT's, several times as fast |
-| CRC-32, 1 MB | libdeflate and ISA-L, crc-fast on the M4 | a tie on x86, 1.1× on the M4 | 1.5× on Zen 5 |
-| Adler-32, 1 MB | libdeflate, dougallj's zlib on the M4 | 1.3× and 1.4× | the same, and more than a tie on Zen 5 |
+<!-- cpus.py cpus -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="cpus-dark.svg"><img alt="How many times as fast zmash is as the best other library, for each task and CPU" src="cpus.svg"></picture>
+<!-- end -->
 
-In short: decoding and the levels from 2 to 8 win clearly on these machines. Not good enough yet are
+[The results](../RESULTS.md) have the same numbers as a table, and a list of [what to improve next](../RESULTS.md#what-to-improve-next). The other libraries include two open pull requests for libdeflate, which no release contains: [#488](https://github.com/ebiggers/libdeflate/pull/488) for decoding, and [#501](https://github.com/ebiggers/libdeflate/pull/501) for level 1.
 
-- level 1 with inputs of 1 KB,
-- level 1 on ARM servers (Neoverse N2 and V3), which is only 4 to 10% faster than #501 there,
-- files of very long matches at level 1, with which other libraries can be faster (see [section 5](#5-long-matches-one-finder-for-all-levels)),
-- checksums of up to 1000 bytes, for which others can be up to 2.4 times as fast,
-- CPUs without AVX2 or NEON, where the lead is smaller,
-- and the size of the library itself (see [The library](#the-library)).
+| Goals | How many times as fast as the best other library |
+|---|---|
+| Decoding, 64 KB and more | 1.7×, on Apple's CPUs 1.5×, on Zen 5 1.9× |
+| Decoding, up to 4 KB | 1.5× |
+| Compression, 64 bytes | 2.7× with AVX2, 3× with NEON, 5× with AVX-512 |
+| Compression, everything else | 1.5× |
+| High levels, as small as libdeflate -10 to -12 | 2× (planned) |
+| Smallest output | smaller than ECT's, several times as fast (planned) |
+| CRC-32, 1 MB, on Zen 5 | 1.5× |
+| All other checksums | more than a tie |
 
-**All levels, whole files** (MB/s, all in one run, sorted by how small the output is):
+### Speed and size of every level
 
-| | Ratio | Zen 5 | Alder Lake | M4 |
+Higher is faster, and further to the right is smaller output. The scale for the speed is logarithmic.
+
+<!-- cpus.py levels -->
+<picture><source media="(prefers-color-scheme: dark)" srcset="levels-dark.svg"><img alt="Speed and ratio of every level on four CPUs" src="levels.svg"></picture>
+<!-- end -->
+
+<!-- cpus.py level table -->
+| MB/s | Ratio | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
+|---|---:|---:|---:|---:|---:|
+| libslz, level 1 | 1.892 | 851 | 707 | 910 | 661 |
+| ISA-L, level 0 | 2.153 | 866 | 642 | 532 | 375 |
+| zlib-ng, level 1 | 2.429 | 393 | 291 | 390 | 294 |
+| ISA-L, level 1 | 2.450 | 854 | 661 | 383 | 288 |
+| libdeflate + #501, level 1 | 2.490 | 885 | 688 | 833 | 609 |
+| **zmash, level 1** | 2.509 | **1,120** | **827** | **1,178** | **826** |
+| ISA-L, level 3 | 2.537 | 522 | 323 | 236 | 167 |
+| **zmash, level 2** | 2.625 | **983** | **723** | **1,002** | **707** |
+| libdeflate + #501, level 2 | 2.677 | 250 | 187 | 254 | 195 |
+| **zmash, level 3** | 2.690 | **781** | **572** | **814** | **570** |
+| zlib, level 6 | 2.780 | 43 | 33 | 48 | 34 |
+| libdeflate + #501, level 5 | 2.782 | 186 | 137 | 192 | 144 |
+| libdeflate + #501, level 6 | 2.813 | 163 | 120 | 166 | 126 |
+| libdeflate + #501, level 7 | 2.827 | 133 | 101 | 133 | 101 |
+| **zmash, level 4** | 2.831 | **450** | **307** | **409** | **292** |
+| **zmash, level 5** | 2.843 | **358** | **252** | **330** | **240** |
+| libdeflate + #501, level 9 | 2.844 | 83 | 60 | 76 | 57 |
+| **zmash, level 6** | 2.862 | **352** | **240** | **305** | **223** |
+| **zmash, level 7** | 2.870 | **291** | **200** | **245** | **178** |
+| **zmash, level 8** | 2.883 | **225** | **149** | **185** | **135** |
+| libdeflate + #501, level 10 | 2.928 | 25 | 17 | 25 | 19 |
+| libdeflate + #501, level 12 | 2.934 | 17 | 12 | 16 | 12 |
+<!-- end -->
+
+The ratios are those on the first CPU that has the level. On ARM, those of ISA-L and of levels 1 to 3 of zmash differ by up to 1.5%, because they have other code there. Smaller output than all of these, at less than 1 MB/s: Zopfli with 15 iterations has a ratio of 2.940, and ECT -9 one of 2.943.
+
+### Decoding zlib -6 streams of the same files
+
+<!-- cpus.py decoding table -->
+| MB/s | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
 |---|---:|---:|---:|---:|
-| libslz | 1.892 | 911 | 701 | 975 |
-| ISA-L, level 0 | 2.153 | 887 | 641 | 561 |
-| zlib-ng, level 1 | 2.429 | 403 | 288 | 414 |
-| ISA-L, level 1 | 2.450 | 885 | 661 | 397 |
-| #501, level 1 | 2.490 | 911 | 688 | 882 |
-| ISA-L, level 2 | 2.503 | 845 | 628 | 360 |
-| **zmash, level 1** | 2.509 | 1180 | 827 | 1253 |
-| ISA-L, level 3 | 2.537 | 540 | 322 | 251 |
-| libdeflate, level 1 | 2.585 | 327 | 250 | 348 |
-| **zmash, level 2** | 2.625 | 1035 | 715 | 1051 |
-| libdeflate, level 2 | 2.677 | 258 | 186 | 270 |
-| **zmash, level 3** | 2.690 | 829 | 569 | 853 |
-| zlib, level 6 | 2.780 | 44 | 33 | 49 |
-| libdeflate, level 5 | 2.782 | 195 | 137 | 204 |
-| libdeflate, level 6 | 2.813 | 172 | 120 | 176 |
-| libdeflate, level 7 | 2.827 | 140 | 101 | 141 |
-| **zmash, level 4** | 2.831 | 460 | 307 | 434 |
-| **zmash, level 5** | 2.843 | 372 | 250 | 351 |
-| libdeflate, level 9 | 2.844 | 86 | 60 | 81 |
-| **zmash, level 6** | 2.862 | 365 | 240 | 325 |
-| **zmash, level 7** | 2.870 | 301 | 198 | 260 |
-| **zmash, level 8** | 2.883 | 231 | 146 | 196 |
-| libdeflate, level 10 | 2.928 | 26 | 17 | 27 |
-| libdeflate, level 12 | 2.934 | 17 | 12 | 17 |
-| Zopfli, 15 iterations | 2.940 | 0.49 | 0.37 | 0.54 |
-| ECT, level 9 | 2.943 | 0.92 | 0.62 | 0.75 |
-
-The ratios are those on Zen 5. On the M4, ISA-L's levels make up to 1.4% larger output, and level 1 of zmash makes 0.5% less. File by file, every level of zmash from 4 to 8 is 1.3 to 17 times as fast as the fastest other library whose output is at least as small, with one exception: at level 8, `xml` is a tie with libdeflate's level 8.
-
-**Decoding zlib -6 streams, whole files** (MB/s):
-
-| | Zen 5 | Alder Lake | M4 |
-|---|---:|---:|---:|
-| **zmash** | 2611 | 2009 | 3357 |
-| libdeflate + #488 | 1619 | 1125 | 2245 |
-| libdeflate | 1357 | 1140 | 1525 |
-| ISA-L | 1267 | 983 | 431 |
-| zlib | 534 | 449 | 584 |
-
-#488 switches its lanes off on Alder Lake, so there it equals libdeflate. On the M4, it is faster than zmash with one of the twelve files (`nci`).
-
-**Decoding small inputs** (MB/s, streams of zlib -6 and libdeflate -12):
-
-| | Zen 5 | Alder Lake | M4 |
-|---|---:|---:|---:|
-| 64 bytes: **zmash**, best other one | **559**, 297 | **408**, 215 | **598**, 293 |
-| 256 bytes | **461**, 286 | **331**, 223 | **486**, 283 |
-| 1 KB | **547**, 431 | **387**, 344 | **585**, 445 |
-| 4 KB | **846**, 679 | **636**, 561 | **1006**, 761 |
+| **zmash** | **2,409** | **1,987** | **3,205** | **2,142** |
+| libdeflate + #488 | 1,508 | 1,128 | 2,135 | 1,467 |
+| libdeflate | 1,357 | 1,143 | 1,487 | 1,141 |
+| zlib-ng | 1,161 | 959 | 1,311 | 966 |
+| ISA-L | 1,261 | 986 | 431 | 320 |
+| zlib | 561 | 448 | 582 | 434 |
+<!-- end -->
 
 ## How the numbers are made
 
-| | CPU | SIMD | Clock |
+<!-- cpus.py machines -->
+| CPU | Design | Kind | SIMD |
 |---|---|---|---|
-| Zen 5 | Ryzen 7 9800X3D | AVX-512 | 5.2 GHz |
-| Alder Lake | Core i5-12400T | AVX2 | 4.2 GHz |
-| M4 | Apple M4 | NEON | 4.5 GHz |
+| Ryzen 7 9800X3D | Zen 5 | desktop | AVX-512 |
+| Core i5-12400T | Alder Lake | desktop | AVX2 |
+| Apple M4 | M4 | Mac mini | NEON |
+| Apple M1 | M1 | MacBook Air | NEON |
+<!-- end -->
+
+These are machines of our own, where no other measurement, build or test runs at the same time. Servers are going to follow, on GitHub's machines: AMD EPYC, Intel Xeon and ARM Neoverse.
 
 **Other libraries** are built from the newest commit of each ([bench/setup.sh](../bench/setup.sh) lists them), for the CPU at hand (`-march=native`), with gcc or clang, whichever makes them faster: libdeflate, ISA-L, zlib-ng, zlib-rs, zlib, Cloudflare zlib, Chromium zlib, miniz_oxide, libslz, Intel QPL (software path), 7-Zip, Zopfli and ECT. A first comparison that picks the fastest ones also has miniz, zultra, klauspost/compress, Wuffs, zune-inflate, fdeflate, dougallj's zlib, AOCL-Compression, Apple's zlib and libcompression, crc32fast, simd-adler32 and crc-fast.
 
@@ -226,7 +222,7 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 - **CRC-32: add instead of multiply.** The 64th power of the multiple with five terms is a multiple, too, and there all distances are whole blocks of 64 bytes. Folding with it needs no shifts at all, only loads and XORs. Beside the usual multiplications, it uses both parts of the CPU at once. For inputs of 128 KB and more, 126 GB/s are expected on Zen 5, 1.5 times what the multiplier alone can do.
 - **AVX-512** for the encoder and the decoder, where a whole level or the whole decoder gets clearly faster for the code that it takes.
 - **A zlib-compatible interface**, in a library of its own.
-- **[The results](../RESULTS.md)**: the full benchmark on all machines, beside every other library.
+- **The full benchmark** on all machines, beside every other library.
 - **Releases** for as many platforms as possible.
 
 ## The library
@@ -257,4 +253,4 @@ There is only one encoder here, too. A match finder gets a segment: a slice, and
 
 **Checking.** Whatever the compressor makes is decoded by at least two other decoders. The decoder has to agree with zlib and with a simple one, for valid, damaged and random streams, in every version of the code for other CPUs, and with buffers that lie right beside memory that can't be accessed. Fuzzers, Miri and other kinds of CPUs come on top. [tests/README.md](../tests/README.md) explains all of it.
 
-**Results.** [RESULTS.md](../RESULTS.md) is going to list every area, size, level and machine with the best other library beside zmash, and to mark each as a win (more than 3% faster at the same or smaller size), a tie or a loss. If a part doesn't beat the best other library, it says so. A script writes that page from raw numbers, with the binary sizes and the unsafe code. [bench/README.md](../bench/README.md) explains how to make it.
+**Results.** [RESULTS.md](../RESULTS.md) has the fastest other libraries beside zmash on every CPU at hand, and lists what is below its goal, losses first. The full benchmark is going to list every area, size, level and machine, beside every other library, with the binary sizes and the unsafe code. A win is more than 3% faster at the same or smaller size. Scripts write both from raw numbers. [bench/README.md](../bench/README.md) explains how.
