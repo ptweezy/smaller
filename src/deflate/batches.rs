@@ -3,6 +3,8 @@
 use super::NoSpace;
 use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 
 /// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
 pub(super) type Window = [u8; (1 << 16) + 192];
@@ -26,6 +28,24 @@ pub(super) struct Batch<'a> {
     pub(super) from: usize,
     /// The end of the segment, or of the window. Matches end here at the latest.
     pub(super) limit: usize,
+    /// What the finders look up, see [`strings`]: this XOR `0x0302_0100` has the number of each byte, counted from the place. So with
+    /// 0, it's the next 4 bytes.
+    #[allow(dead_code)] // The finders without SIMD don't need it.
+    pub(super) strings: u32,
+}
+
+/// The first 3 bytes. Instead of the fourth one, there is a 0, as shuffles put one there for a number above 127.
+pub(super) const THREE: u32 = 1 << 31;
+/// Bytes 0, 2, 4 and 6
+pub(super) const EVERY_OTHER: u32 = 0x0604_0200 ^ 0x0302_0100;
+
+#[cfg(test)]
+impl Batch<'_> {
+    /// The bytes that the finders look up at a place, in plain code
+    pub(super) fn string(&self, at: usize) -> u32 {
+        let places = (0x0302_0100 ^ self.strings).to_le_bytes();
+        u32::from_le_bytes(places.map(|i| if i < 128 { self.window[at + i as usize] } else { 0 }))
+    }
 }
 
 zeroable! {
@@ -46,6 +66,24 @@ zeroable! {
         /// A copy of the end of the input, and how long the last one was. Behind that, there are only zeros.
         copy: Window,
         used: usize,
+        /// For [`strings`]
+        places: [u8; 256],
+    }
+}
+
+#[cfg(test)]
+impl Space {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let Space { found, copy, used, places } = self;
+        assert!(found.end[0] == 0 && copy.iter().skip(*used).all(|&byte| byte == 0));
+        spoil(found, junk);
+        spoil(copy, junk);
+        spoil(used, junk);
+        spoil(places, junk);
+        found.end[0] = 0;
+        *used %= copy.len() + 1;
+        copy[*used..].fill(0);
     }
 }
 
@@ -53,18 +91,28 @@ zeroable! {
 ///
 /// `passes` goes through one batch of up to 16 KB, and returns where it ends. It puts its matches into the list, in their
 /// order. None may start in front of the batch. If the last one goes on behind it, then the next batch starts there.
+///
+/// If it looks up `all` positions anyway, tables of numbers take less time than for the others, so it looks for them with more care.
 #[inline(never)]
 pub(super) fn compress(
+    all: bool,
     stream: &mut Stream,
     space: &mut Space,
     passes: &mut dyn FnMut(&Batch, &mut Found, &mut Stream) -> usize,
 ) -> Result<(), NoSpace> {
     let Segment { input, from, .. } = stream.segment;
-    let Space { found, copy, used } = space;
+    let Space { found, copy, used, places } = space;
     let mut copied = input.len() + 1; // where the part of the input in `copy` starts
     let mut at = from.max(FRONT).min(input.len());
     if from == 0 {
         found.offset[0] = 1;
+    }
+    // Eight bytes in 1..128 look like text. For small ones, looking for a table would take 2 to 3% of the time.
+    if let Some(&bytes) = input.get(at..).and_then(|rest| rest.first_chunk()) {
+        let bytes = u64::from_le_bytes(bytes);
+        if (bytes.wrapping_sub(!0 / 255) | bytes) & (!0 / 255 << 7) == 0 {
+            stream.table = 0;
+        }
     }
     loop {
         let Segment { input, padded, base: before, .. } = stream.segment;
@@ -99,7 +147,13 @@ pub(super) fn compress(
                     }
                 };
                 let (from, limit) = (at - start, REACH.min(input.len() - start));
-                at = start + passes(&Batch { window, base: before + start, from, limit }, found, stream);
+                let care = all as usize * stream.table as usize;
+                let strings = if stream.table == 0 { 0 } else { strings(window, from, places, care) };
+                if strings == 0 {
+                    stream.table = 0;
+                }
+                let batch = Batch { window, base: before + start, from, limit, strings };
+                at = start + passes(&batch, found, stream);
             }
         }
         let Found { count, start: starts, end: ends, offset: offsets } = &mut *found;
@@ -111,6 +165,41 @@ pub(super) fn compress(
         if at == stream.segment.input.len() || stream.long {
             return Ok(());
         }
+    }
+}
+
+/// Which bytes the finders have to look up here, see [`Batch::strings`]. In most data, that's 4 in a row. In tables of numbers, few of
+/// them come again, but many of 3 bytes do, with another byte behind them, and mostly some records of the same size away. So this counts
+/// how many are as far away as the last one that did, or a multiple of 8 bytes, and takes off those that aren't. The more `care`, the
+/// more it looks at, and the less it asks for. With 1, a multiple of 4 is enough. 2 is for data that hardly gets smaller, such as samples
+/// of 16 bits or the code of programs: there a multiple of 2 is, and it takes off nothing, but text in ASCII never counts. In text with
+/// 16 bits for each letter, 4 bytes are only 2 letters, so there it takes every other byte.
+///
+/// It doesn't matter what is in the list of `places` before: each string gets there before it can come again.
+#[inline(never)]
+fn strings(window: &Window, from: usize, places: &mut [u8; 256], care: usize) -> u32 {
+    let (mut count, mut distance, mut wide, mut all) = (care as i32, 0, 0, (care as u32).wrapping_sub(2));
+    for i in 0..128 + 64 * care {
+        no_unrolling();
+        let load = |i: usize| load32(window, (from + i) as u16 as usize);
+        let string = load(i);
+        // Two letters with 16 bits each, from every other place
+        wide += (string.wrapping_sub(0x0020_0020) & 0xff80_ff80 == 0) as i32;
+        let hash = (string << 8).wrapping_mul(0x9e37_79b1) >> 24;
+        let old = core::mem::replace(&mut places[hash as usize], i as u8) as usize;
+        all |= string;
+        let differs = string ^ load(old);
+        if differs != 0 && differs << 8 == 0 && old < i {
+            let before = core::mem::replace(&mut distance, i - old);
+            count += if distance == before || distance & 7 >> care == 0 { 1 } else { care as i32 / 2 - 1 };
+        }
+    }
+    if wide > 52 {
+        EVERY_OTHER
+    } else if count > 5 {
+        all & THREE
+    } else {
+        0
     }
 }
 
@@ -136,11 +225,14 @@ pub(super) fn cost(b: &Batch, size: usize) -> u8 {
         // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
         seen |= 1 << (byte & 63);
         runs += (byte == next) as i32;
-        i += size / 128;
+        i += size / 128 | 1; // This is odd, so that it sees all columns of a table.
         if i >= to {
             // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
             let mostly_runs = cfg!(target_arch = "aarch64") && runs > 64;
-            return if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) } as u8;
+            let cost = if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) };
+            // In tables of numbers, literals cost more, so a match costs one less of them.
+            const _: () = assert!(THREE >> 28 == 8 && EVERY_OTHER >> 28 == 0);
+            return (cost - (b.strings >> 28) as i32) as u8;
         }
     }
 }

@@ -51,6 +51,15 @@ const LONG: usize = 3;
 fn are_long(matches: usize, more: usize) -> bool {
     matches < 600 && 4 * more > matches
 }
+/// How many positions a slot has: `step`, or [`LONG`] if the last batch had `long` matches. But there is one for each position if the
+/// batch needs other strings than most.
+fn step_for(b: &Batch, long: bool, step: usize) -> usize {
+    match b.strings {
+        1.. => 1,
+        _ if long => LONG,
+        _ => step,
+    }
+}
 /// Multiplier for the hash of 4 bytes
 const FACTOR: u32 = 0x9e37_79b1;
 /// The list of hits gets cut into so many parts of the same size.
@@ -158,7 +167,7 @@ impl FastAvx2 {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, &mut move |b, found, _| {
+        batches::compress(step == 1, stream, space, &mut move |b, found, _| {
             avx2::passes(cpu, step, known, b, shift.wrapping_add(b.base as u32), table, lists, found)
         })
     }

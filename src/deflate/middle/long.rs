@@ -14,6 +14,10 @@ use super::*;
 const MAX: usize = CHUNK / 4;
 const EVENTS: usize = 2 * MAX;
 
+/// Files need fewer steps of [`grow`] than this for a chunk. Without a limit, repeats with many changes would take ten times as
+/// long. In unit tests, it is so low that small inputs reach it, too.
+pub(super) const STEPS: usize = if cfg!(test) { CHUNK / 64 } else { CHUNK / 2 };
+
 zeroable! {
     /// The long matches of a chunk
     pub(super) struct Longs {
@@ -92,17 +96,18 @@ simd! {
 }
 
 /// Compares 32 more bytes in each direction. Returns where the match begins and ends as far as known now, and whether it may go
-/// on. `from` is the chunk's position in the stream.
+/// on. `from` is the chunk's position in the stream. The match may not begin in front of `min`: its copy would begin before the
+/// stream, where the window still has bytes of another one.
 #[inline(always)]
-fn grow(cpu: impl Simd, window: &Window, from: usize, long: Long, max: usize) -> (Long, bool) {
+fn grow(cpu: impl Simd, window: &Window, from: usize, long: Long, [min, max]: [usize; 2]) -> (Long, bool) {
     let Long { start, end, offset } = long;
     let [before, after] = [start.wrapping_sub(32), end].map(|i| {
         let at = (from.wrapping_add(i) as u16).wrapping_add(FRONT as u16);
         cpu.same_32(bytes_at(window, at), bytes_at(window, at.wrapping_sub(offset).wrapping_sub(1)))
     });
-    let start = start.saturating_sub(before.leading_ones() as usize);
+    let start = start.saturating_sub(before.leading_ones() as usize).max(min);
     let end = end + after.trailing_ones() as usize;
-    let goes_on = (before == u32::MAX) & (start > 0) | (after == u32::MAX) & (end < max);
+    let goes_on = (before == u32::MAX) & (start > min) | (after == u32::MAX) & (end < max);
     (Long { start, end, offset }, goes_on)
 }
 
@@ -138,23 +143,23 @@ impl Longs {
     }
 
     /// Finds out how far the matches of the runs go in both directions, but not behind `max`, and lists those that are better
-    /// than all before from where they begin on. The list begins with an empty one.
+    /// than all before from where they begin on.
     #[inline(always)]
     fn extend<S: Simd>(&mut self, cpu: S, found: &Found, from: usize, count: usize, max: usize) {
         // The last match for each offset, or for one of those that have the same lowest bits: where it ends, and its offset
         let mut newest = [[0, u16::MAX]; 64];
-        let (mut all, mut best, mut rounds) = (1, 0, 0);
+        let (mut all, mut best, mut steps) = (0, 0, 0);
         for &start in &self.runs[..count] {
             let start = start as usize % CHUNK;
             let offset = found.offset[start];
             let newest = &mut newest[offset as usize % 64];
             let mut long = Long { start, end: start + found.len[start] as usize, offset };
+            let min = (offset as usize + 1).saturating_sub(from);
             loop {
                 let goes_on;
-                (long, goes_on) = grow(cpu, &found.window, from, long, max);
-                rounds += 1;
-                // Files need less than so many for a chunk. Without a limit, repeats with many changes would take ten times as long.
-                if !goes_on || rounds > CHUNK / 2 {
+                (long, goes_on) = grow(cpu, &found.window, from, long, [min, max]);
+                steps += 1;
+                if !goes_on || steps > STEPS {
                     break;
                 }
                 if newest[1] == offset && newest[0] as usize >= start {
@@ -164,8 +169,7 @@ impl Longs {
                 }
             }
             *newest = [long.end as u16, offset];
-            // The match may not begin before the chunk, nor its copy before the stream.
-            let (start, end) = (long.start.max((offset as usize + 1).saturating_sub(from)), long.end.min(max));
+            let (start, end) = (long.start, long.end.min(max));
             // Each byte is worth some bits, and each bit of the offset costs one, again for every 256 bytes or so.
             let bits = 16 - offset.leading_zeros() as usize;
             let score = (1 << 16) + end * 3 - bits * (1 + end.saturating_sub(start) / 256);
@@ -183,7 +187,7 @@ impl Longs {
         self.starts.fill(0);
         self.last.fill(0);
         let (mut first, mut next, mut events) = (self.count, size, 0);
-        for i in (1..self.count).rev() {
+        for i in (0..self.count).rev() {
             no_unrolling();
             let packed = self.list[i % MAX];
             let Long { start, end, offset } = Long::unpack(packed);
@@ -194,7 +198,7 @@ impl Longs {
             self.list[first % MAX] = packed;
             self.starts[start / 64 % (CHUNK / 64)] |= 1 << (start % 64);
             // It is possible up to here, where the next one is better or less than 16 bytes of it are left.
-            let to = next.min((end + 1).saturating_sub(LONG));
+            let to = next.min(end + 1 - LONG);
             next = start;
             let mut from = start;
             while from < to && events < EVENTS {
@@ -217,7 +221,6 @@ impl Longs {
             }
         }
         self.first = first;
-        self.list[(first - 1) % MAX] = 0;
         let mut sum = 0;
         for (in_front, starts) in self.in_front.iter_mut().zip(&self.starts) {
             no_unrolling();
@@ -237,7 +240,7 @@ impl Longs {
         }
     }
 
-    /// Offset - 1 and end of the last long match that begins at a position or in front of it. If there is none, the end is 0.
+    /// Offset - 1 and end of the last long match that begins at a position or in front of it. If there is none, it can be anything.
     #[inline(always)]
     pub(super) fn last_from(&self, at: usize) -> (u16, usize) {
         let (group, bit) = (at / 64 % (CHUNK / 64), at % 64);

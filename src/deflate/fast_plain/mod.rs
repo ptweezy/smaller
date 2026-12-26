@@ -212,11 +212,11 @@ impl FastPlain {
         if stream.segment.from == 0 {
             tables.as_flattened_mut().fill(0);
         }
-        batches::compress(stream, space, &mut |b, found, _| {
+        batches::compress(false, stream, space, &mut |b, found, _| {
             // Here, all places are positions in the stream, counted from a multiple of 64 KB.
             let base = b.base % PLACES;
             let (from, limit) = (base + b.from, base + b.limit);
-            let b = &Batch { window: b.window, base, from, limit };
+            let b = &Batch { base, from, limit, ..*b };
             let (mut p, to) = (from, limit.min(from + BATCH));
             while p < to {
                 let two = fastest && p - base >= ALONE && p + AHEAD < limit;
