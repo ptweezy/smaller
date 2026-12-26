@@ -1,5 +1,5 @@
 # Times two versions of the library beside each other and a few other libraries, on several kinds of machines:
-#   gh workflow run benchmark.yml --ref BRANCH -f old=main -f levels=1,6,9
+#   gh workflow run benchmark.yml --ref BRANCH -f old=main -f levels=1,6,8
 # Never compare numbers from different jobs, not even for the same kind of machine: each job can get another CPU, and other
 # people's jobs run on the same computer. Within one job, everything takes turns. The job's summary says which CPU it had.
 name: Benchmark

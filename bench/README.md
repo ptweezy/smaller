@@ -28,6 +28,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `quick.py`, `top.py`, `report.py` | print results as tables |
 | `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` |
 | `corpus.py DIR` | makes the test data |
+| `repeats.py DIR` | makes data that consists of long matches: runs, a bitmap, a disk image, a table in HTML and more |
 | `streams.py` | makes compressed streams from files, with nothing but Python |
 | `machine.sh` | says what CPU and compilers a machine has |
 | `test.sh` | tests the benchmark itself: the judge (`judge.h`) that decides whether output is right, and all scripts together |
