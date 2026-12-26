@@ -8,14 +8,17 @@
 set -euo pipefail
 [ $# -ge 1 ] || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2; }
 mkdir -p "$1/corpus" "$1/libraries/src" "$1/libraries/out"; D=$(cd "$1" && pwd); shift; H=$(cd "$(dirname "$0")" && pwd); S=$D/libraries/src O=$D/libraries/out
-names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng slz}
+names=${*:-zlib libdeflate libdeflateprs isal zlibng slz}
+
+# These pull requests make libdeflate faster, and are open. libdeflate-prs is its version below with all of them. 501 is about level 1
+# and about small blocks at all levels, and has 478 in it. 488 is about decompression, 486 about levels 10 to 12, and 504 about tiny blocks.
+requests='c1e6052572c0601e51510c8d6f24158055b84a0e 837f4660e8568fba8ee213b67627d23daa557962 caec1abc1ba055940e928122fb7d99360f7c1544 1ebc13114e8083d81f89303bed9632c6a7ce2d7f' # 501 488 486 504
 
 # name, folders, repository, commit
 sources='
 zlib           zlib           https://github.com/madler/zlib                     99623ef7097352da7993ba614161fd6a311e046e
 libdeflate     libdeflate     https://github.com/ebiggers/libdeflate             01c8a30f8263d01ba628f8a095a4e18b7895d5b9
-libdeflate488  libdeflate488  https://github.com/ebiggers/libdeflate             837f4660e8568fba8ee213b67627d23daa557962
-libdeflate501  libdeflate501  https://github.com/ebiggers/libdeflate             c1e6052572c0601e51510c8d6f24158055b84a0e
+libdeflateprs  libdeflate-prs https://github.com/ebiggers/libdeflate             671cd8b558337ff3668731fcec4c354065d5f8e4
 isal           isa-l          https://github.com/intel/isa-l                     0ffa80654c81af2b03e9713b044a48ce6db292df
 zlibng         zlib-ng        https://github.com/zlib-ng/zlib-ng                 36f1c6299900b4268d95c62cd764e68f1d1b7810
 zlibrs         zlib-rs        https://github.com/trifectatechfoundation/zlib-rs  ead6f425b038de4a274cc51efafa9a968c5cc6cd
@@ -45,6 +48,7 @@ get() { # folder, repository, commit. Afterwards, the folder is complete, or it 
 	for try in 1 2 3; do
 		[ $try = 1 ] || sleep 5
 		rm -rf "$d"; git init -q "$d"
+		[ "$1" != libdeflate-prs ] || { merged "$d" "$2" "$3" && return || continue; }
 		git -C "$d" fetch -q --depth 1 "$2" "$3" && git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD || continue
 		[ -f "$d/.gitmodules" ] || return 0
 		git -C "$d" remote add origin "$2" && git -C "$d" submodule -q update --init --recursive --depth 1 && return
@@ -52,6 +56,17 @@ get() { # folder, repository, commit. Afterwards, the folder is complete, or it 
 	rm -rf "$d"; return 1
 }
 
+merged() { # folder, repository, the commit that has to come out: libdeflate with the pull requests above
+	local base; base=$(awk '$1 == "libdeflate" {print $4}' <<<"$sources")
+	(	cd "$1" && git fetch -q "$2" "$base" $requests && git -c advice.detachedHead=false checkout -q "$base"
+		export GIT_{AUTHOR,COMMITTER}_{NAME=bench,EMAIL=bench,DATE=2026-12-12T00:00:00Z}
+		# Two of them add a CPU feature in the same place. It gets both, and the second one another bit.
+		echo 'lib/x86/cpu_features.* merge=union' >.git/info/attributes
+		for r in $requests; do git merge -q -m "Merge $r" "$r" || exit; done
+		f=lib/x86/cpu_features.h; awk '/ MLSD indicates/ {print "/*"} /_MLSD/ {sub("11", "12")} {print}' $f >f && mv f $f
+		git commit -q -a -m "Another bit for the second CPU feature" && [ "$(git rev-parse HEAD)" = "$3" ]
+	)
+}
 python3 "$H/corpus.py" "$D/corpus" & downloads="$!:corpus.py"
 while read -r name folder url commit; do
 	if [[ -n $name && " $names " == *" $name "* ]]; then get "$folder" "$url" "$commit" & downloads="$downloads $!:$folder"; fi

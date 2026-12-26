@@ -30,7 +30,7 @@ CPUS = {  # in the order of the columns: name, its design, what it is, SIMD
 }
 APPLE = "m4", "m1"
 US = "zmash"
-NAMES = {"isa-l": "ISA-L", "libdeflate+488": "libdeflate + #488", "libdeflate+501": "libdeflate + #501", "crc32fast+simd-adler32": "crc32fast, simd-adler32", "crc-fast": "crc-fast", "dougallj": "dougallj's zlib"}
+NAMES = {"isa-l": "ISA-L", "libdeflate+PRs": "libdeflate + PRs", "crc32fast+simd-adler32": "crc32fast, simd-adler32", "crc-fast": "crc-fast", "dougallj": "dougallj's zlib"}
 WIN, SAME = 1.03, 1.001  # less than 3% can come from where the code lies in memory; 0.1% more output still counts as the same size
 SIZES = {64: "64 bytes", 256: "256 bytes", 1024: "1 KB", 4096: "4 KB", 65536: "64 KB", 0: "1 MB"}
 LEVELS = range(1, 9)
@@ -324,7 +324,7 @@ def level_lines(data, theme, which):
             for r, s, l in points:
                 if lib != US:
                     g.append(f'<circle cx="{px(r):.1f}" cy="{py(s):.1f}" r="4" fill="{theme["second"] if (r, s) in on else theme["other"]}" stroke="{theme["back"]}" stroke-width="1.5"><title>{escape(called(lib, l))}: {r:.3f}, {s:,.0f} MB/s</title></circle>')
-        for key, words, dx, dy in ((("libdeflate+501", 1), "#501, level 1", -4, 20), (("libdeflate+501", 12), "libdeflate, level 12", -10, 5)):
+        for key, words, dx, dy in ((("libdeflate+PRs", 1), "libdeflate + PRs, level 1", -4, 20), (("libdeflate+PRs", 12), "level 12", -10, 5)):
             if key in them:
                 g.append(text(px(them[key][1]) + dx, py(them[key][0]) + dy, words, "end", "soft"))
         own = sorted(by[US])
@@ -364,7 +364,7 @@ def main():
     for kind, theme in THEMES.items():
         (ROOT / f"docs/cpus{kind}.svg").write_text(grid(data, theme))
         (ROOT / f"docs/levels{kind}.svg").write_text(level_lines(data, theme, [c for c in ("zen5", "alderlake", "m4", "n2") if c in data]))
-    some = {("libslz", 1), ("isa-l", 0), ("isa-l", 1), ("isa-l", 3), ("zlib-ng", 1), ("zlib", 6), ("libdeflate+501", 1)} | {("libdeflate+501", l) for l in (2, 5, 6, 7, 9, 10, 12)}
+    some = {("libslz", 1), ("isa-l", 0), ("isa-l", 1), ("isa-l", 3), ("zlib-ng", 1), ("zlib", 6), ("libdeflate+PRs", 1)} | {("libdeflate+PRs", l) for l in (2, 5, 6, 7, 9, 10, 12)}
     grid_words, lines_words = "How many times as fast zmash is as the best other library, for each task and CPU", "Speed and ratio of every level on four CPUs"
     parts = {
         "cpus": picture("cpus", grid_words), "levels": picture("levels", lines_words), "level table": all_levels(data, some),

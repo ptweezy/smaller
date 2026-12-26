@@ -44,8 +44,7 @@ esac
 # zmash from this checkout, by way of its C library. With the same flags for everybody, it loses its own settings, as all others do.
 b_zmash() { ( cd "$HERE/.." && if [ -n "$RUSTOPT" ]; then export RUSTFLAGS=$RUSTOPT; else unset RUSTFLAGS; fi && CARGO_TARGET_DIR="$B/zmash" cargo build -q --release -p zmash-capi --config "build.rustflags=[${NAT:+'-Ctarget-cpu=native'}]" ) && link zmash -Wall -I"$HERE/../capi/include" "$AD/ad_zmash.c" "$B/zmash/release/libzmash.a" && whole zmash "$B/zmash/release/libzmash.$SO"; }
 b_libdeflate() { cm ld "$SRC/libdeflate" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate -I"$SRC/libdeflate" "$AD/ad_libdeflate.c" "$B/ld/libdeflate.a"; }
-b_libdeflate488() { cm ld488 "$SRC/libdeflate488" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate488 -DRNAME='"libdeflate+488"' -I"$SRC/libdeflate488" "$AD/ad_libdeflate.c" "$B/ld488/libdeflate.a"; }
-b_libdeflate501() { cm ld501 "$SRC/libdeflate501" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate501 -DRNAME='"libdeflate+501"' -I"$SRC/libdeflate501" "$AD/ad_libdeflate.c" "$B/ld501/libdeflate.a"; }
+b_libdeflateprs() { cm ldprs "$SRC/libdeflate-prs" -DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF && link libdeflate-prs -DRNAME='"libdeflate+PRs"' -I"$SRC/libdeflate-prs" "$AD/ad_libdeflate.c" "$B/ldprs/libdeflate.a"; }
 b_isal() { rm -rf "$B/isal" && cp -r "$SRC/${1:-isa-l}" "$B/isal" && sed -i.orig "s/ -O2 / ${OPT:--O2} /" "$B/isal/make.inc" && ( cd "$B/isal" && PATH="${NASM_DIR:-/nonexistent}:$PATH" make -s -f Makefile.unx -j"$J" lib CC=$CC CFLAGS_$CC="-fPIC $NAT" ) >/dev/null 2>"$B/isal.log" && link "${2:-isal}" -DRNAME="\"${2:-isa-l}\"" -DVER="\"$(ver "${1:-isa-l}")\"" -I"$B/isal/include" "$AD/ad_isal.c" "$B"/isal/bin/isa-l.a; }
 b_zlibng() { cm zng "$SRC/zlib-ng" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DWITH_GTEST=OFF ${NAT:+-DWITH_NATIVE_INSTRUCTIONS=ON} && z zlib-ng "$B/zng" "$(ls "$B"/zng/libz-ng*.a | head -1)" -DUSE_ZNG -I"$SRC/zlib-ng"; }
 b_zlib() { cm zlib "$SRC/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF && z zlib "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" && z zlib-small "$B/zlib" "$(ls "$B"/zlib/libz*.a | head -1)" -I"$SRC/zlib" -DTUNE_SMALL; }
@@ -76,7 +75,7 @@ b_shapes() { link shapes -Wall "$AD/ad_shapes.c"; }
 b_applezlib() { [ "$OS" = Darwin ] || return 1; link apple-zlib -DRNAME='"apple-zlib"' "$AD/ad_zlib.c" -lz; }
 
 $CC -std=gnu11 -O2 -Wall -o "$OUT/bench" "$HERE/bench.c" -ldl || exit 1
-ALL="zmash zlib libdeflate libdeflate488 libdeflate501 isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib shapes"
+ALL="zmash zlib libdeflate libdeflateprs isal zlibng cloudflare chromium dougallj aocl miniz slz qpl zopfli ect zultra wuffs 7z zlibrs rust go apple applezlib shapes"
 [ $# -gt 0 ] && ALL="$*"
 for n in $ALL; do
 	{ if b_$n >"$B/$n.out" 2>&1; then echo "ok   $TAG $n"; else echo "FAIL $TAG $n: $(grep -h -m1 -i -E 'error|not found|undefined' "$B/$n.out" "$B/$n.log" "$B/isal.log" 2>/dev/null | head -1 | cut -c1-200)"; fi; } &

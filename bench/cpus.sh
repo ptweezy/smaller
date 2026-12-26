@@ -26,13 +26,13 @@ add() { local f; f=$(find_it "$1"); [ -z "$f" ] || { libs=$libs,$f; [ -z "${2:-}
 t() { local n=$1; shift; (cd "$B/corpus/s1" && $PIN "$to/bench" -R "$libs" "$@" -- * 2>"$to/err" | sed "s/^/$n	/"); grep -E 'FAILED|skipped' "$to/err" >&2 || true; }
 if [ $what != decompress ]; then
 	libs=$to/zmash.$X; levels=(-L zmash=1,2,3,4,5,6,7,8)
-	add libdeflate501 libdeflate+501=1,2,3,4,5,6,7,8,9,10,11,12; add libdeflate libdeflate=1; add isal isa-l=0,1,2,3
+	add libdeflate-prs libdeflate+PRs=1,2,3,4,5,6,7,8,9,10,11,12; add libdeflate libdeflate=1; add isal isa-l=0,1,2,3
 	add libslz libslz=1; add zlib-ng zlib-ng=1,2,3,6,9; add zlib zlib=6,9
 	t c -m c -r 9 -T 45 "${levels[@]}"
 	t c -m c -r 25 -T 35 -s 64,256,1024,4096 -B 32768 "${levels[@]}"
 fi
 if [ $what != compress ]; then
-	libs=$to/zmash.$X; for l in libdeflate488 libdeflate isal zlib-ng zlib; do add $l; done
+	libs=$to/zmash.$X; for l in libdeflate-prs libdeflate isal zlib-ng zlib; do add $l; done
 	z=$(find_it zlib) l=$(find_it libdeflate)
 	t d -m d -r 40 -T 20 -S "$z:6"
 	t d -m d -r 40 -T 20 -s 64,256,1024,4096,65536 -B 131072 -S "$z:6,$l:12"

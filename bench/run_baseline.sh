@@ -11,13 +11,13 @@ G=gccn C=clangn; [ -d gccn ] || [ -d clangn ] || G=gcc C=clang # setup.sh only m
 have() { local r= f; for f in "$@"; do [ -f "$f.$X" ] && r=$r,$f.$X; done; echo "${r#,}"; }
 # The faster compiler for each library in a first test, on a Zen 5, or on an Alder Lake with ALDERLAKE=1
 if [ -n "${ALDERLAKE:-}" ]; then
-	CF=$(have $G/{zlib,zlib-small,libdeflate,libdeflate501,isal,zlib-ng,chromium,aocl,libslz,qpl,klauspost,miniz_oxide,fdeflate} $C/{cloudflare,dougallj,miniz})
+	CF=$(have $G/{zlib,zlib-small,libdeflate,libdeflate-prs,isal,zlib-ng,chromium,aocl,libslz,qpl,klauspost,miniz_oxide,fdeflate} $C/{cloudflare,dougallj,miniz})
 	CS=$(have $G/{libdeflate,zlib-ng,isal,zlib} $C/{7zip,zopfli,ect,zultra})
-	DF=$(have $C/{7zip,aocl,miniz,zlib,isal,zlib-ng,zlib-rs,libdeflate,libdeflate488,chromium,cloudflare} $G/{dougallj,libslz,wuffs,qpl,klauspost,miniz_oxide,zune})
+	DF=$(have $C/{7zip,aocl,miniz,zlib,isal,zlib-ng,zlib-rs,libdeflate,libdeflate-prs,chromium,cloudflare} $G/{dougallj,libslz,wuffs,qpl,klauspost,miniz_oxide,zune})
 else
-	CF=$(have $G/{zlib,zlib-small,libdeflate,libdeflate501,isal,zlib-ng,cloudflare,chromium,aocl,libslz,qpl,klauspost,miniz_oxide,fdeflate,apple,apple-zlib} $C/miniz)
+	CF=$(have $G/{zlib,zlib-small,libdeflate,libdeflate-prs,isal,zlib-ng,cloudflare,chromium,aocl,libslz,qpl,klauspost,miniz_oxide,fdeflate,apple,apple-zlib} $C/miniz)
 	CS=$(have $G/{libdeflate,zlib-ng,isal,zlib,zopfli,zultra} $C/{7zip,ect})
-	DF=$(have $C/{7zip,aocl,miniz,zlib,isal,zlib-ng,zlib-rs,libdeflate,libdeflate488} $G/{chromium,cloudflare,dougallj,libslz,wuffs,qpl,klauspost,miniz_oxide,zune,apple,apple-zlib})
+	DF=$(have $C/{7zip,aocl,miniz,zlib,isal,zlib-ng,zlib-rs,libdeflate,libdeflate-prs} $G/{chromium,cloudflare,dougallj,libslz,wuffs,qpl,klauspost,miniz_oxide,zune,apple,apple-zlib})
 fi
 CF=$CF,$(have $G/zlib-rs); VER=$(have $G/{libdeflate,zlib,isal})
 S1=$(ls "$CO"/s1/*); N1=$(ls "$CO"/[gn]1/*); FULL=$(ls "$CO"/silesia/*)
@@ -34,5 +34,5 @@ p_d()      { run d-whole 2 -m d -r 9 -S "$Z6,$L12,$G/isal.$X:1,$G/libdeflate.$X:
 p_dsmall() { for s in 64 256 1024 4096 16384 65536; do run d-$s 1 -m d -r 9 -s $s -B 524288 -S "$Z6,$L12" -R "$DF" -- $S1; done; }
 p_stream() { run cs-64k 2 -m cs -r 3 -k 65536,65536 $FASTL -V "$VER" -R "$CF" -- $S1; run ds-64k 1 -m ds -r 7 -k 65536,65536 -S "$Z6" -R "$DF" -- $S1; run ds-4k 1 -m ds -r 7 -k 4096,4096 -S "$Z6" -R "$DF" -- $S1; }
 p_sums()   { run k 1 -m k -r 9 -s 1,8,16,31,64,100,256,1000,4096,65536,0 -B 262144 -R "$(have $G/{zlib,libdeflate,isal,zlib-ng,zlib-rs,cloudflare,chromium,aocl,dougallj,libslz,miniz,wuffs,crc32fast,crcfast,apple-zlib})" -- "$CO/s1/mozilla"; }
-p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
+p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate-prs,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+PRs=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -R "$(have $G/{libdeflate,libdeflate-prs,isal,zlib-ng,libslz,zlib})" -- $FULL; }
 for p in ${*:-small mid whole d dsmall stream sums kinds full max}; do p_$p; done

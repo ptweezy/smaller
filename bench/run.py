@@ -37,9 +37,9 @@ SECONDS = 45  # for the rounds of a part, or of several small ones that share a 
 # For these, a first test says that clang makes the faster ones, and for all others gcc. Macs only have clang.
 CLANG = {
     ("zen5", "c"): "miniz 7zip ect",
-    ("zen5", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488",
+    ("zen5", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate-prs",
     ("alderlake", "c"): "cloudflare dougallj miniz 7zip zopfli ect zultra",
-    ("alderlake", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate488 chromium cloudflare",
+    ("alderlake", "d"): "7zip aocl miniz zlib isal zlib-ng zlib-rs libdeflate libdeflate-prs chromium cloudflare",
 }
 # The builds of the first two need SSE4.2, and the third one needs AVX2. The last one finds AVX-512 although bench -x hides it.
 NOT_PLAIN = "cloudflare", "dougallj", "klauspost", "chromium"
@@ -47,7 +47,7 @@ LIKE = {"m1": "m4"}  # has no baseline of its own
 UNTIMED = "sizes", "memory"  # don't time anything, so they needn't have the machine alone
 SAME_SIZES = "alderlake", "m1"  # have the architecture of another machine, so those two give the same there
 FILES = {  # of the libraries whose file has another name
-    "isa-l": "isal", "libdeflate+488": "libdeflate488", "libdeflate+501": "libdeflate501", "qpl-sw": "qpl",
+    "isa-l": "isal", "libdeflate+PRs": "libdeflate-prs", "qpl-sw": "qpl",
     "zune-inflate": "zune", "crc-fast": "crcfast", "crc32fast+simd-adler32": "crc32fast",
 }  # fmt: skip
 
