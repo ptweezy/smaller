@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# cpus.sh [compress|decompress] - times this library beside the fastest others on this machine, in the tests that the tables of
+# docs/design.md and RESULTS.md are made from, and prints one line per measurement. Takes about three minutes; with one word, half.
+# The other libraries and the test data come from "setup.sh ~/bench-data" (or the folder that BENCH_DATA names).
+#   BUILT=1  uses what was built last time.  BUILD_ONLY=1  stops after building.  CPU=N  runs on this one (Linux, default 2)
+# Example: bench/cpus.sh >bench/cpus/zen5.tsv; bench/cpus.py
+set -eu
+cd "$(dirname "$0")/.."; R=$PWD; PATH=$HOME/.cargo/bin:$PATH; what=${1:-both}
+B=${BENCH_DATA:-~/bench-data}; to=$R/target/cpus; mkdir -p "$to"
+if [ "$(uname)" = Darwin ]; then X=dylib PIN= LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip"
+	cpu=$(sysctl -n machdep.cpu.brand_string)
+else X=so PIN="taskset -c ${CPU:-2}" LINK="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections"
+	cpu=$(lscpu | sed -n 's/^ *Model name: *//p' | head -1); fi
+if [ -z "${BUILT:-}" ]; then
+	CARGO_TARGET_DIR=$to/lib cargo build -q --release -p zmash-capi >&2
+	cc -O2 -fPIC -fvisibility=hidden $LINK -DRNAME='"zmash"' -Icapi/include bench/adapters/ad_zmash.c "$to/lib/release/libzmash.a" -o "$to/zmash.$X"
+	cc -std=gnu11 -O2 bench/bench.c -o "$to/bench" -ldl
+fi
+[ -z "${BUILD_ONLY:-}" ] || exit 0
+printf 'cpu\t%s\n' "$cpu"
+# Each library as the compiler that suits it best makes it, for this CPU (folders with an n) or for any
+find_it() { for d in clangn gccn clang gcc; do [ ! -e "$B/libraries/out/$d/$1.$X" ] || { echo "$B/libraries/out/$d/$1.$X"; return; }; done; echo "cpus.sh: no $1" >&2; }
+libs=$to/zmash.$X levels=()
+add() { local f; f=$(find_it "$1"); [ -z "$f" ] || { libs=$libs,$f; [ -z "${2:-}" ] || levels+=(-L "$2"); }; }
+# TEST BENCH_ARGS...
+t() { local n=$1; shift; (cd "$B/corpus/s1" && $PIN "$to/bench" -R "$libs" "$@" -- * 2>"$to/err" | sed "s/^/$n	/"); grep -E 'FAILED|skipped' "$to/err" >&2 || true; }
+if [ $what != decompress ]; then
+	libs=$to/zmash.$X; levels=(-L zmash=1,2,3,4,5,6,7,8)
+	add libdeflate501 libdeflate+501=1,2,3,4,5,6,7,8,9,10,11,12; add libdeflate libdeflate=1; add isal isa-l=0,1,2,3
+	add libslz libslz=1; add zlib-ng zlib-ng=1,2,3,6,9; add zlib zlib=6,9
+	t c -m c -r 9 -T 45 "${levels[@]}"
+	t c -m c -r 25 -T 35 -s 64,256,1024,4096 -B 32768 "${levels[@]}"
+fi
+if [ $what != compress ]; then
+	libs=$to/zmash.$X; for l in libdeflate488 libdeflate isal zlib-ng zlib; do add $l; done
+	z=$(find_it zlib) l=$(find_it libdeflate)
+	t d -m d -r 40 -T 20 -S "$z:6"
+	t d -m d -r 40 -T 20 -s 64,256,1024,4096,65536 -B 131072 -S "$z:6,$l:12"
+	libs=$to/zmash.$X; for l in libdeflate isal zlib-ng zlib crcfast crc32fast dougallj; do add $l; done 2>/dev/null
+	t k -m k -r 60 -T 6 -s 64,1024,65536,0 -B 262144
+fi
