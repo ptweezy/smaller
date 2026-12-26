@@ -1,0 +1,104 @@
+# Tests on other CPUs, on older x86 CPUs, without an operating system, as WebAssembly and on Android, all of it on Linux. It
+# runs before a release and, except for what ci/nights.py leaves out, every night (everything.yml calls this), or by hand.
+# ci/emulators/platforms.txt has the list, and ci/emulators/run.py does the work, on your own computer, too.
+name: Emulators
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs and platforms whose names match this regular expression
+        type: string
+        default: ''
+      reuse:
+        description: The packages are artifacts of this run already, so they don't get built
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: ''
+      reuse:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # Without this, a failure on the left side of a pipe doesn't count.
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        run: ci/emulators/run.py --plan "$ONLY" | tee -a "$GITHUB_OUTPUT"
+        env:
+          ONLY: ${{ inputs.only }}
+
+  test:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.workflow == 'Nightly' && 2 || 20 }} # everything.yml says why.
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      JOB: ${{ matrix.name }}
+      ONLY: ${{ inputs.only }}
+      PART: ${{ github.run_number }} # Each run tests something else.
+      REUSE: ${{ inputs.reuse && '1' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - name: Packages
+        if: inputs.reuse
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: target/packages
+          merge-multiple: true
+      - name: Compilers and emulators
+        run: ci/emulators/run.py --install --job "$JOB" "$ONLY"
+      - name: Tests
+        run: ci/emulators/run.py --job "$JOB" "$ONLY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tested-emulators-${{ matrix.name }}
+          path: target/tested
+          if-no-files-found: ignore
+          overwrite: true # if somebody starts this job again
+
+  summary:
+    name: Summary
+    needs: [plan, test]
+    if: always() && needs.test.result != 'skipped' && needs.test.result != 'cancelled'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-emulators-*
+          path: target/tested
+      - run: ci/emulators/run.py --summary target/tested

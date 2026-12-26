@@ -1,0 +1,6 @@
+# How many bytes of code and constants the library may have, see size.py. The limits for x86-64 and ARM64 are in
+# bench/size.sh. Raise one only for something that is worth its size, and say in the commit what it gains.
+# These are about 1% more than what the library needs. Whenever a part gets smaller, they go down with it.
+armv7-unknown-linux-gnueabihf  59300
+riscv64gc-unknown-linux-gnu    58600
+wasm32-unknown-unknown         59400

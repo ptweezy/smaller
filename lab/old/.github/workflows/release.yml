@@ -1,0 +1,87 @@
+# Makes a release. It starts when a tag such as v1.2.3 is pushed, builds and tests everything, and ends with a draft that only
+# the owners of the repository can see. One of them has to look at it, and publish it.
+# Started by hand, it is a rehearsal: the same without the last job. There is no way to publish from a branch.
+#   gh workflow run release.yml --ref BRANCH [-f only=REGEX]
+# docs/releasing.md explains all of it.
+name: Release
+run-name: ${{ github.event_name == 'push' && 'Release' || 'Rehearsal' }} (${{ github.ref_name }})
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs and platforms whose names match this regular expression
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Version and commit
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # to see whether the commit is on main
+          persist-credentials: false
+      - run: ci/release/check.sh "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+
+  everything:
+    name: Everything
+    needs: check
+    permissions:
+      contents: read
+    uses: $/.github/workflows/everything.yml
+    with:
+      only: ${{ inputs.only }}
+
+  # The only job of all workflows that can write to the repository. It runs nothing but GitHub's own actions, its tool gh, and
+  # three scripts of ours (publish.sh, files.py and version.py), which need nothing that isn't on GitHub's machines already.
+  draft:
+    name: Draft of the release
+    needs: [check, everything]
+    # Without !failure(), GitHub would also leave this out if a job that isn't always needed was left out before.
+    if: ${{ !failure() && !cancelled() && needs.check.result == 'success' && needs.everything.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # makes the draft
+      id-token: write # says who signs the provenance: this workflow
+      attestations: write # saves the provenance
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: files
+      - name: Make the draft, if the files are still the same
+        run: ci/release/publish.sh "$TAG" files "$SEAL"
+        env:
+          TAG: ${{ github.ref_name }}
+          SEAL: ${{ needs.everything.outputs.seal }}
+          GH_TOKEN: ${{ github.token }}
+      # The provenance goes to a public log that nobody can delete. So this only happens here, and after everything else has worked.
+      - run: cd files && { cat SHA256SUMS; sha256sum SHA256SUMS; } >../subjects
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: subjects

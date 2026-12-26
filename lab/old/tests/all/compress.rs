@@ -1,0 +1,535 @@
+//! Tests of the compressor
+use crate::util::check::{FORMATS, Tester};
+use crate::util::harness::{all_cases, alone, random_cases, small};
+use crate::util::memory::{Buffer, Place};
+use crate::util::native::Settings;
+use crate::util::rng::Rng;
+use crate::util::subject::{self, Compressor, Decompressor};
+use crate::util::{data, flushes, random};
+use zmash::{Decompressed, Format};
+
+/// Compresses this with one level, also into buffers of other sizes and in pieces, and has the result decoded by everyone.
+pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: usize) {
+    let bound = subject::compress_bound(format, plain.len());
+    let (mut input, mut output) = (Buffer::new(plain.len()), Buffer::new(2 * bound));
+    let mut c = Compressor::new(level).unwrap();
+    let mut run = |place: Place, to: Place, room: usize| {
+        let input = input.at(place, plain.len());
+        input.copy_from_slice(plain);
+        let n = c.compress(format, input, output.at(to, room));
+        assert!(output.intact(), "level {level}: something was written outside of an output of {room} bytes");
+        assert!(input == plain, "level {level}: the input has changed");
+        n.map(|n| output.now()[..n].to_vec())
+    };
+
+    let packed = run(Place::End, Place::End, bound).expect("the bound is too small");
+    let n = packed.len();
+    // The best level is slow, and so are large inputs. Most of them don't go through all of this, but through one of each kind.
+    let all = plain.len() < if subject::less(level) > 1 { 10 } else { 30_000 } || t.rng.one_in(8);
+    // The same everywhere, whatever the compressor and the output buffer have been used for before
+    let mut more = [
+        (Place::Start, Place::End, n),
+        (Place::Middle(1), Place::Start, bound),
+        (Place::End, Place::Middle(3), n),
+        (Place::End, Place::End, n + t.rng.below(bound - n + 1)),
+    ];
+    t.rng.shuffle(&mut more);
+    for (from, to, room) in more.into_iter().take(if all { 4 } else { 1 }) {
+        let again = run(from, to, room);
+        assert!(again.as_ref() == Some(&packed), "level {level}: another result with {room} bytes of room");
+    }
+    // In smaller buffers, there is no room.
+    let rooms = if all { rooms.min(n) } else { 1 };
+    for k in 0..rooms {
+        let room = if rooms == n || k == 0 { n - 1 - k } else { t.rng.below(n) };
+        assert!(run(Place::End, Place::End, room).is_none(), "level {level}: {n} bytes fit in {room}");
+    }
+    let one = t.rng.below(t.variants.len());
+    for &v in if all { &t.variants } else { &t.variants[one..=one] } {
+        subject::limit_features(v);
+        assert!(run(Place::End, Place::End, bound).as_ref() == Some(&packed), "level {level}: features {v:#x}");
+    }
+    subject::limit_features(!0);
+
+    t.check_valid(format, &packed, plain);
+    t.check_judges(format, &packed, plain);
+    flushes::check(t, format, level, plain, &packed);
+}
+
+#[test]
+fn levels() {
+    let _alone = alone();
+    let levels = subject::levels();
+    assert!(Compressor::new(levels.end() + 1).is_none() && Compressor::new(u32::MAX).is_none());
+    assert!(Compressor::new(1 << 31).is_none());
+    levels.for_each(|l| assert!(Compressor::new(l).is_some()));
+}
+
+#[test]
+fn headers() {
+    all_cases(subject::levels().count() as u64, |t| {
+        let (level, plain) = (t.case as u32, b"plain");
+        let mut out = [0; 100];
+        let mut c = Compressor::new(level).unwrap();
+        c.compress(Format::Zlib, plain, &mut out).unwrap();
+        if let Some(zlib) = &t.zlib {
+            // The header says how hard the compressor has tried, in four steps.
+            let set = Settings { level: level.min(9) as i32, strategy: 0, mem: 8, window_bits: 15 };
+            assert_eq!(out[..2], zlib.compress(Format::Zlib, set, &[(plain, 0)])[..2], "level {level}");
+        }
+        c.compress(Format::Gzip, plain, &mut out).unwrap();
+        // No name and no time, so that the same input always gives the same file
+        assert_eq!(out[..8], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0], "level {level}");
+        // How hard it has tried: 2 is slowest, 4 is fastest, 0 says nothing. And an unknown system.
+        assert!([0, 2, 4].contains(&out[8]) && out[9] == 255, "level {level}: {:?}", &out[8..10]);
+    });
+}
+
+#[test]
+fn every_size() {
+    let levels = subject::levels().count() as u64;
+    all_cases(301 * levels, |t| {
+        let (n, level) = ((t.case / levels) as usize, (t.case % levels) as u32);
+        // The best level is slow.
+        let one = t.rng.pick(&FORMATS);
+        for format in FORMATS.into_iter().filter(|&format| subject::less(level) == 1 || format == one) {
+            let plain = data::any(&mut t.rng, n);
+            check(t, format, level, &plain, if n < 30 { 1000 } else { 5 });
+        }
+    });
+}
+
+#[test]
+fn block_types() {
+    // Small inputs for which it isn't obvious whether a stored, a static or a dynamic block is the best
+    let levels = subject::levels().count() as u64;
+    random_cases(1000 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        if !(t.case / levels).is_multiple_of(subject::less(level) as u64) {
+            return;
+        }
+        let max = t.rng.pick(&[300, 1000]);
+        let n = t.rng.range(1, max);
+        let (plain, format) = (data::make(&mut t.rng, 16, n), t.rng.pick(&FORMATS));
+        check(t, format, level, &plain, 1);
+    });
+}
+
+#[test]
+fn random_data() {
+    let levels = subject::levels().count() as u64;
+    random_cases(35 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 1 << 20]) / subject::less(level);
+        let plain = if t.rng.one_in(3) {
+            // Matches and literals as nobody would choose them, with codes that are as long as possible
+            random::valid(&mut t.rng, max).out
+        } else {
+            let n = if t.rng.one_in(2) { t.rng.skewed(max) } else { t.rng.below(max) };
+            data::any(&mut t.rng, n)
+        };
+        let format = t.rng.pick(&FORMATS);
+        check(t, format, level, &plain, 5);
+    });
+}
+
+#[test]
+fn around_limits() {
+    // Match finders work in parts of some KB, and leave small inputs to others: so all sizes near these limits. Then there
+    // are the sizes of stored blocks and of the window, and what 16 bits can count: a few near each of them.
+    const LARGE: [usize; 7] = [1 << 15, 65535, 1 << 16, 2 * 65535, 1 << 17, 3 * 65535, 1 << 18];
+    let levels = subject::levels().count() as u64;
+    let near = |n: usize| n - 3..=n + 3;
+    let some = (9..=14).flat_map(|k| [1 << k, 3 << (k - 1)]).flat_map(near).map(|n| n..=n);
+    let sizes: Vec<_> = some.chain(LARGE.map(near)).collect();
+    all_cases(sizes.len() as u64 * levels, |t| {
+        let (sizes, level) = (&sizes[(t.case / levels) as usize], (t.case % levels) as u32);
+        let mut kinds = [0, 1, 17];
+        t.rng.shuffle(&mut kinds);
+        for kind in kinds.into_iter().take(if subject::less(level) == 1 && *sizes.start() < 60_000 { 2 } else { 1 }) {
+            let n = t.rng.range(*sizes.start(), *sizes.end());
+            let (plain, format) = (data::make(&mut t.rng, kind, n), t.rng.pick(&FORMATS));
+            check(t, format, level, &plain, if subject::less(level) == 1 { 3 } else { 1 });
+        }
+    });
+}
+
+/// The same few bytes until there are `size` more
+fn add_run(r: &mut Rng, plain: &mut Vec<u8>, size: usize) {
+    let (from, period) = (plain.len(), r.pick(&[1, 1, 2, 3, 7, 40, 258, 300, 32768]));
+    plain.resize(from + period, 0);
+    r.fill(&mut plain[from..]);
+    while plain.len() < from + size {
+        let n = plain.len() - from;
+        plain.extend_from_within(from..from + n.min(size - n));
+    }
+}
+
+/// An input that repeats a few bytes from the start on gets the same offset whatever the one before it has ended with.
+#[test]
+fn short_periods() {
+    let _alone = alone();
+    let periodic = |period: usize| -> Vec<u8> { (0..5000).map(|i| (i % period * 7) as u8).collect() };
+    let mut out = [[0; 6000]; 2];
+    for level in subject::levels() {
+        let mut used = Compressor::new(level).unwrap();
+        for before in 2..=40 {
+            for period in (1..before).filter(|&period| before % period == 0) {
+                let (input, [ours, new]) = (periodic(period), &mut out);
+                used.compress(Format::Raw, &periodic(before), ours).unwrap();
+                let n = used.compress(Format::Raw, &input, ours).unwrap();
+                let wanted = Compressor::new(level).unwrap().compress(Format::Raw, &input, new).unwrap();
+                assert!(
+                    ours[..n] == new[..wanted],
+                    "level {level}, period {period} behind {before}: {n} bytes, not {wanted}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn long_runs() {
+    // The same few bytes for megabytes, so thousands of equal matches, beside data that keeps their codes from being short
+    let levels = subject::levels().count() as u64;
+    random_cases(2 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        if subject::less(level) > 1 && t.case >= levels {
+            return; // It is slow.
+        }
+        let mut plain = Vec::new();
+        for _ in 0..t.rng.range(1, 2) {
+            let size = t.rng.skewed(100_000);
+            plain.extend(data::any(&mut t.rng, size));
+            let size = t.rng.range(1 << 20, 3 << 20) / subject::less(level);
+            add_run(&mut t.rng, &mut plain, size);
+        }
+        plain.extend(data::any(&mut t.rng, 1000));
+        let format = t.rng.pick(&FORMATS);
+        check(t, format, level, &plain, 2);
+    });
+}
+
+#[test]
+fn longest_runs() {
+    // More matches of 258 bytes than 16 bits can count, for one of the fast levels and one of the middle ones. The best level never has
+    // so many in the same block.
+    let least = if small() { 1 << 20 } else { (1 << 16) * 258 };
+    all_cases(2, |t| {
+        let mut plain = data::any(&mut t.rng, 1000);
+        let (format, level) = (t.rng.pick(&FORMATS), [t.rng.range(1, 3), t.rng.range(4, 8)][t.case as usize]);
+        let level = (level as u32).min(*subject::levels().end());
+        let size = least + t.rng.below(1000);
+        add_run(&mut t.rng, &mut plain, size);
+        plain.extend(data::any(&mut t.rng, 1000));
+        check(t, format, level, &plain, 1);
+    });
+}
+
+#[test]
+fn only_just() {
+    // Noise in which some bytes are the same, just as many as it takes to make the output smaller. A block that ends there is
+    // nearly as large as if it were stored. If all blocks are like that, their sum still has to stay below the bound.
+    const SIZES: [usize; 8] = [10_000, 16384, 20_000, 32768, 40_000, 50_000, 65535, 100_000];
+    let levels = subject::levels().count() as u64;
+    random_cases(SIZES.len() as u64 * levels, |t| {
+        let (level, size) = ((t.case % levels) as u32, SIZES[(t.case / levels) as usize % SIZES.len()]);
+        let (mut c, mut plain) = (Compressor::new(level).unwrap(), Vec::new());
+        let mut out = vec![0; subject::compress_bound(Format::Raw, 400_000)];
+        for _ in 0..(100_000 / size / subject::less(level)).clamp(1, 2) {
+            let mut places: Vec<usize> = (plain.len()..plain.len() + size).collect();
+            plain.extend(data::make(&mut t.rng, 1, size));
+            t.rng.shuffle(&mut places);
+            let with = |n: usize| {
+                let mut v = plain.clone();
+                places[..n].iter().for_each(|&i| v[i] = 77);
+                v
+            };
+            let mut size_with = |n: usize| c.compress(Format::Raw, &with(n), &mut out).unwrap();
+            let (noise, mut too_few, mut enough) = (size_with(0), 0, size / 8);
+            while enough - too_few > 1 {
+                let n = (too_few + enough) / 2;
+                *if size_with(n) < noise { &mut enough } else { &mut too_few } = n;
+            }
+            plain = with(enough);
+        }
+        let format = t.rng.pick(&FORMATS);
+        check(t, format, level, &plain, 3);
+    });
+}
+
+#[test]
+fn code_limits() {
+    // Data whose best codes are longer than what DEFLATE allows
+    let levels = subject::levels().count() as u64;
+    const KINDS: [fn(&mut Rng) -> Vec<u8>; 3] = [data::long_lengths, data::long_offsets, data::long_precode];
+    all_cases(9 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        let make = KINDS[(t.case / levels) as usize % 3];
+        let (plain, format) = (make(&mut t.rng), t.rng.pick(&FORMATS));
+        check(t, format, level, &plain, 3);
+    });
+}
+
+/// Inputs whose compressed sizes are compared: 300,000 bytes of a kind of data, or many small pieces of it, where the
+/// headers of the blocks matter more. They are the same for every seed.
+fn samples(kind: usize, small: bool) -> Vec<Vec<u8>> {
+    let r = &mut Rng::for_case(1, "sizes", kind as u64);
+    let mut few = || 1 + (r.below(3000) >> r.below(5));
+    let lens: Vec<usize> = if small { (0..200).map(|_| few()).collect() } else { vec![300_000] };
+    lens.into_iter().map(|n| data::make(r, kind, n)).collect()
+}
+/// What every level makes of all of them together
+fn sizes_of(samples: &[Vec<u8>]) -> Vec<usize> {
+    let size = |level| {
+        let mut c = Compressor::new(level).unwrap();
+        let size = |plain: &Vec<u8>| {
+            let mut output = vec![0; subject::compress_bound(Format::Raw, plain.len())];
+            c.compress(Format::Raw, plain, &mut output).unwrap()
+        };
+        samples.iter().map(size).sum()
+    };
+    subject::levels().map(size).collect()
+}
+
+/// The CPU features with which each kind of match finders works, as far as this computer can run it: those for AVX2, for NEON,
+/// and the ones without vectors. The levels from 4 on have the same output with AVX2 and NEON. Without vectors, levels 6 to 8 look
+/// for more matches where there are no others than on x86-64, so these CPUs have their own lines. WebAssembly with SIMD has the finders
+/// for NEON.
+fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
+    const AVX2: u32 = 1 << 2;
+    let (mut all, mut none) = (t.variants[0], t.variants[t.variants.len() - 1]);
+    if !subject::shows_features() {
+        // It has to find what this crate finds: with another finder, some sizes are larger.
+        all = zmash::internals::cpu_features();
+        none = all;
+    }
+    if cfg!(any(all(target_arch = "aarch64", target_endian = "little"), target_feature = "simd128")) {
+        return vec![("neon", all)];
+    }
+    let mut finders = vec![];
+    if cfg!(target_arch = "x86_64") && all & AVX2 != 0 {
+        finders.push(("avx2", all));
+    }
+    if !cfg!(target_arch = "x86_64") {
+        finders.push(("other", none));
+    } else if none & AVX2 == 0 {
+        finders.push(("plain", none));
+    }
+    finders
+}
+
+/// For each kind of finders, two lines for each level, with large inputs and with small ones: a size for each kind of data
+const FILE: &str = include_str!("sizes.txt");
+const SETS: [(&str, bool); 2] = [("large", false), ("small", true)];
+
+fn in_file(finder: &str, level: usize, set: &str, kind: usize) -> Option<usize> {
+    let line = FILE.lines().find_map(|l| l.strip_prefix(&format!("{finder} {level} {set}:")))?;
+    line.split_whitespace().nth(kind).map(|n| n.parse().unwrap())
+}
+
+/// A mistake in a match finder doesn't make the output wrong, only larger. That shows if it is compared with what the same
+/// level made before.
+#[test]
+fn sizes_before() {
+    let make = |finder: u32, kind: usize, small: bool| {
+        subject::limit_features(finder);
+        let sizes = sizes_of(&samples(kind, small));
+        subject::limit_features(!0);
+        sizes
+    };
+    if std::env::var_os("UPDATE").is_some() {
+        // Lines for finders that don't work on this computer stay.
+        let mut lines: Vec<String> = FILE.lines().map(String::from).collect();
+        for (name, features) in finders(&Tester::new("sizes")) {
+            lines.retain(|l| !l.starts_with(name));
+            let all =
+                SETS.map(|(_, small)| (0..data::NUM_FIXED).map(|kind| make(features, kind, small)).collect::<Vec<_>>());
+            for level in 0..subject::levels().count() {
+                for ((set, _), sizes) in SETS.iter().zip(&all) {
+                    let sizes: String = sizes.iter().map(|s| format!(" {}", s[level])).collect();
+                    lines.push(format!("{name} {level} {set}:{sizes}"));
+                }
+            }
+        }
+        lines.sort();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/all/sizes.txt");
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+        return;
+    }
+    let exact = std::env::var_os("EXACT").is_some();
+    all_cases(2 * data::NUM_FIXED as u64, |t| {
+        let (kind, (set, small)) = (t.case as usize / 2, SETS[t.case as usize % 2]);
+        for (name, features) in finders(t) {
+            for (level, now) in make(features, kind, small).into_iter().enumerate() {
+                let before = in_file(name, level, set, kind);
+                let fine = match before {
+                    // The highest level makes the same on every CPU, also with 32 bits.
+                    Some(before) if exact || level + 1 == subject::levels().count() => now == before,
+                    Some(before) => now <= before + before / 200 + 10,
+                    None => !exact,
+                };
+                let again = "If that is how it should be: UPDATE=1 cargo test --release sizes_before";
+                assert!(fine, "{name}: level {level} makes {now} bytes, and sizes.txt says {before:?}. {again}");
+            }
+        }
+    });
+}
+
+#[test]
+fn sizes() {
+    // This compares with other libraries. Where zlib-ng stands in for zlib, its levels have other sizes.
+    all_cases(2 * data::NUM_KINDS as u64, |t| {
+        let Some(zlib) = t.zlib.as_ref().filter(|z| !z.version.contains("ng")) else { return };
+        let (kind, (set, small)) = (t.case as usize / 2, SETS[t.case as usize % 2]);
+        let samples = samples(kind, small);
+        let by_zlib = [1, 9].map(|level| {
+            let set = Settings { level, strategy: 0, mem: 8, window_bits: 15 };
+            samples.iter().map(|plain| zlib.compress(Format::Raw, set, &[(plain, 0)]).len()).sum::<usize>()
+        });
+        let name = format!("data {kind:2} {}", if small { "small" } else { "large" });
+        for r in &t.judges {
+            let one = |level, plain: &Vec<u8>| r.compress(Format::Raw, level, plain).map_or(0, |s| s.len());
+            let all = |&level: &i32| samples.iter().map(|plain| one(level, plain)).sum();
+            println!("{name}, {}: {:?}", r.name, r.levels.iter().map(all).collect::<Vec<usize>>());
+        }
+        for (finder, features) in finders(t) {
+            // `sizes_before` finds out whether what the file says is still true.
+            let known = (0..subject::levels().count()).map(|level| in_file(finder, level, set, kind));
+            let sizes = known.collect::<Option<Vec<usize>>>().unwrap_or_else(|| {
+                subject::limit_features(features);
+                let sizes = sizes_of(&samples);
+                subject::limit_features(!0);
+                sizes
+            });
+            println!("{name}, {finder}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
+            // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
+            // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
+            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large).
+            // One more byte for each input is no fault.
+            let (top, more) = (sizes.len() - 1, samples.len().max(100));
+            for level in 1..=top {
+                // The first level writes short inputs with the static codes. Where few different bytes are in use, others save much more.
+                let tenths = if level == 1 && small { 17 } else { 13 };
+                let limit =
+                    if level == top && top > 3 { by_zlib[1] * 21 / 20 } else { by_zlib[0] * tenths / 10 } + more;
+                assert!(
+                    sizes[level] <= limit,
+                    "{finder}, level {level} is bad: {sizes:?}, but zlib -1 and -9 make {by_zlib:?}"
+                );
+                let below = sizes[level - 1] * 11 / 10 + 100;
+                assert!(sizes[level] <= below, "{finder}, level {level} is worse than the one before: {sizes:?}");
+            }
+            // The best level begins with prices of its own, not with what the others find, so it can be a bit worse than one of them.
+            let least = sizes.iter().min().unwrap() * 51 / 50 + 10;
+            assert!(sizes[top] <= least, "{finder}: the best level isn't the best: {sizes:?}");
+        }
+    });
+}
+
+#[test]
+fn reuse() {
+    // One compressor for all kinds of inputs, compared with new ones
+    let levels = subject::levels().count() as u64;
+    random_cases(10 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        let mut old = Compressor::new(level).unwrap();
+        for _ in 0..30 {
+            let max = t.rng.pick(&[100, 5000, 100_000]);
+            let n = t.rng.skewed(max);
+            let plain = data::any(&mut t.rng, n);
+            let format = t.rng.pick(&FORMATS);
+            let bound = subject::compress_bound(format, n);
+            let (mut a, mut b) = (vec![1; bound], vec![2; bound]);
+            if t.rng.one_in(4) {
+                // This one fails.
+                let room = t.rng.below(n.clamp(1, 1000));
+                old.compress(format, &plain, &mut a[..room]);
+            }
+            let (x, y) = (
+                old.compress(format, &plain, &mut a),
+                Compressor::new(level).unwrap().compress(format, &plain, &mut b),
+            );
+            assert!(
+                x.is_some() && x == y && a[..x.unwrap()] == b[..x.unwrap()],
+                "level {level}: another result after reuse"
+            );
+        }
+    });
+}
+
+/// Some data and what a new compressor makes of them
+struct Sample {
+    format: Format,
+    plain: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+fn sample(r: &mut Rng, level: u32, size: usize) -> Sample {
+    let (n, format) = (r.below(size), r.pick(&FORMATS));
+    let mut plain = data::any(r, n);
+    if r.one_in(4) {
+        // This may look like what is behind the end of another one.
+        let zeros = r.below(20).min(n);
+        plain[..zeros].fill(0);
+        plain[n - zeros..].fill(0);
+    }
+    let mut packed = vec![0; subject::compress_bound(format, n)];
+    let n = Compressor::new(level).unwrap().compress(format, &plain, &mut packed).unwrap();
+    packed.truncate(n);
+    Sample { format, plain, packed }
+}
+
+/// The fast levels have a mode for tables of numbers. They find out that this is one, whatever a piece of it begins with. (In a few
+/// pieces, they don't, because two strings share a place in a small table.) The first level only has it for more than 4 KB.
+#[test]
+fn tables() {
+    let table: Vec<u8> = (0..20_000u32).flat_map(|i| [(i * 3 + 70_000).to_be_bytes(), [0, 0, 7, 1]].concat()).collect();
+    all_cases(3, |t| {
+        for &v in &t.variants {
+            subject::limit_features(v);
+            let (mut c, mut out) = (Compressor::new(t.case as u32 + 1).unwrap(), [0; 9000]);
+            let len = if t.case == 0 { 20_000 } else { 4096 };
+            let pieces = (0..1000).map(|i| c.compress(Format::Raw, &table[i..][..len], &mut out).unwrap());
+            let size = pieces.sum::<usize>() / 1000;
+            assert!(size < len * 13 / 50, "level {}, features {v:#x}: {size} bytes for a piece", t.case + 1);
+        }
+        subject::limit_features(!0);
+    });
+}
+
+#[test]
+fn many_streams() {
+    // One compressor for thousands of streams. Match finders may count positions on from one stream to the next, and
+    // start again after some KB or MB. Then nothing old may look like a part of the new stream, even if it has the same
+    // bytes: so these are always the same few streams, in any order.
+    const SIZES: [(usize, usize); 3] = [(200, 10_000), (3000, 2500), (20_000, 500)];
+    let levels = subject::levels().count() as u64;
+    all_cases(2 * SIZES.len() as u64 * levels, |t| {
+        let (level, i) = ((t.case % levels) as u32, (t.case / levels) as usize);
+        let (size, count) = SIZES[i % SIZES.len()];
+        // The newest code, and the plain one
+        subject::limit_features(t.variants[if i < SIZES.len() { 0 } else { t.variants.len() - 1 }]);
+        let samples: Vec<_> = (0..40).map(|_| sample(&mut t.rng, level, size)).collect();
+        let (mut c, mut d) = (Compressor::new(level).unwrap(), Decompressor::new());
+        let (mut out, mut back) = (vec![0; subject::compress_bound(Format::Gzip, size)], vec![0; size]);
+        // The best level is slow, and it begins anew with each stream.
+        let count = if subject::less(level) > 1 { count / 20 } else { count };
+        for i in 0..if small() { 100 } else { count } {
+            let Sample { format, plain, packed } = &samples[t.rng.below(samples.len())];
+            if t.rng.one_in(10) {
+                // This one stops somewhere in the middle.
+                let room = t.rng.below(packed.len());
+                assert_eq!(c.compress(*format, plain, &mut out[..room]), None, "level {level}, room for {room} bytes");
+                continue;
+            }
+            let (n, back) = (c.compress(*format, plain, &mut out), &mut back[..plain.len()]);
+            let same = n.is_some_and(|n| out[..n] == packed[..]);
+            assert!(same, "level {level}, stream {i} with {} bytes: a new compressor makes another one", plain.len());
+            let all = Decompressed { read: packed.len(), written: plain.len() };
+            assert_eq!(d.decompress(*format, packed, back), Ok(all), "level {level}, stream {i}");
+            assert!(back == plain, "level {level}, stream {i}: wrong output");
+        }
+        subject::limit_features(!0);
+    });
+}

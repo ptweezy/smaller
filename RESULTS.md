@@ -63,7 +63,7 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 
 ### Not in this test
 
-- Files of very long matches at level 1: other libraries can be faster (see [the design](docs/design.md#5-long-matches-one-finder-for-levels-1-to-8)).
+- Files of very long matches at level 1: other libraries can be faster (see [the design](docs/design.md#5-long-matches-one-finder-for-levels-1-to-9)).
 - CPUs without AVX2 or NEON. On a Core i5-12400T with SSE2 alone, decompression has 95% of libdeflate's speed with 64 KB and more, and is faster from 4 KB down. Compression has a smaller lead there: with files of 1 MB, about 1.5× at levels 1 to 3, and 2× at levels 4 to 8. With 4 KB at level 1, libdeflate + PRs is 1.2 times as fast, with smaller output.
 
 ### Not about speed
@@ -71,8 +71,8 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | What | Now | Goal |
 |---|---|---|
 | Smallest output, files of 1 MB | in total, smaller than with any single setting of another library but ECT's slowest one, but not than the best of all their settings for [each file](#smallest-output) | smaller with every file |
-| Size of the library, x86-64 | 76 KB | at most 78 KB with everything that is planned |
-| Size of the library, macOS | 60 KB | less than libdeflate, which has 52 KB |
+| Size of the library, x86-64 | 78 KB | not larger, with everything that is planned |
+| Size of the library, macOS | 62 KB | less than libdeflate, which has 52 KB |
 
 ## All CPUs
 
@@ -111,7 +111,7 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | Level 6 | 12.1× | 11.6× | 10.9× | 10.0× | 12.0× | 11.7× | 13.0× |
 | Level 7 | 9.84× | 9.39× | 8.90× | 8.01× | 9.65× | 9.52× | 9.73× |
 | Level 8 | 7.79× | 7.42× | 7.05× | 5.98× | 7.53× | 7.50× | 7.76× |
-| Level 9 | smallest | smallest | smallest | - | smallest | smallest | smallest |
+| Level 10 | smallest | smallest | smallest | - | smallest | smallest | smallest |
 | **Compression, small inputs** |  |  |  |  |  |  |  |
 | 4 KB, level 1 | 1.78× | 1.82× | 1.72× | **0.95×** | 1.73× | 1.78× | 1.48× |
 | 1 KB, level 1 | 2.63× | 2.65× | 2.61× | 5.90× | 2.64× | 2.73× | 2.71× |
@@ -121,10 +121,10 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | 1 KB, level 8 | 1012.5× | 940.5× | 898.4× | smallest | 958.4× | 954.3× | 1033.6× |
 | 256 bytes, level 8 | 1137.9× | 1049.6× | 1024.8× | smallest | 1032.7× | 1028.4× | 1339.7× |
 | 64 bytes, level 8 | 2.03× | 2.09× | 2.17× | 1.84× | 2.15× | 2.16× | 2.06× |
-| 4 KB, level 9 | 4.42× | 3.77× | 3.91× | - | 4.36× | 4.37× | 2.15× |
-| 1 KB, level 9 | smallest | smallest | smallest | - | smallest | smallest | smallest |
-| 256 bytes, level 9 | smallest | smallest | smallest | - | smallest | smallest | smallest |
-| 64 bytes, level 9 | 7.53× | 14.3× | 13.1× | - | 9.63× | 17.9× | 15.6× |
+| 4 KB, level 10 | 4.42× | 3.77× | 3.91× | - | 4.36× | 4.37× | 2.15× |
+| 1 KB, level 10 | smallest | smallest | smallest | - | smallest | smallest | smallest |
+| 256 bytes, level 10 | smallest | smallest | smallest | - | smallest | smallest | smallest |
+| 64 bytes, level 10 | 7.53× | 14.3× | 13.1× | - | 9.63× | 17.9× | 15.6× |
 | **Checksums** |  |  |  |  |  |  |  |
 | CRC-32, 1 MB | 0.98× | 1.00× | 1.00× | - | 1.00× | 0.99× | 1.00× |
 | CRC-32, 1 KB | 1.00× | 1.00× | 1.05× | - | 1.02× | 1.04× | **0.86×** |
@@ -159,7 +159,7 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | Level 6 | 9.62× | 9.72× | 7.21× | 6.68× | 7.17× | 5.80× |
 | Level 7 | 7.60× | 7.72× | 5.80× | 5.17× | 5.59× | 4.21× |
 | Level 8 | 6.03× | 6.14× | 4.65× | 3.93× | 4.39× | 3.10× |
-| Level 9 | smallest | smallest | smallest | smallest | smallest | smallest |
+| Level 10 | smallest | smallest | smallest | smallest | smallest | smallest |
 | **Compression, small inputs** |  |  |  |  |  |  |
 | 4 KB, level 1 | 2.24× | 2.17× | 1.63× | 1.66× | 1.62× | 1.36× |
 | 1 KB, level 1 | 2.99× | 2.93× | 2.21× | 2.26× | 2.42× | 2.05× |
@@ -169,10 +169,10 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | 1 KB, level 8 | 1115.3× | 902.3× | 937.8× | 763.3× | 799.7× | 773.6× |
 | 256 bytes, level 8 | 1233.8× | 1066.4× | 1106.7× | 871.4× | 984.5× | 1036.4× |
 | 64 bytes, level 8 | 2.56× | 2.53× | 2.35× | 2.26× | 2.45× | 2.52× |
-| 4 KB, level 9 | 4.21× | 4.14× | 4.23× | 3.86× | 4.09× | 4.22× |
-| 1 KB, level 9 | smallest | smallest | smallest | smallest | smallest | smallest |
-| 256 bytes, level 9 | smallest | smallest | smallest | smallest | smallest | smallest |
-| 64 bytes, level 9 | 9.56× | 9.17× | 16.8× | 15.9× | 10.6× | 15.0× |
+| 4 KB, level 10 | 4.21× | 4.14× | 4.23× | 3.86× | 4.09× | 4.22× |
+| 1 KB, level 10 | smallest | smallest | smallest | smallest | smallest | smallest |
+| 256 bytes, level 10 | smallest | smallest | smallest | smallest | smallest | smallest |
+| 64 bytes, level 10 | 9.56× | 9.17× | 16.8× | 15.9× | 10.6× | 15.0× |
 | **Checksums** |  |  |  |  |  |  |
 | CRC-32, 1 MB | 1.07× | 0.99× | 1.26× | 1.42× | 1.47× | 1.08× |
 | CRC-32, 1 KB | 1.01× | **0.92×** | 1.31× | 1.24× | 1.06× | 1.20× |
@@ -238,17 +238,17 @@ Files of 1 MB, sorted by the size of the output:
 | libdeflate + PRs, level 12 | 2.934 | 18 | 16 | 12 | 10 | 12 | 12 | 6.1 | 19 | 13 | 13 | 11 | 6.0 | 2.8 |
 | Zopfli, level 15 | 2.940 | 0.46 | 0.45 | 0.33 | - | 0.36 | 0.33 | 0.21 | 0.54 | 0.38 | 0.41 | 0.33 | 0.17 | 0.08 |
 | ECT, level 9 | 2.943 | 0.82 | 0.78 | 0.62 | - | 0.61 | 0.58 | 0.41 | 0.75 | 0.55 | 0.76 | 0.60 | 0.28 | 0.15 |
-| **zmash, level 9** | 2.947 | **2.4** | **2.2** | **1.9** | - | **2.1** | **1.9** | **1.0** | **2.6** | **1.9** | **2.0** | **1.7** | **0.95** | **0.45** |
+| **zmash, level 10** | 2.947 | **2.4** | **2.2** | **1.9** | - | **2.1** | **1.9** | **1.0** | **2.6** | **1.9** | **2.0** | **1.7** | **0.95** | **0.45** |
 <!-- end -->
 
 ## Smallest output
 
-Level 9 beside the strongest settings of the others, for 1 MB of each file. The smallest other output is the best one of libdeflate + PRs -12, 7-Zip -10, Zultra, Zopfli -15 and ECT -9, -10060 and -30250. That last one takes about 100 times as long as level 9.
+Level 10 beside the strongest settings of the others, for 1 MB of each file. The smallest other output is the best one of libdeflate + PRs -12, 7-Zip -10, Zultra, Zopfli -15 and ECT -9, -10060 and -30250. That last one takes about 100 times as long as level 10.
 
 <!-- cpus.py smallest -->
-With 7 of 30 files, no other library's output is smaller. On average, the output is 0.06% larger than the best of all others for each file, and at most 0.39% larger (table.xml). In total over all files, level 9's output is larger than that of ECT -30250 (by 0.02%), and smaller than that of all other settings, by 0.08% (ECT -10060) to 1.41% (Zultra -1).
+With 7 of 30 files, no other library's output is smaller. On average, the output is 0.06% larger than the best of all others for each file, and at most 0.39% larger (table.xml). In total over all files, level 10's output is larger than that of ECT -30250 (by 0.02%), and smaller than that of all other settings, by 0.08% (ECT -10060) to 1.41% (Zultra -1).
 
-| File | Ratio | zmash, level 9 | Smallest other output | Made by | Difference |
+| File | Ratio | zmash, level 10 | Smallest other output | Made by | Difference |
 |---|---:|---:|---:|---:|---:|
 | dickens | 2.752 | 381,029 | 380,643 | ECT -30250 | **+0.10%** |
 | mozilla | 3.635 | 288,462 | 288,059 | ECT -30250 | **+0.14%** |

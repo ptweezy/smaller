@@ -1,0 +1,57 @@
+[workspace]
+members = ["capi", "wasm"]
+default-members = ["."] # Build the others on their own (-p zmash-capi): together, all would get the "std" feature.
+exclude = ["bench", "fuzz"]
+
+[package]
+name = "zmash"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100" # recent on purpose: it can do more without unsafe code
+description = "DEFLATE, zlib and gzip (early work in progress)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ptweezy/zmash"
+# What the crate's package has: all that one needs to use it, and to test it. ci/release/crate.sh tries this out.
+include = ["/src/**/*.rs", "/tests/all/**", "/tests/util/**", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+publish = false
+
+[features]
+default = ["std"]
+# Finds the features of ARM CPUs at run time. Without it, or the next one, only those that the target always has are used.
+# It also has what works with the traits of std::io.
+std = []
+# Does the same without Rust's standard library, with functions of the operating system's C library. The C interface uses this.
+libc = []
+# Counters for examples/profile.rs, not for use
+prof = []
+# Every check that fails says where, for ci/exhaustive/panics.py, not for use
+places = []
+
+[lints.rust]
+# For tests: RUSTFLAGS=--cfg=zmash_narrow compiles what is for 32-bit CPUs without SIMD on all others, too.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zmash_narrow)"] }
+
+[lints.clippy]
+precedence = "allow" # `a << 6 | b` is how all code for bits is written here
+needless_range_loop = "allow" # many loops use their index for several arrays, and for positions
+
+[[example]]
+name = "profile"
+required-features = ["prof"]
+
+[[example]]
+name = "stages"
+required-features = ["prof"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# So that cargo test takes about as long as with --release, but with debug assertions
+[profile.test]
+opt-level = 2

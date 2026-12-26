@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 /// `base` is the position of the window. This goes on behind `to` until the last 8 slots are done.
 ///
 /// It empties one entry of the table before it begins, and again at the end: the fast version has nothing better to do then.
-pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, hits: &mut Hits) -> usize {
+pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, lists: &mut Lists) -> usize {
     let bytes = |p: usize| b.string(p);
     let (mut n, mut last) = (0, 0);
     table[SPARE] = 0;
@@ -26,8 +26,8 @@ pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Tab
         let offset = new.wrapping_sub(old);
         let offset = if offset <= WINDOW_SIZE as u32 { offset as u16 } else { 0 };
         if offset != 0 && offset != last {
-            hits.here[n] = (p - BACK - (b.strings >> 31) as usize) as u16;
-            hits.there[n] = hits.here[n] - offset;
+            let here = (p - BACK - (b.strings >> 31) as usize) as u16;
+            (lists.list(HERE)[n], lists.list(THERE)[n]) = (here.to_le_bytes(), (here - offset).to_le_bytes());
             n += 1;
         }
         last = offset;
@@ -37,16 +37,16 @@ pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Tab
 }
 
 /// Compares 32 bytes around each of the first `n` hits.
-pub(super) fn compare(w: &Window, step: usize, n: usize, hits: &mut Hits) {
-    let mut last = hits.here[0];
+pub(super) fn compare(w: &Window, step: usize, n: usize, lists: &mut Lists) {
+    let mut last = lists.get(HERE, 0);
     for i in 0..n {
-        let (here, there) = (hits.here[i], hits.there[i]);
-        let same = |k: &usize| w[here as usize + k] == w[there as usize + k];
+        let (here, there) = (lists.get(HERE, i), lists.get(THERE, i));
+        let same = |k: &usize| w[here + k] == w[there + k];
         let front = (1..16).rev().take_while(same).count();
         let to = 15 + (16..32).take_while(same).count();
-        let slots = ((here - last) as usize / step).min(FAR);
-        let cheaper = CHEAPER[(((here - there) >> 8) as u8).leading_zeros() as usize];
-        hits.reach[i] = [16 * slots as u8 + front as u8, 8 * to as u8 + cheaper];
+        let slots = ((here - last) / step).min(FAR);
+        let cheaper = (((here - there) >> 8) as u8).leading_zeros() as u8 * CHEAPER / 16;
+        lists.list(REACH)[i] = [16 * slots as u8 + front as u8, 8 * to as u8 + cheaper];
         last = here;
     }
 }
@@ -62,12 +62,14 @@ struct Way {
 
 /// Goes through the `n` hits of each lane, and finds out which of them are worth it after the best one of three ways up to
 /// there. Each time, a new way begins, which is better than all before it.
-pub(super) fn choose(hits: &Hits, step: usize, cost: u8, n: usize, rows: &mut Rows) {
+pub(super) fn choose(lists: &mut Lists, step: usize, cost: u8, n: usize, rows: &mut Rows) {
     for lane in 0..LANES {
         let mut ways = [Way { more: 0, reach: 0 }, Way { more: 255, reach: 0 }, Way { more: 255, reach: 0 }];
         for row in 0..n {
-            let [near, far] = hits.reach[lane * n + row];
-            ways.iter_mut().for_each(|w| w.reach = w.reach.saturating_sub(DISTANCES[step][near as usize / 16]));
+            let [near, far] = lists.list(REACH)[lane * n + row];
+            let slots = near / 16;
+            let distance = if slots as usize == FAR { 255 } else { (slots * step as u8).saturating_mul(8) };
+            ways.iter_mut().for_each(|w| w.reach = w.reach.saturating_sub(distance));
             // The match starts after the end of the way's last one. All bytes up to there are a loss.
             let costs = ways.map(|w| w.reach.max(8 * (15 - near % 16)).saturating_add(w.more));
             let mut best = 0;
@@ -110,13 +112,13 @@ pub(super) fn trace(n: usize, rows: &mut Rows) {
 /// Adds the matches that were chosen to the list. Those that go on behind what was compared are followed until `to`, 32 bytes at
 /// a time. If some of them are in one that has been followed, then only the last one can go on behind that. Then each match starts
 /// where all before it have ended, if that is later, and is left out if fewer than 3 bytes remain.
-pub(super) fn collect(b: &Batch, to: usize, hits: &Hits, n: usize, rows: &Rows, found: &mut Found) {
+pub(super) fn collect(b: &Batch, to: usize, lists: &mut Lists, n: usize, rows: &Rows, found: &mut Found) {
     let mut chosen = Vec::new();
     for lane in 0..LANES {
         for i in (0..n).filter(|row| rows.taken[row / 8][lane] >> (row % 8) & 1 != 0).map(|row| lane * n + row) {
-            let (here, [near, far]) = (hits.here[i] as usize + 1, hits.reach[i]);
-            let (start, end) = (here + 15 - near as usize % 16, here + far as usize / 8);
-            chosen.push((start, end, (hits.here[i] - hits.there[i]) as usize, far / 8 == 31));
+            let [here, there] = [HERE, THERE].map(|list| lists.get(list, i));
+            let [near, far] = lists.list(REACH)[i];
+            chosen.push((here + 16 - near as usize % 16, here + 1 + far as usize / 8, here - there, far / 8 == 31));
         }
     }
     let mut done = 0;

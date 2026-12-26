@@ -1,0 +1,244 @@
+# Builds all packages, tests them and the library in every way that there is, and puts together what a release has.
+# release.yml and nightly.yml call this, so every night is a rehearsal of a release, except for what ci/nights.py leaves out. It can't
+# publish anything.
+#
+# The order is there for safety. No test starts before all packages are built and have their checksums, because some tests run
+# code of other people. docs/releasing.md says more about it. If a package can't be built, a release stops there. A night still
+# runs the tests that don't need any, to find as much as possible.
+#
+# The long tests wait for the short ones, however those end. An account gets 20 machines at once for all of its repositories, and
+# a night takes at most 9 of them. So each workflow has a limit for its own jobs then, "max-parallel": 3 for the exhaustive tests,
+# 2 for the systems, 2 for the emulators, and 1 each for the performance and the bundles, whose tests go on beside the others. A
+# release takes what it can get.
+name: Everything
+
+on:
+  workflow_call:
+    inputs:
+      only:
+        description: Only the jobs and platforms whose names match this regular expression
+        type: string
+        default: ''
+      work:
+        description: This many times the usual amount of work for the exhaustive tests
+        type: number
+        default: 1
+      seed:
+        description: Seed for their random numbers (a new one if this is empty)
+        type: string
+        default: ''
+    outputs:
+      seal:
+        description: The checksum of the files of the release, which are in the artifact "release" (see ci/release/files.py)
+        value: ${{ jobs.notes.outputs.seal }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # These two make what other people will run. Nothing from a cache gets into it, and nothing else that isn't checked.
+  packages:
+    name: Packages
+    permissions:
+      contents: read
+    cache-mode: none
+    uses: $/.github/workflows/packages.yml
+    with:
+      only: ${{ inputs.only }}
+      test: false # Their tests run programs that come from elsewhere, so they are further down.
+
+  bundles:
+    name: Bundles
+    permissions:
+      contents: read
+    cache-mode: none
+    uses: $/.github/workflows/bundles.yml
+    with:
+      only: ${{ inputs.only }}
+      test: false
+
+  # From here on, nobody can change a package without being noticed.
+  files:
+    name: Checksums
+    needs: [packages, bundles]
+    if: ${{ !failure() && !cancelled() }} # A job is also skipped if "only" doesn't choose any of those that it needs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    cache-mode: none
+    outputs:
+      seal: ${{ steps.seal.outputs.seal }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: built/packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundles-*
+          path: built/bundles
+      - name: A compiler as new as the one that made the packages, because it says for which platforms there have to be some
+        if: inputs.only == ''
+        run: |
+          rust=$(find built -name '*.json' -exec jq -r '.rustc // empty' {} + | cut -d' ' -f2 | sort -V | tail -1)
+          rustup toolchain install "$rust" --profile minimal && rustup default "$rust"
+      - run: ci/release/source.sh built/source
+      - run: ci/release/files.py collect files ${ALL:+--all} built
+        env:
+          ALL: ${{ inputs.only == '' && 'yes' || '' }}
+      - id: seal
+        run: ci/release/files.py seal files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: files
+          overwrite: true # If this job is started again, there must not be two with the same name.
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  package-tests:
+    name: Tests of the packages
+    needs: [packages, files]
+    if: ${{ !failure() && !cancelled() && (inputs.only == '' || needs.packages.outputs.packages != '0') }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/packages.yml
+    with:
+      only: ${{ inputs.only }}
+      reuse: true
+
+  bundle-tests:
+    name: Tests of the bundles
+    needs: files
+    if: ${{ !failure() && !cancelled() }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/bundles.yml
+    with:
+      only: ${{ inputs.only }}
+      reuse: true
+
+  test:
+    name: Tests
+    needs: [files, package-tests]
+    if: ${{ !cancelled() && inputs.only == '' && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/test.yml
+
+  emulators:
+    name: Emulators
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && needs.files.result == 'success' }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/emulators.yml
+    with:
+      only: ${{ inputs.only }}
+      reuse: true
+
+  systems:
+    name: Systems
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && needs.files.result == 'success' }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/systems.yml
+    with:
+      only: ${{ inputs.only }}
+      reuse: true
+
+  exhaustive:
+    name: Exhaustive tests
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/exhaustive.yml
+    with:
+      only: ${{ inputs.only }}
+      work: ${{ inputs.work }}
+      seed: ${{ inputs.seed }}
+
+  performance:
+    name: Performance
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/performance.yml
+    with:
+      only: ${{ inputs.only }}
+
+  # The files, the text, and the list of platforms with what was tested on each, as a release would have them
+  notes:
+    name: Notes
+    needs: [files, package-tests, bundle-tests, test, emulators, systems, exhaustive, performance]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    cache-mode: none
+    outputs:
+      seal: ${{ steps.seal.outputs.seal }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Has everything run?
+        if: inputs.only == ''
+        run: |
+          missing=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")
+          [ -z "$missing" ] || { echo "A release needs all parts, but not all have run: $missing"; exit 1; }
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          path: results/tested # not merged: files of several jobs have the same names
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: performance-*
+          path: results/performance
+      - name: Are the packages still the same?
+        run: ci/release/files.py check files "$SEAL"
+        env:
+          SEAL: ${{ needs.files.outputs.seal }}
+      - name: Does the compressor make the same bytes on all platforms?
+        if: inputs.only == '' || hashFiles('results/tested/**/*.output') != ''
+        run: ci/exhaustive/same.py results/tested
+      - name: The text of the release, and what the last one had and this one hasn't
+        run: |
+          before=before.json
+          curl -sSfL --retry 5 -o $before "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/packages.json" || { before=; echo "There is no release to compare with."; }
+          mkdir -p results
+          ci/release/notes.py ${before:+--before $before} files results | tee summary
+      - id: seal
+        run: ci/release/files.py seal files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: files
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Rehearse the last step
+        run: |
+          { echo; ci/release/publish.sh -n "v$(ci/release/version.py)" files "$SEAL"; } | tee -a summary
+          { cat summary; echo; cat files/NOTES.md; } >>"$GITHUB_STEP_SUMMARY"
+        env:
+          SEAL: ${{ steps.seal.outputs.seal }}

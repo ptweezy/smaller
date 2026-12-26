@@ -1,0 +1,202 @@
+# Whether a change makes the library slower or larger. ci/performance/README.md says how, and what this can and can't see.
+name: Performance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs whose names match this regular expression, for example compare-x86_64
+        type: string
+        default: ''
+      old:
+        description: The version to compare with (branch, tag or commit). Without it, the last release
+        type: string
+        default: ''
+      others:
+        description: Time other libraries, too. That takes most of an hour
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: ''
+      old:
+        type: string
+        default: ''
+      others:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# A new version of a pull request takes the place of the one before. On the main branch, every step counts.
+concurrency:
+  group: performance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # Not after a push and for a pull request: then it is always the same two jobs.
+  plan:
+    name: Plan
+    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref_type == 'tag') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    cache-mode: none
+    outputs:
+      compare: ${{ steps.plan.outputs.compare }}
+      others: ${{ steps.plan.outputs.others }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/performance/test.py # so that nobody trusts a script that lets everything pass
+      - id: plan
+        env:
+          ONLY: ${{ inputs.only }}
+          OTHERS: ${{ inputs.others }}
+        run: ci/performance/plan.py | tee -a "$GITHUB_OUTPUT"
+
+  # This version beside another one. The first of these jobs also looks at what isn't about time: how large the code is on several
+  # platforms, how much memory it needs, and how many instructions.
+  compare:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.compare != '[]' }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.workflow == 'Nightly' && 1 || 20 }} # everything.yml says why.
+      matrix:
+        include: >-
+          ${{ fromJSON(needs.plan.outputs.compare ||
+          '[{"name": "compare-x86_64", "machine": "ubuntu-24.04"}, {"name": "compare-aarch64", "machine": "ubuntu-24.04-arm"}]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
+      - run: bench/machine.sh | tee machine.txt
+      - name: Test data and zlib (from the cache)
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          # the same as in run.yml and benchmark.yml
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+          restore-keys: bench-${{ runner.arch }}-${{ matrix.machine }}-
+      - name: Test data and zlib
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bench/setup.sh ~/bench-data
+      - name: Keep them for the next time
+        if: steps.cache.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Which version is the other one?
+        env:
+          OLD: ${{ inputs.old }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: old=$(ci/performance/plan.py --old) && echo "OLD=$old" | tee -a "$GITHUB_ENV"
+      - name: Time
+        run: ci/performance/compare.py "$OLD"
+      - name: Tools for the size
+        if: ${{ !cancelled() && matrix.name == 'compare-x86_64' }}
+        run: |
+          rustup component add llvm-tools
+          ci/performance/size.py --platforms | xargs rustup target add
+          ci/apt.sh valgrind
+          valgrind --version
+      - name: Size of the code, memory, and time to build
+        if: ${{ !cancelled() && matrix.name == 'compare-x86_64' }}
+        run: ci/performance/size.py "$OLD"
+      - name: Size of each part, and instructions
+        if: ${{ !cancelled() && matrix.name == 'compare-x86_64' }}
+        run: |
+          bench/symbols.py target/performance/build.{new,old}/release/lib*.so | tee -a "$GITHUB_STEP_SUMMARY"
+          ci/performance/count.py "$OLD"
+      - name: Summary
+        if: always()
+        run: for f in compare size count; do cat "target/performance/$f.md" >>"$GITHUB_STEP_SUMMARY" || true; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: performance-${{ matrix.name }}
+          overwrite: true # If a job is started again, there must not be two with the same name.
+          path: |
+            machine.txt
+            target/performance/*.md
+            target/performance/raw/
+
+  # Beside other libraries, before a release and, unless ci/nights.py leaves this out, every night
+  others:
+    name: ${{ matrix.name }}
+    needs: [plan, compare] # so that the limit for a night counts for both together
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.others != '[]' }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    cache-mode: read # Whatever is in the newest version of another library, it can't leave anything for later runs.
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.workflow == 'Nightly' && 1 || 20 }} # everything.yml says why.
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.others) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          version=1.100; [ "$RUNNER_OS" != Windows ] || version+=-x86_64-pc-windows-gnu # for gcc
+          rustup toolchain install $version --profile minimal && rustup default $version
+      - name: Test data (from the cache)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/bench-data
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-newest # There is none with this name, so it is always an older one.
+          restore-keys: bench-${{ runner.arch }}-${{ matrix.machine }}-
+      - name: Measure
+        env:
+          NAME: ${{ matrix.name }}
+        run: ci/performance/others.py "${NAME#others-}" target/others
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: performance-${{ matrix.name }}
+          overwrite: true
+          path: target/others/
+
+  table:
+    name: Table
+    needs: [plan, others]
+    if: always() && needs.plan.outputs.others != '[]' && needs.plan.result == 'success'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: performance-others-*
+          path: target/others
+          merge-multiple: true
+      - run: mkdir -p target/table && ci/performance/others.py --table target/others target/table
+      - run: cat target/table/others.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance-table
+          overwrite: true
+          path: target/table/

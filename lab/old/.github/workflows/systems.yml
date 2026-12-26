@@ -1,0 +1,118 @@
+# Tests on Windows, on Apple's systems, on BSDs and others in virtual machines, on many Linux distributions, and with many C
+# compilers. They run before a release and, except for what ci/nights.py leaves out, every night (everything.yml calls this), or by
+# hand. ci/systems/run.py has the list of what runs where, and runs it on your own computer, too.
+name: Systems
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs, systems and platforms whose names match this regular expression
+        type: string
+        default: ''
+      reuse:
+        description: The packages are artifacts of this run already, so they don't get built
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: ''
+      reuse:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # This also builds the packages for Windows and Apple's systems, because that is faster here than on those machines.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        run: python3 ci/systems/run.py --plan | tee -a "$GITHUB_OUTPUT"
+        env:
+          ONLY: ${{ inputs.only }}
+      - if: ${{ !inputs.reuse }}
+        run: rustup toolchain install 1.100 --profile minimal -c rust-src -c llvm-tools && rustup default 1.100
+      - if: ${{ !inputs.reuse }}
+        run: python3 ci/systems/run.py --packages
+        env:
+          ONLY: ${{ inputs.only }}
+      - if: ${{ !cancelled() && !inputs.reuse }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: systems-packages
+          path: target/packages
+          if-no-files-found: ignore
+          overwrite: true # if this job runs again
+          compression-level: 0
+          retention-days: 7
+
+  # The virtual machines and containers in here run programs that others have made. So these jobs only test: they have no
+  # secrets, can't write anything but notes about what has passed, and make nothing that gets released.
+  test:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.jobs != '' && needs.plan.outputs.jobs != '[]' }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ github.workflow == 'Nightly' && 2 || 20 }} # everything.yml says why.
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs || '[]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install 1.100 --profile minimal -c rust-src -c llvm-tools && rustup default 1.100
+      - name: Packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.reuse && '{packages,bundles}-*' || 'systems-packages' }}
+          path: target/packages
+          merge-multiple: true
+      - name: Tests
+        run: $(command -v python || command -v python3) ci/systems/run.py "$JOB"
+        env:
+          JOB: ${{ matrix.name }}
+          ONLY: ${{ inputs.only }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() # also if there wasn't enough time for everything
+        with:
+          name: tested-systems-${{ matrix.name }}
+          path: target/tested
+          if-no-files-found: ignore
+          overwrite: true # if this job runs again
+          retention-days: 7
+
+  # This one doesn't fail if another one did.
+  sum:
+    name: Summary
+    needs: test
+    if: ${{ !cancelled() && needs.test.result != 'skipped' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-systems-*
+          path: tested
+      - run: python3 ci/systems/run.py --sum tested

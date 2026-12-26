@@ -1,0 +1,7 @@
+target/
+build/
+*.o
+*.so
+*.a
+*.dylib
+__pycache__/

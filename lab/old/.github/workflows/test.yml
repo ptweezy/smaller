@@ -1,0 +1,142 @@
+# Builds and tests the library after every push to main and for every pull request. These jobs and the two of performance.yml are all
+# that runs then, and none should take longer than a quarter of an hour. What takes longer runs before a release and, except for what
+# ci/nights.py leaves out, every night (nightly.yml).
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call: # from everything.yml
+
+permissions:
+  contents: read
+
+# A new push cancels the tests of the one before it. Every other run, such as the one of the night, has a group of its own.
+concurrency:
+  group: test-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.machine }}
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100 --profile minimal -c clippy -c rustfmt && rustup default 1.100
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy -p zmash-capi -- -D warnings
+      # Every push tries another third of the cases of each test. Before a release, and every night unless ci/nights.py leaves them
+      # out, all of them run, and many more.
+      - run: echo "SHARE=$((GITHUB_RUN_NUMBER % 3))/3" >>"$GITHUB_ENV"
+        shell: bash
+      - run: cargo test
+      - run: cargo test --release
+      # The C library has its own way to find out what the CPU can do. Everything else is the same as above, so one of 11 cases is enough.
+      - run: cargo test --release --no-default-features --features libc
+        env:
+          SHARE: 1/11
+          SEEDS: 21
+      - run: cargo build --release -p zmash-capi
+      - run: bench/size.sh
+        shell: bash
+      - run: tests/capi.sh
+        if: runner.os != 'Windows'
+      - run: tests\capi.bat x64
+        if: runner.os == 'Windows'
+        shell: cmd # zizmor: ignore[misfeature] This is what batch files are made for.
+
+  # Older CPUs, those that GitHub has no machines of, and kernels, where SIMD registers are forbidden
+  other-cpus:
+    name: Other CPUs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGETS: >-
+        i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu
+        s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv6m-none-eabi thumbv7em-none-eabihf
+        x86_64-unknown-linux-gnux32 x86_64-unknown-none aarch64-unknown-none-softfloat
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/exhaustive/tools.sh bits32 big-endian
+      # Some mistakes only show in a build, not with "cargo check".
+      - run: |
+          for t in $TARGETS; do
+            echo "== $t"
+            rustup -q target add "$t"
+            cargo build --lib --no-default-features --target "$t"
+          done
+          cargo build --lib --no-default-features --target wasm32-unknown-unknown --config "build.rustflags=['-Ctarget-feature=+simd128']"
+      # Every test once more with a CPU that has only what all x86-64 CPUs have, and with one that has AVX2, but nothing newer.
+      - run: for n in 0 30; do CPU_FEATURES=$n SHARE=$((GITHUB_RUN_NUMBER % 3))/3 cargo test --release; done
+      # Two of these platforms get tests, too: the first one on a real CPU, the second one in an emulator.
+      - run: SHARE=$((GITHUB_RUN_NUMBER % 3))/3 tests/i686.sh
+      - run: tests/big-endian.sh
+
+  # Finds undefined behaviour. It is slow, so only small tests run in it, and here only half of them, and more if there is time. The
+  # next push has the others. It is the code for AVX2, and most tests have fewer checks. The exhaustive tests have the rest.
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/exhaustive/tools.sh miri
+      # First, all tests do as little as they do in Miri, but as a normal program, which takes seconds. So it shows at once if one of
+      # them expects more than it can get there. (The one that is left out asks for the real CPU, which there isn't in Miri.)
+      - run: cargo test --lib --test all -- --skip interface::cpu_features
+        env:
+          RUSTFLAGS: --cfg miri -Aexplicit_builtin_cfgs_in_flags -Ctarget-cpu=x86-64-v3
+      - run: ci/exhaustive/miri.py x86_64-unknown-linux-gnu
+        env:
+          CPU: znver3
+          CHECKS: some
+          SEED: ${{ github.run_number }}
+          MINUTES: 7
+          LEAST: 0.5
+          LONGEST: 240
+
+  # What isn't the library itself, and what a short run of the fuzzers finds
+  scripts:
+    name: Scripts, documentation, fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The benchmark also compares this version with the main branch.
+          persist-credentials: false
+      # The workflows, the version, and the scripts that make a release and time the library
+      - run: ci/release/version.py --check
+      - run: ci/lint.sh
+      - run: ci/release/test.py
+      - run: ci/performance/test.py
+      - run: ci/exhaustive/tools.sh zlib fuzzer
+      - run: ci/release/crate.sh
+      # Examples, links, and the functions in the header
+      - run: ci/exhaustive/promises.py
+      # Nothing is timed here. This is about whether the benchmark works, and whether it notices mistakes.
+      - run: bench/test.sh
+      # Four minutes for all fuzzers together
+      - run: |
+          all=(fuzz/src/bin/*.rs)
+          for f in "${all[@]}"; do fuzz/run.sh "$(basename "$f" .rs)" $((240 / ${#all[@]})) 4; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzzing
+          path: fuzz/build/*/*-*
+          if-no-files-found: ignore

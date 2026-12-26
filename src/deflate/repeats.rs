@@ -1,4 +1,4 @@
-//! A match finder for data that consists of long matches, for levels 1 to 8
+//! A match finder for data that consists of long matches, for levels 1 to 9
 //!
 //! In logs, tables, XML and the like, most bytes are in matches of some hundred bytes. It would be a waste of time to look each
 //! of them up. This finder only does it in the gaps between matches, and at the end of each one, where another one may go on
@@ -26,13 +26,14 @@ const BITS: u32 = 13;
 const LONG: usize = 16;
 
 zeroable! {
+    #[repr(C)]
     pub(crate) struct Repeats {
-        /// The last position with each hash value of 16 bytes, and with each one of 5 bytes, modulo 2^16
-        last: [[u16; 1 << BITS]; 2],
-        /// For each position, the one before with the same hash value of 16 bytes
-        before: [u16; WINDOW_SIZE],
         /// The matches of a piece. While it is being made, some of them end behind the start of the next one.
         found: Matches<[u32; 3 * LIST]>,
+        /// For each position, the one before with the same hash value of 16 bytes
+        before: [u16; WINDOW_SIZE],
+        /// The last position with each hash value of 16 bytes, and with each one of 5 bytes, modulo 2^16
+        last: [[u16; 1 << BITS]; 2],
     }
 }
 

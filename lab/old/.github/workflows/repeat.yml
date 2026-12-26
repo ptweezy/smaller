@@ -1,0 +1,40 @@
+# Starts jobs again that never got a machine, because GitHub doesn't always have enough Macs. ci/release/repeat.py decides, and
+# explains it. A job that ran and failed is never repeated.
+#
+# This runs after others have ended, on the main branch, and may start jobs. So it never runs or reads anything that belongs to
+# the other run, which can come from anybody's pull request. All it takes from there is the run's number.
+# By hand, it only says what it would do: gh workflow run repeat.yml -f run=NUMBER
+name: Repeat
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] see above
+    workflows: [Test, Performance, Nightly, Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The number of a run
+        required: true
+
+permissions: {}
+
+jobs:
+  repeat:
+    name: Repeat
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      actions: write # starts the jobs
+      checks: read # says why they have failed
+      contents: read
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/release/repeat.py ${DO:+--do} "$RUN"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id || inputs.run }}
+          DO: ${{ github.event_name == 'workflow_run' && 'yes' || '' }}

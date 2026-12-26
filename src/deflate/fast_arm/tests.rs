@@ -14,13 +14,19 @@ impl FastArm {
     /// Puts junk into all that an earlier stream may have changed.
     pub(crate) fn spoil(&mut self, junk: &mut Junk) {
         let FastArm { table, used, work, space } = self;
-        let Work { slots, hits, rows, chosen } = work;
+        let Work { slots, lists, rows, .. } = work;
         spoil(slots, junk);
-        spoil(hits, junk);
+        spoil(lists, junk);
         spoil(rows, junk);
-        spoil(chosen, junk);
         space.spoil(junk);
         old_positions(table, used, POSITION_BITS, ROUND, junk);
+    }
+}
+
+impl Lists {
+    /// All of a list, and what is behind it. For the last one, that is room for the hits that fill the lanes.
+    pub(super) fn list(&mut self, list: List) -> &mut [[u8; 2]] {
+        &mut self.all[list.start..]
     }
 }
 
@@ -192,20 +198,21 @@ fn like_plain() {
             let to = b.limit.min(b.from + BATCH);
             let base = (WINDOW_SIZE + 1).wrapping_add(b.base) as u32;
             let count = find(step, b, base, to, &mut fast.table, &mut fast.work);
-            let all = plain::find(step, b, base, to, &mut slow.table, &mut slow.work.hits);
+            let all = plain::find(step, b, base, to, &mut slow.table, &mut slow.work.lists);
             assert_eq!(count, all, "{what}");
             assert!(fast.table == slow.table, "{what}");
-            assert_eq!(fast.work.hits.here[..count], slow.work.hits.here[..count], "{what}");
-            assert_eq!(fast.work.hits.there[..count], slow.work.hits.there[..count], "{what}");
+            let same = |fast: &mut Lists, slow: &mut Lists, list| fast.list(list)[..count] == slow.list(list)[..count];
+            assert!(same(&mut fast.work.lists, &mut slow.work.lists, HERE), "{what}");
+            assert!(same(&mut fast.work.lists, &mut slow.work.lists, THERE), "{what}");
             if count == 0 {
                 return to;
             }
-            compare(b.window, step, count, &mut fast.work.hits);
-            plain::compare(b.window, step, count, &mut slow.work.hits);
-            let n = fill(count, &mut fast.work.hits);
-            assert_eq!(fast.work.hits.reach[..count], slow.work.hits.reach[..count], "{what}");
-            choose(step, b.cost as u8, n, &mut fast.work);
-            plain::choose(&fast.work.hits, step, b.cost as u8, n, &mut slow.work.rows);
+            compare(b, count, &mut fast.work.lists);
+            plain::compare(b.window, step, count, &mut slow.work.lists);
+            let n = fill(count, &mut fast.work.lists);
+            assert!(same(&mut fast.work.lists, &mut slow.work.lists, REACH), "{what}");
+            choose(b, n, &mut fast.work);
+            plain::choose(&mut fast.work.lists, step, b.cost as u8, n, &mut slow.work.rows);
             for (row, (a, b)) in fast.work.rows.both[..n].iter().zip(&slow.work.rows.both[..n]).enumerate() {
                 assert_eq!(a[0], b[0], "{what}, row {row}");
                 for lane in (0..LANES).filter(|&lane| a[0][lane] != 0) {
@@ -219,7 +226,7 @@ fn like_plain() {
             other.count = last;
             other.parts::<ROOM>()[1][last] = found.parts::<ROOM>()[1][last];
             collect(b, to, n, count, &mut fast.work, found);
-            plain::collect(b, to, &fast.work.hits, n, &slow.work.rows, &mut other);
+            plain::collect(b, to, &mut fast.work.lists, n, &slow.work.rows, &mut other);
             let matches = |f: &super::super::block::Matches| (last + 1..=f.count).map(|i| f.get(i)).collect::<Vec<_>>();
             assert_eq!(matches(found), matches(&*other), "{what}");
             to
