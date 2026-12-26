@@ -36,7 +36,7 @@ APPLE = "m4", "m1"
 US = "zmash"
 NAMES = {"isa-l": "ISA-L", "libdeflate+PRs": "libdeflate + PRs", "crc32fast+simd-adler32": "crc32fast, simd-adler32", "crc-fast": "crc-fast", "dougallj": "dougallj's zlib"}
 WIN, SAME = 1.03, 1.001  # less than 3% can come from where the code lies in memory; 0.1% more output still counts as the same size
-SIZES = {64: "64 bytes", 256: "256 bytes", 1024: "1 KB", 4096: "4 KB", 65536: "64 KB", 0: "1 MB"}
+SIZES = {64: "64 bytes", 256: "256 bytes", 1024: "1 KB", 4096: "4 KB", 65536: "64 KB", 0: "1 MB", -64: "1 to 64 bytes", -1024: "1 to 1024 bytes"}
 LEVELS = range(1, 9)
 
 # The rows of the picture: (group, name, test, size, level or checksum)
@@ -44,7 +44,7 @@ ROWS = (
     [("Decompression", SIZES[s] if s else "Files of 1 MB", "d", s, None) for s in (0, 65536, 4096, 1024, 256, 64)]
     + [("Compression, files of 1 MB", f"Level {n}", "c", 0, n) for n in LEVELS]
     + [("Compression, small inputs", f"{SIZES[s]}, level {n}", "c", s, n) for n in (1, 8) for s in (4096, 1024, 256, 64)]
-    + [("Checksums", f"{name}, {SIZES[s]}", "k", s, k) for k, name in enumerate(("CRC-32", "Adler-32")) for s in (0, 1024, 64)]
+    + [("Checksums", f"{name}, {SIZES[s]}", "k", s, k) for k, name in enumerate(("CRC-32", "Adler-32")) for s in (0, 1024, 64, -1024, -64)]
 )
 
 
@@ -52,15 +52,15 @@ def goal(cpu, test, size, level):
     """How many times as fast as the best other library this should be"""
     if test == "d":
         return (1.9 if cpu.startswith("zen5") else 1.5 if cpu in APPLE else 1.7) if size in (0, 65536) else 1.5
-    if test == "k":
-        return 1.5 if (size, level) == (0, 0) and cpu.startswith("zen5") else WIN
+    if test == "k":  # Real messages have different sizes, so a CPU can't guess when one ends. That's where most time can be saved.
+        return {-64: 2, -1024: 1.2}.get(size, 1.5 if (size, level) == (0, 0) and cpu.startswith("zen5") else WIN)
     if size == 64:
         return 5 if CPUS[cpu][3] == "AVX-512" else 3 if CPUS[cpu][3] == "NEON" else 2.7
     return 1.5
 
 
 def add(name, files):
-    """Adds up the lines of cpus.sh. The ones for single files of the test data aren't kept"""
+    """Adds up the lines of cpus.sh. The ones for single files of the test data aren't kept. Parts that weren't measured stay as they are"""
     sums, cpu = defaultdict(lambda: [0, 0, 0]), ""
     for file in files:
         for line in open(file, errors="replace"):
@@ -77,6 +77,13 @@ def add(name, files):
                 x[i] += value
     if not sums:
         sys.exit("cpus.py: no numbers in " + " ".join(files))
+    if (DATA / f"{name}.tsv").exists():
+        (first, _, *old), measured = (DATA / f"{name}.tsv").read_text().splitlines(), {key[0] for key in sums}
+        for test, size, lib, level, *values in (line.split("\t") for line in old):
+            if test not in measured:
+                if first != f"# {cpu}":
+                    sys.exit(f"cpus.py: {name} is {first[2:]}, not {cpu}")
+                sums[test, int(size), lib, int(level)] = list(map(int, values))
     lines = [f"# {cpu}", "test\tsize\tlibrary\tlevel\tbytes\tcompressed\tns"]
     lines += ["\t".join(map(str, (*key, a, b, round(c)))) for key, (a, b, c) in sorted(sums.items())]
     (DATA / f"{name}.tsv").write_text("\n".join(lines) + "\n")

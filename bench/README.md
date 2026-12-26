@@ -46,7 +46,7 @@ The top of `bench.c` explains all of them. The most important ones:
 | `-R` | the libraries to time |
 | `-L name=levels` | levels to run, by the library's own name (such as `isa-l`). Without it, all levels run |
 | `-S lib.so:level` | who makes the streams for decompression |
-| `-s` | piece sizes in bytes, 0 for the whole file |
+| `-s` | piece sizes in bytes, 0 for the whole file. `-64` stands for pieces of 1 to 64 bytes, at random, so that nothing can get used to one size |
 | `-k in,out` | for `cs` and `ds`: the sizes of the pieces that input and room for output come in. With 0 for the output, every piece of input is a message, with a flush behind it |
 | `-r`, `-T`, `-B` | rounds, seconds and bytes per measurement |
 | `-w DIR` | only writes the streams to files |

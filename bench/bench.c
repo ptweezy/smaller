@@ -5,7 +5,8 @@
  *
  *   -m c|d|cs|ds|k   compress, decompress, both of these in pieces ("streaming"), or checksums
  *   -f raw|zlib|gzip what is around the compressed data (default raw)
- *   -s SIZE,...      cut pieces of these sizes out of every file; 0 is the whole file (default)
+ *   -s SIZE,...      cut pieces of these sizes out of every file; 0 is the whole file (default). -64 stands for pieces of 1 to
+ *                    64 bytes, at random: nothing can get used to one size, as with most real messages
  *   -B BYTES         at most so many bytes of pieces per file, taken from all over it
  *   -k IN,OUT        cs, ds: the sizes of the pieces that input and room for output come in (default 65536,65536)
  *   -k IN,0          cs: every piece is a message, with a flush behind it, in one call with enough room
@@ -59,7 +60,7 @@ enum {
 };
 static const double SLOW = 2e8;	/* a pass this long (in ns) counts as a round even when it is the first, checked one */
 
-typedef struct { const uint8_t *data, *packed; size_t packed_size; } piece;
+typedef struct { const uint8_t *data, *packed; size_t size, packed_size; } piece;
 typedef struct { const library *lib; int level; const char *name, *folder; } maker;
 
 /* One library at one level. For checksums, level 0 is CRC-32 and 1 is Adler-32. */
@@ -163,7 +164,7 @@ static void show_level(int level) { (void)level; die("-x is only there for Linux
 static void *make_context(const library *l, int level, size_t size) { return compressing ? l->c_new(level, fmt, size) : l->d_new(fmt); }
 static void free_context(const library *l, void *ctx) { (compressing ? l->c_free : l->d_free)(ctx); }
 
-/* Calls the library for n pieces and adds up what it returns. */
+/* Calls the library for n pieces of up to `size` bytes, and adds up what it returns. */
 static uint64_t pass(const run *r, const piece *p, size_t n, size_t size)
 {
 	const library *l = r->lib;
@@ -174,14 +175,14 @@ static uint64_t pass(const run *r, const piece *p, size_t n, size_t size)
 		sum += (CALL); \
 		if (new_contexts) free_context(l, ctx); \
 	}
-	if (sums && r->level) FOR_ALL(l->adler32(1, p[i].data, size));
-	else if (sums) FOR_ALL(l->crc32(0, p[i].data, size));
-	else if (compressing && streaming) IN_CONTEXT(l->cs_run(ctx, p[i].data, size, in_piece, out, out_cap, out_piece))
-	else if (streaming) IN_CONTEXT(l->ds_run(ctx, p[i].packed, p[i].packed_size, in_piece, out, size, out_piece))
-	else if (compressing && new_contexts && l->c_once) FOR_ALL(l->c_once(r->level, fmt, p[i].data, size, out, out_cap));
-	else if (compressing) IN_CONTEXT(l->c_run(ctx, p[i].data, size, out, out_cap))
-	else if (new_contexts && l->d_once) FOR_ALL(l->d_once(fmt, p[i].packed, p[i].packed_size, out, size));
-	else IN_CONTEXT(l->d_run(ctx, p[i].packed, p[i].packed_size, out, size))
+	if (sums && r->level) FOR_ALL(l->adler32(1, p[i].data, p[i].size));
+	else if (sums) FOR_ALL(l->crc32(0, p[i].data, p[i].size));
+	else if (compressing && streaming) IN_CONTEXT(l->cs_run(ctx, p[i].data, p[i].size, in_piece, out, out_cap, out_piece))
+	else if (streaming) IN_CONTEXT(l->ds_run(ctx, p[i].packed, p[i].packed_size, in_piece, out, p[i].size, out_piece))
+	else if (compressing && new_contexts && l->c_once) FOR_ALL(l->c_once(r->level, fmt, p[i].data, p[i].size, out, out_cap));
+	else if (compressing) IN_CONTEXT(l->c_run(ctx, p[i].data, p[i].size, out, out_cap))
+	else if (new_contexts && l->d_once) FOR_ALL(l->d_once(fmt, p[i].packed, p[i].packed_size, out, p[i].size));
+	else IN_CONTEXT(l->d_run(ctx, p[i].packed, p[i].packed_size, out, p[i].size))
 	return sum;
 }
 
@@ -190,8 +191,9 @@ static struct { const library *lib; void *ctx; } check[8];
 static int nchecks;
 
 /* Whether a call has returned the right thing. Returns NULL if so, or what is wrong. */
-static const char *wrong(const run *r, const piece *p, size_t size, uint64_t result)
+static const char *wrong(const run *r, const piece *p, uint64_t result)
 {
+	size_t size = p->size;
 	static char text[100];
 	if (sums) return result == (r->level ? judge_adler32(1, p->data, size) : judge_crc32(0, p->data, size)) ? NULL : "wrong checksum";
 	if (result == R_FAIL) return "it reports an error";
@@ -218,14 +220,14 @@ static void check_all(run *r, const piece *p, size_t n, size_t size)
 {
 	r->result = r->packed = 0;
 	for (size_t i = 0; i < n; i++) {
-		if (!sums) memset(out, 0xAA, size + GUARD); /* or a library that does nothing could pass with another one's output */
+		if (!sums) memset(out, 0xAA, p[i].size + GUARD); /* or a library that does nothing could pass with another one's output */
 		double t = now();
 		uint64_t result = pass(r, p + i, 1, size);
 		r->first += now() - t;
 		clean_registers();
-		const char *why = wrong(r, p + i, size, result);
+		const char *why = wrong(r, p + i, result);
 		if (why) {
-			fprintf(stderr, "bench: FAILED: %s %d, %s, size %zu, piece %zu: %s\n", r->lib->name, r->level, file_name, size, i, why);
+			fprintf(stderr, "bench: FAILED: %s %d, %s, size %zu, piece %zu: %s\n", r->lib->name, r->level, file_name, p[i].size, i, why);
 			r->failed = 1;
 			return;
 		}
@@ -294,7 +296,20 @@ static double timed(run *r, const piece *p, size_t n, size_t size)
 	return t;
 }
 
-static void time_all(run *r, int n, const piece *p, size_t np, size_t size, double time)
+/* Gives the pieces the same sizes in another order, and all runs the sum of the checksums that they have to get now. */
+static void mix_sizes(run *r, int n, piece *p, size_t np)
+{
+	uint64_t all[2] = { 0, 0 };
+	for (size_t i = np; i-- > 0;) {
+		size_t k = rnd((uint32_t)i + 1), size = p[i].size;
+		p[i].size = p[k].size; p[k].size = size;
+		all[0] += judge_crc32(0, p[i].data, p[i].size);
+		all[1] += judge_adler32(1, p[i].data, p[i].size);
+	}
+	for (int i = 0; i < n; i++) r[i].result = all[r[i].level];
+}
+
+static void time_all(run *r, int n, piece *p, size_t np, size_t size, int mixed, double time)
 {
 	static int order[MAX_RUNS];
 	for (int i = 0; i < n; i++) {
@@ -304,6 +319,7 @@ static void time_all(run *r, int n, const piece *p, size_t np, size_t size, doub
 	plan(r, n, time);
 	for (int round = 0; round < rounds; round++) {
 		for (int i = n - 1; i > 0; i--) { int k = (int)rnd((uint32_t)i + 1), t = order[i]; order[i] = order[k]; order[k] = t; }
+		if (sums && mixed) mix_sizes(r, n, p, np); /* only they tell the CPU what comes next, and it can learn hundreds of them by heart */
 		for (int i = 0; i < n; i++) {
 			run *q = &r[order[i]];
 			/* who gets fewer rounds than the others has them spread over the whole time */
@@ -364,10 +380,10 @@ static uint8_t *make_streams(const maker *m, piece *p, size_t np, size_t size)
 		streams = get(cap);
 	}
 	for (size_t i = 0; i < np; i++) {
-		size_t k = m->folder ? cap : m->lib->c_run(ctx, p[i].data, size, streams + at, cap - at);
-		const char *why = k == R_FAIL ? "it reports an error" : judge(fmt, streams + at, k, p[i].data, size, 0, NULL);
+		size_t k = m->folder ? cap : m->lib->c_run(ctx, p[i].data, p[i].size, streams + at, cap - at);
+		const char *why = k == R_FAIL ? "it reports an error" : judge(fmt, streams + at, k, p[i].data, p[i].size, 0, NULL);
 		if (why) {
-			fprintf(stderr, "bench: can't use the stream of %s %d, %s, size %zu, piece %zu: %s\n", m->name, m->level, file_name, size, i, why);
+			fprintf(stderr, "bench: can't use the stream of %s %d, %s, size %zu, piece %zu: %s\n", m->name, m->level, file_name, p[i].size, i, why);
 			exit(1);
 		}
 		p[i].packed = streams + at; p[i].packed_size = k;
@@ -472,14 +488,18 @@ int main(int argc, char **argv)
 		out = get(out_cap); back = get(file_size);
 
 		for (int s = 0; s < nsizes; s++) {
-			size_t listed = strtoull(sizes[s], NULL, 0), size = listed ? listed : file_size;
+			long long listed = strtoll(sizes[s], NULL, 0);
+			size_t size = listed ? (size_t)llabs(listed) : file_size, mean = listed < 0 ? size / 2 + 1 : size;
 			if (size > file_size) continue;
-			size_t np = size ? file_size / size : 1;
-			if (budget && np * size > budget) np = budget / size;
+			size_t np = size ? file_size / mean : 1;
+			if (budget && np * mean > budget) np = budget / mean;
 			np = np ? np : 1;
-			size_t total = np * size, step = np > 1 ? (file_size - size) / (np - 1) : 0;
+			size_t total = 0, step = np > 1 ? (file_size - size) / (np - 1) : 0;
 			piece *p = get(np * sizeof *p);
-			for (size_t i = 0; i < np; i++) p[i].data = data + i * step;
+			for (size_t i = 0; i < np; i++) {
+				p[i].data = data + i * step;
+				total += p[i].size = listed < 0 ? 1 + rnd((uint32_t)size) : size;
+			}
 
 			for (int m = 0; m < nmakers; m++) {
 				const maker *by = &makers[m];
@@ -511,13 +531,13 @@ int main(int argc, char **argv)
 				/* a fair part of the time that is left */
 				int groups = ((argc - f) * nsizes - s) * nmakers - m;
 				double start = now(), left = seconds * 1e9 - spent;
-				time_all(r, n, p, np, size, seconds ? (left > 1 ? left : 1) / groups : 0);
+				time_all(r, n, p, np, size, listed < 0, seconds ? (left > 1 ? left : 1) / groups : 0);
 				spent += now() - start;
 				for (int i = 0; i < nchecks; i++) if (check[i].ctx) check[i].lib->d_free(check[i].ctx);
 
 				for (int i = 0; i < n; i++) {
 					run *q = &r[i];
-					printf("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%zu\t%zu\t%zu\t%zu\t", machine, mode, fmt_names[fmt], q->lib->name, q->level, by->name, file_name, listed, np, total, q->packed);
+					printf("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%lld\t%zu\t%zu\t%zu\t", machine, mode, fmt_names[fmt], q->lib->name, q->level, by->name, file_name, listed, np, total, q->packed);
 					char *all = get(32 * (size_t)q->done + 1), *end = all;
 					for (int k = 0; all_times && k < q->done; k++) end += sprintf(end, "%c%.0f", k ? ',' : '\t', q->times[k]);
 					qsort(q->times, (size_t)q->done, sizeof(double), by_value);
