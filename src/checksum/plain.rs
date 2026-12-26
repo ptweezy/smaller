@@ -186,12 +186,10 @@ pub(super) const CHUNK: usize = 5504;
 /// The even or the odd bytes of a word in 16-bit lanes
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
 const LANES: u64 = 0x00ff_00ff_00ff_00ff;
-/// Multiplying by `ONES` adds all lanes into the top one; by `EVEN` and `ODD` with the weights 8 - j of the bytes j in
-/// these lanes, the first lane with the largest.
+/// Multiplying by `ONES` adds all lanes into the top one; by `ODD` with the weights of the odd bytes of a word, 7 to 1.
+/// Those of the even bytes, 8 to 2, are one more.
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
 const ONES: u64 = 0x0001_0001_0001_0001;
-#[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
-const EVEN: u64 = 0x0008_0006_0004_0002;
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
 const ODD: u64 = 0x0007_0005_0003_0001;
 
@@ -210,7 +208,7 @@ fn sums(a: &mut u32, b: &mut u32, words: &[[u8; 8]]) {
         odd += w >> 8 & LANES;
     }
     let sum = (even + odd).wrapping_mul(ONES) >> 48;
-    let inner = (even.wrapping_mul(EVEN) >> 48) + (odd.wrapping_mul(ODD) >> 48);
+    let inner = ((even + odd).wrapping_mul(ODD) >> 48) + (even.wrapping_mul(ONES) >> 48);
     let before = q.wrapping_mul(ONES) >> 48;
     *b += 8 * words.len() as u32 * *a + 8 * before as u32 + inner as u32;
     *a += sum as u32;
@@ -230,7 +228,7 @@ fn last(a: &mut u32, b: &mut u32, data: &[u8], n: usize) {
         None => small(&data[data.len() - n..]) << (64 - 8 * n),
     };
     let (even, odd) = (w & LANES, w >> 8 & LANES);
-    *b += n as u32 * *a + ((even.wrapping_mul(EVEN) >> 48) + (odd.wrapping_mul(ODD) >> 48)) as u32;
+    *b += n as u32 * *a + (((even + odd).wrapping_mul(ODD) >> 48) + (even.wrapping_mul(ONES) >> 48)) as u32;
     *a += ((even + odd).wrapping_mul(ONES) >> 48) as u32;
 }
 
@@ -251,10 +249,12 @@ pub(super) fn small(data: &[u8]) -> u64 {
 }
 
 /// Continues an Adler-32 with fewer than 16 bytes. They go at the end of two words, where the weights 16 - j of their
-/// places j are the right ones: in the first word, those of [`sums`] and 8 more.
+/// places j are the right ones.
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(never))] // so that it isn't in the way when `adler32` jumps to the other versions
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub(super) fn adler_short(adler: u32, data: &[u8]) -> u32 {
+    use crate::common::load32;
     let n = data.len();
     debug_assert!(n < 16);
     let (mut a, mut b) = (adler & 0xffff, adler >> 16);
@@ -264,24 +264,28 @@ pub(super) fn adler_short(adler: u32, data: &[u8]) -> u32 {
             b += a;
             no_unrolling();
         }
-        return b % MOD << 16 | a % MOD;
+    } else {
+        let bits = 8 * n as u32;
+        let (first, last) = if let (Some(f), Some(l)) = (data.first_chunk(), data.last_chunk()) {
+            // Two shifts, because one by 64 for n = 8 is none.
+            (u64::from_le_bytes(*f).wrapping_shl(!bits) << 1, u64::from_le_bytes(*l))
+        } else {
+            (0, (load32(data, 0) as u64).wrapping_shl(bits.wrapping_neg()) | (load32(data, n - 4) as u64) << 32)
+        };
+        let lanes = |w: u64| (w & LANES, w >> 8 & LANES);
+        let ((even1, odd1), (even2, odd2)) = (lanes(first), lanes(last));
+        // The weights are those of the odd bytes, 7 to 1, one more for the even ones, and 8 more for the first word.
+        let (even, before) = (even1 + even2, even1 + odd1);
+        let both = before + (even2 + odd2);
+        b += n as u32 * a
+            + (both.wrapping_mul(ODD) >> 48) as u32
+            + ((8 * before + even).wrapping_mul(ONES) >> 48) as u32;
+        a += (both.wrapping_mul(ONES) >> 48) as u32;
     }
-    let (first, last) = match (data.first_chunk::<8>(), data.last_chunk::<8>()) {
-        // The bytes of the first word that are in the last one, too, move out of it, and the others to its top. A
-        // rotation by 8 n is one by 8 (16 - n) the other way; a shift by 8 (16 - n) would be computed in a byte
-        // register, which makes the CPU wait for the last value of the whole register.
-        (Some(&f), Some(&l)) => {
-            let k = (8 * n & 63) as u32;
-            (u64::from_le_bytes(f).rotate_right(k) & !(u64::MAX >> k), u64::from_le_bytes(l))
-        }
-        _ => (0, small(data) << (8 * (8 - n) & 63)),
-    };
-    let ones = |v: u64| (v.wrapping_mul(ONES) >> 48) as u32;
-    let (even, odd) = ((first & LANES) + (last & LANES), (first >> 8 & LANES) + (last >> 8 & LANES));
-    b += n as u32 * a + 8 * ones((first & LANES) + (first >> 8 & LANES));
-    b += ((even.wrapping_mul(EVEN) >> 48) + (odd.wrapping_mul(ODD) >> 48)) as u32;
-    a += ones(even + odd);
-    b % MOD << 16 | a % MOD
+    // Both are less than twice MOD now: b was below 2^21, and 2^16 is 15 more than MOD.
+    b -= (b >> 16) * MOD;
+    let modulo = |x: u32| x.min(x.wrapping_sub(MOD));
+    modulo(b) << 16 | modulo(a)
 }
 
 /// Continues an Adler-32. The blocks of eight words have a length that the compiler knows, so that it can unroll the
