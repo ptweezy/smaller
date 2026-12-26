@@ -38,6 +38,11 @@ zeroable! {
 }
 
 impl Counter {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.as_flattened().iter().all(|&n| n == 0)
+    }
+
     /// Counts all symbols of a piece, of which so many are `literals` that aren't tokens. Returns a bit for each row of matches in
     /// the table that is needed.
     pub(crate) fn count(&mut self, words: &[[u8; 4]], input: &[u8], literals: usize, symbols: &mut Counts) -> u32 {

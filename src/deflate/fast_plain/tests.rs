@@ -3,10 +3,20 @@ use super::super::tests::{Random, check, random_case};
 use super::super::{Compressor, MAX_LEVEL, PLAIN, compress_bound};
 use super::*;
 use crate::Format;
+use crate::mem::{Junk, spoil};
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
 use std::string::String;
+
+impl FastPlain {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastPlain { tables, space } = self;
+        spoil(tables, junk);
+        space.spoil(junk);
+    }
+}
 
 /// How often to do something, and how often in Miri
 fn times(all: usize, miri: usize) -> usize {

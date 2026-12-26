@@ -18,6 +18,8 @@ use super::fast_plain::cut;
 use super::tables::*;
 use crate::common::*;
 use crate::mem::zeroed;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 use alloc::boxed::Box;
 use core::hint::select_unpredictable as pick;
 use core::mem::replace;
@@ -93,6 +95,20 @@ zeroable! {
         ways: [Ways; 2],
         /// Where the same bytes were last, for each hash value: positions in the stream, modulo 64 KB
         tables: [[u16; 1 << BITS]; ROUNDS],
+    }
+}
+
+#[cfg(test)]
+impl MiddlePlain {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let MiddlePlain { work, space, next } = self;
+        spoil(work, junk);
+        spoil(next, junk);
+        space.spoil(junk);
+        // While one lane of `find` waits for the other one, it goes through old ways. No real one costs so much that the sum of two
+        // were too large.
+        work.ways.as_flattened_mut().iter_mut().for_each(|way| *way &= !0 >> 2);
     }
 }
 

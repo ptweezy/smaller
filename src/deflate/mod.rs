@@ -22,7 +22,7 @@ mod stream;
 mod table;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tokens;
 mod write;
 #[cfg(feature = "std")]
@@ -33,6 +33,8 @@ use crate::checksum::{adler32, crc32};
 use crate::common::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::cpu::Avx2;
+#[cfg(test)]
+use crate::mem::{Junk, Zeroable, spoil};
 use crate::mem::{Own, get, grow, own};
 use CompressError::NoMemory;
 use alloc::boxed::Box;
@@ -238,6 +240,29 @@ impl Compressor {
     /// Gets ready for another stream, which may also begin with a history.
     fn forget(&mut self) {
         (self.seen, self.ready, self.start, self.long, self.least) = (NOBODY, READY, 0, false, LEAST);
+    }
+
+    /// Gets all memory that there can be, and puts junk into what earlier streams may have changed. The next stream has to be a
+    /// new one.
+    #[cfg(test)]
+    fn spoil(&mut self, junk: &mut Junk) {
+        let Compressor { level, small, finder, repeats, long, memory, constants: _, seen, ready, start } = self;
+        spoil(seen, junk);
+        spoil(ready, junk);
+        spoil(start, junk);
+        spoil(long, junk);
+        memory.spoil(junk);
+        get(small).unwrap().spoil(junk);
+        get(repeats).unwrap().spoil(junk);
+        match finder.get_or_insert_with(|| Finder::new(*level).unwrap()) {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Finder::FastAvx2(_, finder, _) => finder.spoil(junk),
+            #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+            Finder::FastArm(finder, _) => finder.spoil(junk),
+            Finder::FastPlain(finder, _) => finder.spoil(junk),
+            Finder::Middle(_, finder, _) => spoil(&mut **finder, junk),
+            Finder::MiddlePlain(finder, _) => finder.spoil(junk),
+        }
     }
 
     /// Compresses one segment of a stream. The segments have to follow each other. It always fits if there is room for the

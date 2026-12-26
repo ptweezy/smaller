@@ -1,13 +1,28 @@
 use super::super::ALONE;
 use super::super::bits::BitWriter;
 use super::super::block::Memory;
-use super::super::tests::{Random, check};
+use super::super::tests::{Random, check, old_positions};
 use super::*;
+use crate::mem::{Junk, spoil};
 use crate::{Compressor, Flush, Format, Status, StreamCompressor, compress_bound};
 use std::format;
 use std::vec::Vec;
 
 const LEVELS: core::ops::RangeInclusive<u32> = ALONE + 1..=ALONE + 3;
+
+impl FastArm {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastArm { table, used, work, space } = self;
+        let Work { slots, hits, rows, chosen, order: _, ones: _ } = work;
+        spoil(slots, junk);
+        spoil(hits, junk);
+        spoil(rows, junk);
+        spoil(chosen, junk);
+        space.spoil(junk);
+        old_positions(table, used, POSITION_BITS, ROUND, junk);
+    }
+}
 
 struct All(Vec<Compressor>);
 

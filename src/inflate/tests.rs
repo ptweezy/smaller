@@ -1,0 +1,89 @@
+//! Whole streams of all kinds, which the tests in `tests` make
+#[path = "../../tests/util/data.rs"]
+#[allow(dead_code)]
+mod data;
+#[path = "../../tests/util/random.rs"]
+#[allow(dead_code)]
+mod random;
+#[path = "../../tests/util/reference.rs"]
+#[allow(dead_code)]
+mod reference;
+#[path = "../../tests/util/rng.rs"]
+#[allow(dead_code)]
+mod rng;
+#[path = "../../tests/util/stream.rs"]
+#[allow(dead_code)]
+mod stream;
+mod harness {
+    pub fn small() -> bool {
+        cfg!(miri)
+    }
+}
+
+use super::*;
+use crate::deflate::tests::{Random, junk};
+use crate::mem::{Junk, spoil, zeroed};
+use rng::Rng;
+use std::format;
+use std::vec;
+
+impl Decompressor {
+    /// Gets all memory that there can be, and puts junk into what earlier streams may have changed.
+    fn spoil(&mut self, junk: &mut Junk) {
+        let Decompressor { memory, buffers, used: _ } = self;
+        let Memory { small, large, lanes, static_tables: _ } = memory;
+        let small = get(small).unwrap();
+        spoil(small, junk);
+        // These were made when they were needed for the first time.
+        small.codes.constants = *zeroed().unwrap();
+        small.codes.constants.make();
+        let large = get(large).unwrap();
+        spoil(large, junk);
+        large.step_bits.spoil(junk);
+        spoil(get(lanes).unwrap(), junk);
+        spoil(get(buffers).unwrap(), junk);
+    }
+}
+
+/// What a decompressor has done before doesn't change what it does next, whether the stream is right or wrong.
+#[test]
+fn old_memory() {
+    let mut old = Decompressor::new();
+    for seed in 0..if cfg!(miri) { 4 } else { 3000 } {
+        let mut r = Rng::new(seed);
+        let most = if cfg!(miri) { 300 } else { 1 << r.range(5, 18) };
+        let s = match r.below(5) {
+            0 => {
+                let mistake = r.pick(&random::MISTAKES);
+                random::invalid(&mut r, mistake, most)
+            }
+            1 if !cfg!(miri) => random::large_block(&mut r, most),
+            2 if !cfg!(miri) => random::uneven(&mut r, most),
+            _ => random::valid(&mut r, most),
+        };
+        let (mut stream, mut room) = (s.bytes, s.out.len());
+        match r.below(8) {
+            0 if !stream.is_empty() => stream.truncate(r.below(stream.len())),
+            1 if !stream.is_empty() => {
+                let at = r.below(stream.len());
+                stream[at] ^= 1 << r.below(8);
+            }
+            2 => room = r.below(room + 1),
+            3 => room += r.skewed(1000),
+            _ => {}
+        }
+        let mut new = Decompressor { used: r.one_in(2), ..Decompressor::new() };
+        let mut out = vec![0; room];
+        let result = new.decompress(Format::Raw, &stream, &mut out);
+        let mut again = vec![0; room];
+        old.used = new.used;
+        let mut random = Random::new(seed);
+        let mut junk = junk(&mut random, &s.out);
+        old.spoil(&mut junk);
+        junk(&mut again);
+        let what = format!("seed {seed}, {} bytes, room for {room}", stream.len());
+        assert_eq!(old.decompress(Format::Raw, &stream, &mut again), result, "{what}");
+        let written = result.map_or(0, |done| done.written);
+        assert!(out[..written] == again[..written], "{what}: another output");
+    }
+}
