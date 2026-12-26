@@ -8,22 +8,9 @@ src/inflate/tables.rs  lengths_with[(e as usize & 63).min(LITLEN_BITS)] |= 1 << 
 src/inflate/tables.rs  continue;  (no. 2)  ->  break;
 src/inflate/tables.rs  num += 1;  (no. 2)  ->  (nothing)
 
-# The fast loops stop too early, or they say that a copy didn't fit although it did. The slow way does the rest.
+# The fast loops stop too early. The slow way does the rest.
 src/inflate/single.rs  if at > limit {  (no. 1)  ->  if true || (at > limit) {
 src/inflate/single.rs  if at > limit {  (no. 2)  ->  if true || (at > limit) {
-src/inflate/single.rs  return true;  (no. 1)  ->  return false;
-src/inflate/single.rs  return true;  (no. 2)  ->  return false;
-src/inflate/single.rs  return true;  (no. 3)  ->  return false;
-src/inflate/single.rs  true  ->  false
-src/inflate/single.rs  if at + 16 > out.len() {  ->  if true || (at + 16 > out.len()) {
-src/inflate/single.rs  if end + 32 > out.len() {  ->  if end + 33 > out.len() {
-
-# Copies that are just at the border between two ways can go either way, and there is room for one step too many.
-src/inflate/single.rs  if likely(at >= end) {  ->  if likely(at > end) {
-src/inflate/single.rs  while to < end {  (no. 1)  ->  while to <= end {
-src/inflate/single.rs  while to < end {  (no. 2)  ->  while to <= end {
-src/inflate/single.rs  let (part, step): ([u8; 32], _) = if offset < 16 {  ->  let (part, step): ([u8; 32], _) = if offset < 15 {
-src/inflate/single.rs  if likely(len <= 16) {  ->  if likely(len <= 15) {
 
 # The next step notices the end of the input, too, and nobody looks at what is behind it.
 src/inflate/mod.rs  if s.pos + 3 > s.end {  ->  if s.pos + 2 > s.end {
@@ -35,7 +22,6 @@ src/inflate/tables.rs  places: [u32; 512],  ->  places: [u32; 513],
 src/inflate/tables.rs  let low: [u32; 16] = *table.first_chunk().unwrap();  ->  let low: [u32; 17] = *table.first_chunk().unwrap();
 src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 1)  ->  *table.first_chunk_mut().unwrap() = [UNKNOWN; 17];
 src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 2)  ->  *table.first_chunk_mut().unwrap() = [UNKNOWN; 17];
-src/inflate/mod.rs  const SMALL_OUTPUT: usize = 2048;  ->  const SMALL_OUTPUT: usize = 2049;
 src/deflate/tokens.rs  pub(crate) const ENTRIES: usize = 2048;  ->  pub(crate) const ENTRIES: usize = 2049;
 src/checksum/plain.rs  pub(super) const CHUNK: usize = 5504;  ->  pub(super) const CHUNK: usize = 5503;
 # Stored blocks get smaller by one byte, so 4 GB of random data take 5 bytes more.
@@ -47,7 +33,6 @@ src/inflate/tables.rs  pub(super) const LITLEN_BITS: usize = 12;  ->  pub(super)
 
 # A value that nobody looks at, or that is there already, or that is replaced before anybody looks at it
 src/inflate/tables.rs  let mut num_lengths = 0;  ->  let mut num_lengths = 1;
-src/inflate/tables.rs  offset: 0,  ->  offset: 1,
 # The lowest of these bits are cut off afterwards.
 src/inflate/tables.rs  let mut v = 0; // the next code, as the highest of 16 bits  (no. 2)  ->  let mut v = 1; // the next code, as the highest of 16 bits
 src/inflate/header.rs  next += (63 - (left & 63) as usize) >> 3;  ->  next += (63 - (left & 62) as usize) >> 3;

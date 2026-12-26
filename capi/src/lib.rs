@@ -138,6 +138,10 @@ pub unsafe extern "C" fn zmash_compressor_free(c: *mut Compressor) {
     }
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn zmash_free_unused_memory() {
+    zmash_rs::free_unused_memory()
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_compress(
     c: *mut Compressor,
     f: c_int,

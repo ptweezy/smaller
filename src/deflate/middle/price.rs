@@ -38,7 +38,7 @@ impl Prices {
     #[inline(never)]
     pub(super) fn update(&mut self, stream: &mut Stream) {
         let (lens, average, literals) = stream.lengths();
-        self.set(&lens, average.min(100) as i32);
+        self.set(lens, average.min(100) as i32);
         self.literals = literals;
     }
 
@@ -60,7 +60,7 @@ impl Prices {
             no_unrolling();
             self.length[len] = loss(len as i32 * each - price(len));
             // The next one is known already.
-            self.more[len % 16] = (self.length[len] + NOTHING).saturating_sub(self.length[(len + 1).min(LONG)]);
+            self.more[len % 16] = self.length[len] + NOTHING - self.length[(len + 1).min(LONG)];
         }
         for (to, &len) in self.literal.iter_mut().zip(&lens.litlen) {
             no_unrolling();

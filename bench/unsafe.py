@@ -123,13 +123,13 @@ def modules(path, name="", folder=None):
     yield name or "lib.rs", t
     folder = folder or os.path.dirname(path)
     places = {}  # inline modules that the current position is in, and where each ends
-    named = None  # the file from the attribute #[path = "..."] of the next item
+    named = []  # the files from the attributes #[path = "..."] of the next item. With #[cfg_attr(..., path = "...")], it can have several.
     for i, (word, _, _) in enumerate(t):
         places = {end: m for end, m in places.items() if end > i}
-        if [w for w, _, _ in t[i : i + 3]] == ["[", "path", "="]:
-            named = t[i + 3][0].strip('"')
+        if word in "[," and [w for w, _, _ in t[i + 1 : i + 3]] == ["path", "="]:
+            named.append(t[i + 3][0].strip('"'))
         elif word in "{};":
-            named = None
+            named = []
         if word != "mod" or i + 2 >= len(t):
             continue
         sub = t[i + 1][0]
@@ -137,14 +137,13 @@ def modules(path, name="", folder=None):
             places[closing(t, i + 2)] = sub
         elif t[i + 2][0] == ";":
             base = os.path.join(os.path.dirname(path) if named and not places else folder, *places.values())
-            files = [(named, os.path.dirname(named))] if named else [(sub + ".rs", sub), (os.path.join(sub, "mod.rs"), sub)]
-            for file, below in files:
-                if os.path.exists(os.path.join(base, file)):
-                    full = "/".join(filter(None, [name, *places.values(), sub]))
-                    yield from modules(os.path.join(base, file), full, os.path.join(base, below))
-                    break
-            else:
+            files = [(n, os.path.dirname(n)) for n in named] or [(sub + ".rs", sub), (os.path.join(sub, "mod.rs"), sub)]
+            files = [(file, below) for file, below in files if os.path.exists(os.path.join(base, file))]
+            if len(files) < max(len(named), 1):
                 print(f"unsafe.py: {path}: can't find module {sub}", file=sys.stderr)
+            for file, below in files:
+                full = "/".join(filter(None, [name, *places.values(), sub, os.path.splitext(file)[0] if len(files) > 1 else ""]))
+                yield from modules(os.path.join(base, file), full, os.path.join(base, below))
 
 
 def crate(folder):

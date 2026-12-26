@@ -17,8 +17,6 @@ use super::batches::{self, Batch, Found, Space, Window, cost};
 use super::block::{Segment, Stream};
 use crate::common::*;
 use crate::cpu::Neon;
-use crate::mem::zeroed;
-use alloc::boxed::Box;
 
 mod neon;
 #[cfg(test)]
@@ -121,8 +119,6 @@ struct Chosen {
 /// Each one has at least 3 bytes that those before it in its lane don't have, so this is more than enough.
 const CHOSEN: usize = (1 << 13) + 8;
 const _: () = assert!((BATCH + LANES * 32) / 3 + LANES + 16 < CHOSEN);
-/// For each set of 8 bits: the numbers of those that are set, for the 8 halves of a vector of 16 bytes
-type Order = [[u8; 16]; 256];
 
 zeroable! { @check Slots { hash: [u64; 2], new: [[u32; 4]; 2], old: [[u32; 4]; 2] } }
 zeroable! { @check Hits { here: List<u16>, there: List<u16>, reach: List<[u8; 2]> } }
@@ -135,9 +131,6 @@ zeroable! {
         hits: Hits,
         rows: Rows,
         chosen: Chosen,
-        order: Order,
-        /// How many bits are set
-        ones: [u8; 256],
     }
 }
 zeroable! {
@@ -151,16 +144,6 @@ zeroable! {
 }
 
 impl FastArm {
-    pub(crate) fn new() -> Option<Box<FastArm>> {
-        let mut new = zeroed::<FastArm>()?;
-        for bits in 0..256 {
-            let set = (0..8).filter(|i| bits >> i & 1 != 0);
-            new.work.order[bits].as_chunks_mut().0.iter_mut().zip(set).for_each(|(o, i)| *o = [2 * i, 2 * i + 1]);
-            new.work.ones[bits] = bits.count_ones() as u8;
-        }
-        Some(new)
-    }
-
     /// Looks up one of `step` positions: 1, 2 or 3.
     #[inline(never)]
     pub(crate) fn compress(&mut self, step: usize, stream: &mut Stream) -> Result<(), NoSpace> {
@@ -178,8 +161,9 @@ impl FastArm {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, &mut |b, found, _| {
+        batches::compress(step == 1, stream, space, &mut |b, found, _| {
             let to = b.limit.min(b.from + BATCH);
+            let step = if b.strings != 0 { 1 } else { step };
             let count = prof!(find, find(step, b, shift.wrapping_add(b.base as u32), to, table, work));
             count!(rounds, (to - b.from).div_ceil(8 * step));
             count!(hits, count);
@@ -198,7 +182,7 @@ impl FastArm {
 
 #[inline(never)]
 fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, work: &mut Work) -> usize {
-    neon::find(Neon::get(), step, b.window, base, b.from..to, table, work)
+    neon::find(Neon::get(), step, b, base, to, table, work)
 }
 #[inline(never)]
 fn compare(w: &Window, step: usize, count: usize, hits: &mut Hits) {

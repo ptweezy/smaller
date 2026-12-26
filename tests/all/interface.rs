@@ -147,13 +147,15 @@ fn header_for_c() {
     assert_eq!((value("MIN_LEVEL").parse(), value("MAX_LEVEL").parse()), (Ok(MIN_LEVEL), Ok(MAX_LEVEL)));
 }
 
-/// How many allocations `f` needs. With fewer, it has to return `None`. In both cases, nothing is left after
-/// it.
+/// How many allocations `f` needs. With fewer, it has to return `None`. In both cases, nothing but what waits for the next ones is left
+/// after it.
 fn needs<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> usize {
+    zmash::free_unused_memory();
     let before = IN_USE.get();
     for n in 0.. {
         // The compiler can leave out an allocation that nobody uses.
         let enough = with_allocations(n, || black_box(f()).is_some());
+        zmash::free_unused_memory();
         assert_eq!(IN_USE.get(), before, "{what} leaks memory if there are {n} allocations");
         if enough {
             return n;
@@ -170,6 +172,7 @@ fn needs_later<T>(what: &str, new: impl Fn() -> Option<T>, mut run: impl FnMut(&
         run(&mut t).then_some(t)
     });
     // It keeps what it got, and never needs more.
+    zmash::free_unused_memory();
     let mut t = new().unwrap();
     let tries = (0..).find(|_| with_allocations(1, || run(&mut t)));
     assert_eq!(tries, Some(n.saturating_sub(1)), "{what}");

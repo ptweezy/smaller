@@ -1,5 +1,6 @@
 //! How often a block uses each symbol
 use super::simd::VECTORS;
+use super::table::Table;
 use super::tables::*;
 use super::tokens::*;
 use crate::common::*;
@@ -12,8 +13,6 @@ use core::ops::AddAssign;
 const TABLES: usize = 3;
 /// All tables have to be cleared and added up, which isn't worth it for fewer words and literals than this.
 const MANY: usize = 2048;
-/// The entries that a token can have, except for some symbols without a meaning
-const USED: usize = MATCHES + ROWS * COLUMNS;
 /// Prices come from the symbols of about so many bytes.
 const MEMORY: usize = 1 << 16;
 
@@ -80,33 +79,42 @@ impl Counter {
 /// Adds the counts of one table to those of the symbols, and clears it. Returns a bit for each row of matches that it has.
 #[inline(never)]
 fn collect(entries: &mut [Count; ENTRIES], symbols: &mut Counts) -> u32 {
-    add_all(&mut symbols[..SYMBOLS], entries);
+    let (of_symbols, of_matches) = entries.split_at_mut(MATCHES);
+    add_all(&mut symbols[..SYMBOLS], of_symbols);
+    of_symbols.fill(0);
     let (mut columns, mut rows) = ([0; COLUMNS], 0);
-    for (len, row) in entries[MATCHES..].as_chunks::<COLUMNS>().0.iter().enumerate().take(ROWS) {
+    for (len, row) in of_matches.as_chunks_mut::<COLUMNS>().0.iter_mut().enumerate().take(ROWS) {
         let mut sum: Count = 0;
         for i in 0..COLUMNS {
             columns[i] += row[i];
             sum += row[i];
         }
+        // Filling all rows at once takes longer on some CPUs.
+        *row = [0; COLUMNS];
         rows |= ((sum != 0) as u32) << len;
         symbols[LENGTHS + LENGTH_SLOT[len] as usize] += sum as u32;
     }
     add_all(&mut symbols[OFFSETS..], &columns);
-    entries[..USED].fill(0);
     rows
 }
 
 /// The size of all extra bits
+#[inline(never)]
 pub(crate) fn extra_size(counts: &Counts) -> u64 {
     // The first 8 lengths don't have any.
     bits(&counts[LENGTHS + 8..], &EXTRA[8..])
 }
 
-/// The size of all codewords in a static block, for as many symbols
-pub(crate) fn static_size(counts: &Counts, litlens: u32, offsets: u32) -> u64 {
-    // Static codewords of literals and lengths have 8 bits, except for those of 9 and 7. The others have 5.
-    let [longer, shorter] = [144..256, 256..280].map(|symbols| sum(&counts[symbols]) as u64);
-    8 * litlens as u64 + longer - shorter + 5 * offsets as u64
+/// The size of a block with a table that is given, without the 3 bits that every block starts with: the lowest bits of an entry say how
+/// long a codeword is, together with the extra bits.
+#[inline(never)]
+pub(crate) fn size_with(counts: &Counts, table: &Table) -> u64 {
+    let mut size = 0;
+    for (&count, &entry) in counts[..SYMBOLS].iter().zip(table) {
+        no_unrolling();
+        size += count as u64 * (entry & 63);
+    }
+    size
 }
 
 /// The sum of some counts, whose number is a multiple of 4
@@ -133,12 +141,12 @@ pub(crate) fn add_all<S: Copy + AddAssign, T: Copy + Into<S>>(to: &mut [S], coun
     }
 }
 
-/// 256 times the binary logarithm of a number below 2^21, plus a constant. For 0, it can be anything.
+/// 256 times the binary logarithm of a number below 2^21, plus a constant. For 0, it's 0.
 ///
 /// The highest bits of a float are its logarithm, with straight lines between the powers of two. Those lines are short here,
 /// because the float is the fourth power of the number.
 #[inline(always)]
-fn log(x: u32) -> u32 {
+pub(crate) fn log(x: u32) -> u32 {
     if VECTORS { log_float(x) } else { log_int(x) }
 }
 #[inline(always)]
@@ -148,8 +156,10 @@ fn log_float(x: u32) -> u32 {
 }
 #[inline(always)]
 fn log_int(x: u32) -> u32 {
+    if x == 0 {
+        return 0;
+    }
     let square = |x: u32| (x as u64 * x as u64 >> 32) as u32;
-    let x = x.max(1);
     let (a, x) = (x.leading_zeros(), square(x << x.leading_zeros()));
     let (b, x) = (x.leading_zeros(), square(x << x.leading_zeros()));
     let c = x.leading_zeros();
@@ -194,18 +204,18 @@ pub(crate) fn learn(recent: &mut Counts, counts: &Counts, bytes: usize) {
     recent[SYMBOLS] += bytes as u32;
 }
 
-/// How many bits each symbol would take if codewords could have any length
+/// How many bits each symbol of a code would take if codewords could have any length, or 0 if it isn't used. Returns the size of all
+/// symbols together. At most some million bytes are known, so 32 bits are enough.
 #[inline(never)]
-pub(crate) fn lengths(counts: &Counts) -> [u8; SYMBOLS + 8] {
-    let mut lens = [0; SYMBOLS + 8];
-    let all = [&counts[..OFFSETS], &counts[OFFSETS..SYMBOLS]].map(|counts| log(sum(counts)) + 128);
-    for (symbol, (len, &count)) in lens.iter_mut().zip(&counts[..SYMBOLS]).enumerate() {
+pub(crate) fn lengths(counts: &[u32], lens: &mut [u8]) -> u32 {
+    let (all, mut size) = (log(sum(counts)) + 128, 0);
+    for (&count, to) in counts.iter().zip(lens) {
         no_unrolling();
-        if count != 0 {
-            *len = ((all[(symbol >= OFFSETS) as usize] - log(count)) >> 8).clamp(1, 15) as u8;
-        }
+        let len = if count == 0 { 0 } else { ((all - log(count)) >> 8).clamp(1, 15) };
+        *to = len as u8;
+        size += count * len;
     }
-    lens
+    size
 }
 
 /// The size of all symbols together if each has so many bits
@@ -226,8 +236,11 @@ mod tests {
     /// Both ways to calculate logarithms have the same results, and they are right.
     #[test]
     fn logarithms() {
+        // Without SSE2, x86 rounds twice, and then a few are different. There, the one with floats isn't used.
+        let exact = cfg!(any(not(target_arch = "x86"), target_feature = "sse2"));
+        assert_eq!((log_float(0), log_int(0)), (0, 0));
         for x in (1..1 << 21).step_by(if cfg!(miri) { 12345 } else { 1 }) {
-            assert_eq!(log_float(x), log_int(x), "{x}");
+            assert!(!exact || log_float(x) == log_int(x), "{x}");
             assert!(((x as f64).log2() * 256.0 + 127.0 * 64.0 - log_int(x) as f64).abs() < 6.6, "{x}");
         }
     }

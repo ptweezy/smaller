@@ -25,6 +25,7 @@ FIRST_LOOK, SECOND_LOOK, LEAST = range(1, 9), range(9, 21), 4
 SEEMS_SLOWER, SLOWER = (0.02, 0.05), (0.03, 0.06)
 SURE = 3  # In the second look, it also has to be so many times its standard error.
 SAME_SIZE = 0.001  # so much more output still counts as the same size, like in bench/results.py
+MEANT = "This push sets a new reference (ci/performance/since), so what is worse than before doesn't fail here."
 
 # Added to the C library of a copy, so that a CPU with AVX-512 can also run the code for those without. It has to be possible
 # to turn off what cpu.rs calls AVX512.
@@ -148,6 +149,30 @@ def prepare(old):
     archive = sh(["git", "archive", "--format=tar", f"{old}^{{commit}}"], cwd=ROOT, stdout=subprocess.PIPE, encoding="latin-1").stdout
     sh(["tar", "-x", "-C", folder], input=archive, encoding="latin-1")
     return folder
+
+
+def reference(source):
+    """The commit that the nights compare a version with"""
+    with open(f"{source}/ci/performance/since") as f:
+        return next(line.split()[0] for line in f if line.strip() and line[0] != "#")
+
+
+def on_purpose(versions):
+    """Whether this is the run for a push that writes another commit into `since`. This says that what is worse has to be like that."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF_TYPE") == "tag":
+        return False
+    try:
+        return reference(versions["new"]) != reference(versions["old"])
+    except FileNotFoundError:  # The old version has no such file.
+        return False
+
+
+def end(worse, versions):
+    """Ends the program: it fails if something is worse than before, unless that is on purpose."""
+    if worse and on_purpose(versions):
+        print(f"::notice::{MEANT}")
+        sys.exit(0)
+    sys.exit(bool(worse))
 
 
 def short(old):
@@ -441,7 +466,8 @@ def main():
     os.makedirs(f"{to}/raw", exist_ok=True)
     for path in glob.glob(f"{to}/raw/*.tsv"):
         os.remove(path)
-    text, wrong = compare(options, {"new": ROOT, "old": prepare(options.old)}, to)
+    versions = {"new": ROOT, "old": prepare(options.old)}
+    text, wrong = compare(options, versions, to)
     text = f"### Speed beside {short(options.old)}, on {cpu()[0]} ({platform.system()})\n\n{text}"
     if wrong:
         names = "|".join(dict.fromkeys(name for name, _ in wrong))
@@ -452,12 +478,12 @@ To measure it on your own computer:
     bench/setup.sh ~/bench-data zlib
     ci/performance/compare.py -c '{names}' {options.old}
 
-If it has to be like that, ci/performance/README.md says what to do.
+{MEANT if on_purpose(versions) else "If it has to be like that, ci/performance/README.md says what to do."}
 """
     print(text)
     with open(f"{to}/compare.md", "w") as f:
         f.write(text)
-    sys.exit(bool(wrong))
+    end(wrong, versions)
 
 
 if __name__ == "__main__":

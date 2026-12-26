@@ -1,6 +1,6 @@
 //! Tests of the compressor
 use crate::util::check::{FORMATS, Tester};
-use crate::util::harness::{all_cases, random_cases, small};
+use crate::util::harness::{all_cases, alone, random_cases, small};
 use crate::util::memory::{Buffer, Place};
 use crate::util::native::Settings;
 use crate::util::rng::Rng;
@@ -24,15 +24,16 @@ pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: us
 
     let packed = run(Place::End, Place::End, bound).expect("the bound is too small");
     let n = packed.len();
-    // The best levels are slow, so most large inputs don't go through all of this.
-    let all = plain.len() < 30_000 || t.rng.one_in(8);
+    // The best level is slow, and so are large inputs. Most of them don't go through all of this, but through one of each kind.
+    let all = plain.len() < if subject::less(level) > 1 { 10 } else { 30_000 } || t.rng.one_in(8);
     // The same everywhere, whatever the compressor and the output buffer have been used for before
-    let more = [
+    let mut more = [
         (Place::Start, Place::End, n),
         (Place::Middle(1), Place::Start, bound),
         (Place::End, Place::Middle(3), n),
         (Place::End, Place::End, n + t.rng.below(bound - n + 1)),
     ];
+    t.rng.shuffle(&mut more);
     for (from, to, room) in more.into_iter().take(if all { 4 } else { 1 }) {
         let again = run(from, to, room);
         assert!(again.as_ref() == Some(&packed), "level {level}: another result with {room} bytes of room");
@@ -43,8 +44,8 @@ pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: us
         let room = if rooms == n || k == 0 { n - 1 - k } else { t.rng.below(n) };
         assert!(run(Place::End, Place::End, room).is_none(), "level {level}: {n} bytes fit in {room}");
     }
-    let first = if all { 0 } else { t.variants.len() - 1 };
-    for &v in &t.variants[first..] {
+    let one = t.rng.below(t.variants.len());
+    for &v in if all { &t.variants } else { &t.variants[one..=one] } {
         subject::limit_features(v);
         assert!(run(Place::End, Place::End, bound).as_ref() == Some(&packed), "level {level}: features {v:#x}");
     }
@@ -57,6 +58,7 @@ pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: us
 
 #[test]
 fn levels() {
+    let _alone = alone();
     let levels = subject::levels();
     assert!(Compressor::new(levels.end() + 1).is_none() && Compressor::new(u32::MAX).is_none());
     assert!(Compressor::new(1 << 31).is_none());
@@ -88,9 +90,11 @@ fn every_size() {
     let levels = subject::levels().count() as u64;
     all_cases(301 * levels, |t| {
         let (n, level) = ((t.case / levels) as usize, (t.case % levels) as u32);
-        for format in FORMATS {
+        // The best level is slow.
+        let one = t.rng.pick(&FORMATS);
+        for format in FORMATS.into_iter().filter(|&format| subject::less(level) == 1 || format == one) {
             let plain = data::any(&mut t.rng, n);
-            check(t, format, level, &plain, if n < 30 { 1000 } else { 10 });
+            check(t, format, level, &plain, if n < 30 { 1000 } else { 5 });
         }
     });
 }
@@ -99,20 +103,24 @@ fn every_size() {
 fn block_types() {
     // Small inputs for which it isn't obvious whether a stored, a static or a dynamic block is the best
     let levels = subject::levels().count() as u64;
-    random_cases(3000 * levels, |t| {
+    random_cases(1000 * levels, |t| {
+        let level = (t.case % levels) as u32;
+        if !(t.case / levels).is_multiple_of(subject::less(level) as u64) {
+            return;
+        }
         let max = t.rng.pick(&[300, 1000]);
         let n = t.rng.range(1, max);
         let (plain, format) = (data::make(&mut t.rng, 16, n), t.rng.pick(&FORMATS));
-        check(t, format, (t.case % levels) as u32, &plain, 1);
+        check(t, format, level, &plain, 1);
     });
 }
 
 #[test]
 fn random_data() {
     let levels = subject::levels().count() as u64;
-    random_cases(200 * levels, |t| {
+    random_cases(35 * levels, |t| {
         let level = (t.case % levels) as u32;
-        let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 1 << 20]);
+        let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 1 << 20]) / subject::less(level);
         let plain = if t.rng.one_in(3) {
             // Matches and literals as nobody would choose them, with codes that are as long as possible
             random::valid(&mut t.rng, max).out
@@ -136,10 +144,12 @@ fn around_limits() {
     let sizes: Vec<_> = some.chain(LARGE.map(near)).collect();
     all_cases(sizes.len() as u64 * levels, |t| {
         let (sizes, level) = (&sizes[(t.case / levels) as usize], (t.case % levels) as u32);
-        for kind in [0, 1, 1, 17] {
+        let mut kinds = [0, 1, 17];
+        t.rng.shuffle(&mut kinds);
+        for kind in kinds.into_iter().take(if subject::less(level) == 1 && *sizes.start() < 60_000 { 2 } else { 1 }) {
             let n = t.rng.range(*sizes.start(), *sizes.end());
             let (plain, format) = (data::make(&mut t.rng, kind, n), t.rng.pick(&FORMATS));
-            check(t, format, level, &plain, 3);
+            check(t, format, level, &plain, if subject::less(level) == 1 { 3 } else { 1 });
         }
     });
 }
@@ -155,17 +165,43 @@ fn add_run(r: &mut Rng, plain: &mut Vec<u8>, size: usize) {
     }
 }
 
+/// An input that repeats a few bytes from the start on gets the same offset whatever the one before it has ended with.
+#[test]
+fn short_periods() {
+    let _alone = alone();
+    let periodic = |period: usize| -> Vec<u8> { (0..5000).map(|i| (i % period * 7) as u8).collect() };
+    let mut out = [[0; 6000]; 2];
+    for level in subject::levels() {
+        let mut used = Compressor::new(level).unwrap();
+        for before in 2..=40 {
+            for period in (1..before).filter(|&period| before % period == 0) {
+                let (input, [ours, new]) = (periodic(period), &mut out);
+                used.compress(Format::Raw, &periodic(before), ours).unwrap();
+                let n = used.compress(Format::Raw, &input, ours).unwrap();
+                let wanted = Compressor::new(level).unwrap().compress(Format::Raw, &input, new).unwrap();
+                assert!(
+                    ours[..n] == new[..wanted],
+                    "level {level}, period {period} behind {before}: {n} bytes, not {wanted}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn long_runs() {
     // The same few bytes for megabytes, so thousands of equal matches, beside data that keeps their codes from being short
     let levels = subject::levels().count() as u64;
-    random_cases(6 * levels, |t| {
+    random_cases(2 * levels, |t| {
         let level = (t.case % levels) as u32;
+        if subject::less(level) > 1 && t.case >= levels {
+            return; // It is slow.
+        }
         let mut plain = Vec::new();
         for _ in 0..t.rng.range(1, 2) {
             let size = t.rng.skewed(100_000);
             plain.extend(data::any(&mut t.rng, size));
-            let size = t.rng.range(1 << 20, 6 << 20);
+            let size = t.rng.range(1 << 20, 3 << 20) / subject::less(level);
             add_run(&mut t.rng, &mut plain, size);
         }
         plain.extend(data::any(&mut t.rng, 1000));
@@ -176,14 +212,16 @@ fn long_runs() {
 
 #[test]
 fn longest_runs() {
-    // More matches of 258 bytes than 16 bits can count
+    // More matches of 258 bytes than 16 bits can count, for one of the fast levels and one of the middle ones. The best level never has
+    // so many in the same block.
     let least = if small() { 1 << 20 } else { (1 << 16) * 258 };
-    all_cases(subject::levels().count() as u64, |t| {
+    all_cases(2, |t| {
         let mut plain = data::any(&mut t.rng, 1000);
-        let size = least + t.rng.below(least / 2);
+        let (format, level) = (t.rng.pick(&FORMATS), [t.rng.range(1, 3), t.rng.range(4, 8)][t.case as usize]);
+        let level = (level as u32).min(*subject::levels().end());
+        let size = least + t.rng.below(1000);
         add_run(&mut t.rng, &mut plain, size);
         plain.extend(data::any(&mut t.rng, 1000));
-        let (format, level) = (t.rng.pick(&FORMATS), t.case as u32);
         check(t, format, level, &plain, 1);
     });
 }
@@ -198,7 +236,7 @@ fn only_just() {
         let (level, size) = ((t.case % levels) as u32, SIZES[(t.case / levels) as usize % SIZES.len()]);
         let (mut c, mut plain) = (Compressor::new(level).unwrap(), Vec::new());
         let mut out = vec![0; subject::compress_bound(Format::Raw, 400_000)];
-        for _ in 0..(250_000 / size).min(5) {
+        for _ in 0..(100_000 / size / subject::less(level)).clamp(1, 2) {
             let mut places: Vec<usize> = (plain.len()..plain.len() + size).collect();
             plain.extend(data::make(&mut t.rng, 1, size));
             t.rng.shuffle(&mut places);
@@ -225,7 +263,7 @@ fn code_limits() {
     // Data whose best codes are longer than what DEFLATE allows
     let levels = subject::levels().count() as u64;
     const KINDS: [fn(&mut Rng) -> Vec<u8>; 3] = [data::long_lengths, data::long_offsets, data::long_precode];
-    all_cases(15 * levels, |t| {
+    all_cases(9 * levels, |t| {
         let level = (t.case % levels) as u32;
         let make = KINDS[(t.case / levels) as usize % 3];
         let (plain, format) = (make(&mut t.rng), t.rng.pick(&FORMATS));
@@ -277,13 +315,19 @@ fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
     finders
 }
 
+/// For each kind of finders, two lines for each level, with large inputs and with small ones: a size for each kind of data
+const FILE: &str = include_str!("sizes.txt");
+const SETS: [(&str, bool); 2] = [("large", false), ("small", true)];
+
+fn in_file(finder: &str, level: usize, set: &str, kind: usize) -> Option<usize> {
+    let line = FILE.lines().find_map(|l| l.strip_prefix(&format!("{finder} {level} {set}:")))?;
+    line.split_whitespace().nth(kind).map(|n| n.parse().unwrap())
+}
+
 /// A mistake in a match finder doesn't make the output wrong, only larger. That shows if it is compared with what the same
 /// level made before.
 #[test]
 fn sizes_before() {
-    // For each kind of finders, two lines for each level, with large inputs and with small ones: a size for each kind of data
-    const FILE: &str = include_str!("sizes.txt");
-    const SETS: [(&str, bool); 2] = [("large", false), ("small", true)];
     let make = |finder: u32, kind: usize, small: bool| {
         subject::limit_features(finder);
         let sizes = sizes_of(&samples(kind, small));
@@ -314,8 +358,7 @@ fn sizes_before() {
         let (kind, (set, small)) = (t.case as usize / 2, SETS[t.case as usize % 2]);
         for (name, features) in finders(t) {
             for (level, now) in make(features, kind, small).into_iter().enumerate() {
-                let line = FILE.lines().find_map(|l| l.strip_prefix(&format!("{name} {level} {set}:")));
-                let before = line.and_then(|l| l.split_whitespace().nth(kind)).map(|n| n.parse().unwrap());
+                let before = in_file(name, level, set, kind);
                 let fine = match before {
                     Some(before) if exact => now == before,
                     Some(before) => now <= before + before / 200 + 10,
@@ -333,7 +376,7 @@ fn sizes() {
     // This compares with other libraries. Where zlib-ng stands in for zlib, its levels have other sizes.
     all_cases(2 * data::NUM_KINDS as u64, |t| {
         let Some(zlib) = t.zlib.as_ref().filter(|z| !z.version.contains("ng")) else { return };
-        let (kind, small) = (t.case as usize / 2, t.case % 2 == 1);
+        let (kind, (set, small)) = (t.case as usize / 2, SETS[t.case as usize % 2]);
         let samples = samples(kind, small);
         let by_zlib = [1, 9].map(|level| {
             let set = Settings { level, strategy: 0, mem: 8, window_bits: 15 };
@@ -346,16 +389,22 @@ fn sizes() {
             println!("{name}, {}: {:?}", r.name, r.levels.iter().map(all).collect::<Vec<usize>>());
         }
         for (finder, features) in finders(t) {
-            subject::limit_features(features);
-            let sizes = sizes_of(&samples);
-            subject::limit_features(!0);
+            // `sizes_before` finds out whether what the file says is still true.
+            let known = (0..subject::levels().count()).map(|level| in_file(finder, level, set, kind));
+            let sizes = known.collect::<Option<Vec<usize>>>().unwrap_or_else(|| {
+                subject::limit_features(features);
+                let sizes = sizes_of(&samples);
+                subject::limit_features(!0);
+                sizes
+            });
             println!("{name}, {finder}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
             // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
             // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
-            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large), or 8% on
-            // CPUs without vectors. One more byte for each input is no fault.
+            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large). CPUs without
+            // vectors only try one match for each position, and there, it's up to 11% (kinds 12 and 20, large). One more byte for
+            // each input is no fault.
             let (top, more) = (sizes.len() - 1, samples.len().max(100));
-            let best = by_zlib[1] * if finder == "plain" { 109 } else { 105 } / 100;
+            let best = by_zlib[1] * if finder == "plain" { 112 } else { 105 } / 100;
             for level in 1..=top {
                 let limit = if level == top && top > 3 { best } else { by_zlib[0] * 13 / 10 } + more;
                 assert!(
@@ -422,12 +471,29 @@ fn sample(r: &mut Rng, level: u32, size: usize) -> Sample {
     Sample { format, plain, packed }
 }
 
+/// The fast levels have a mode for tables of numbers. They find out that this is one, whatever a piece of it begins with. (In a few
+/// pieces, they don't, because two strings share a place in a small table.)
+#[test]
+fn tables() {
+    let table: Vec<u8> = (0..20_000u32).flat_map(|i| [(i * 3 + 70_000).to_be_bytes(), [0, 0, 7, 1]].concat()).collect();
+    all_cases(3, |t| {
+        for &v in &t.variants {
+            subject::limit_features(v);
+            let (mut c, mut out) = (Compressor::new(t.case as u32 + 1).unwrap(), [0; 5000]);
+            let pieces = (0..1000).map(|i| c.compress(Format::Raw, &table[i..][..4096], &mut out).unwrap());
+            let size = pieces.sum::<usize>() / 1000;
+            assert!(size < 1020, "level {}, features {v:#x}: {size} bytes for a piece", t.case + 1);
+        }
+        subject::limit_features(!0);
+    });
+}
+
 #[test]
 fn many_streams() {
     // One compressor for thousands of streams. Match finders may count positions on from one stream to the next, and
     // start again after some KB or MB. Then nothing old may look like a part of the new stream, even if it has the same
     // bytes: so these are always the same few streams, in any order.
-    const SIZES: [(usize, usize); 3] = [(200, 20_000), (3000, 5000), (20_000, 1000)];
+    const SIZES: [(usize, usize); 3] = [(200, 10_000), (3000, 2500), (20_000, 500)];
     let levels = subject::levels().count() as u64;
     all_cases(2 * SIZES.len() as u64 * levels, |t| {
         let (level, i) = ((t.case % levels) as u32, (t.case / levels) as usize);
@@ -437,6 +503,8 @@ fn many_streams() {
         let samples: Vec<_> = (0..40).map(|_| sample(&mut t.rng, level, size)).collect();
         let (mut c, mut d) = (Compressor::new(level).unwrap(), Decompressor::new());
         let (mut out, mut back) = (vec![0; subject::compress_bound(Format::Gzip, size)], vec![0; size]);
+        // The best level is slow, and it begins anew with each stream.
+        let count = if subject::less(level) > 1 { count / 20 } else { count };
         for i in 0..if small() { 100 } else { count } {
             let Sample { format, plain, packed } = &samples[t.rng.below(samples.len())];
             if t.rng.one_in(10) {

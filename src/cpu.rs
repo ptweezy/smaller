@@ -282,7 +282,11 @@ mod found {
     #[cold]
     #[inline(never)]
     pub(crate) fn detect_now() -> u32 {
-        FEATURES.store(detect() | ALWAYS | READY, Relaxed);
+        let found = detect();
+        // In unit tests, CPU_FEATURES=30 takes all others away, as on a CPU without them.
+        #[cfg(test)]
+        let found = found & std::env::var("CPU_FEATURES").map_or(!0, |v| v.parse::<u32>().unwrap());
+        FEATURES.store(found | ALWAYS | READY, Relaxed);
         known_features()
     }
 

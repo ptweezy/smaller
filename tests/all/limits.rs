@@ -1,8 +1,8 @@
 //! Sizes around 2^29, 2^31 and 2^32, where numbers of 32 bits end: those that count bits, those with a sign, and those without.
 //! A 32-bit system allows nearly 2^31 bytes in one piece.
 //!
-//! The other tests with more than 4 GB decompress into the same megabyte of memory again and again, so that they can run anywhere.
-//! A wrong byte in the middle is gone when the next megabyte comes. Here, all of the output is in memory, and all of it is
+//! The other tests with more than 4 GB decompress into the same piece of memory again and again, so that they can run anywhere.
+//! A wrong byte in the middle is gone when the next piece comes. Here, all of the output is in memory, and all of it is
 //! compared. So these tests need up to 6 GB, and run one after the other:
 //! `JOBS=0 cargo test --release --test all limits:: -- --ignored --test-threads=1`
 use super::disk::deadline;

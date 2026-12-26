@@ -7,13 +7,12 @@ use super::*;
 ///
 /// `base` is the position of the window. Goes on after `to` until [`SLOTS`] of them are done.
 pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, lists: &mut Lists) -> usize {
-    let step = if lists.long { LONG } else { step };
-    let bytes = |place: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| b.window[place + i]));
+    let bytes = |place: usize| b.string(place);
     let (mut n, mut last) = (0, 0);
     for slot in 0..(to - b.from).div_ceil(SLOTS * step) * SLOTS {
         let from = b.from + step * slot;
         let at = (from + 1..from + step).fold(from, |best, p| if bytes(p) > bytes(best) { p } else { best });
-        let hash = bytes(at).wrapping_mul(FACTOR);
+        let hash = bytes(at).wrapping_mul(FACTOR) & b.hash;
         let new = (bytes(at) << POSITION_BITS).wrapping_add(base).wrapping_add(at as u32);
         let old = core::mem::replace(&mut table[(hash >> (32 - TABLE_BITS)) as usize], new);
         // The number is only small if both have the same first bits, too.
@@ -104,7 +103,7 @@ pub(super) fn trace(rows: usize, lists: &mut Lists) {
 /// Adds the matches that were chosen to the list. Each one goes on behind its end as long as the bytes are the same, but not
 /// beyond the limit. This looks at 32 bytes at a time, and after the first ones, it leaves out those that belong to an earlier
 /// match. A match starts where all before it have ended, if that is later, and is dropped if fewer than 3 bytes remain.
-pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Found) {
+pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Found) -> bool {
     let w = b.window;
     let mut done = b.from as i32;
     let mut long = 0;
@@ -132,5 +131,5 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
             }
         }
     }
-    lists.long = are_long(found.count, long);
+    are_long(found.count, long)
 }

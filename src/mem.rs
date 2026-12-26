@@ -1,10 +1,14 @@
 //! The few things around memory that Rust only offers as unsafe functions, in a form that is safe to use:
-//! SIMD loads and stores that take arrays instead of pointers, large structures of zeros on the heap, and tables that are
-//! made once for the whole program.
+//! SIMD loads and stores that take arrays instead of pointers, large structures of zeros on the heap, which wait for the next
+//! user when nobody needs them any more, and tables that are made once for the whole program.
 #![allow(dead_code)]
-use alloc::alloc::{Layout, alloc_zeroed};
+use crate::deflate::SPARES;
+use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use alloc::boxed::Box;
-use core::ptr::slice_from_raw_parts_mut;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+use core::ptr::{null_mut, slice_from_raw_parts_mut};
 
 /// Types for which any bytes are a valid value, and which have no padding
 ///
@@ -150,6 +154,149 @@ pub(crate) fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Option<&mut T> {
     memory.as_deref_mut()
 }
 
+/// Types whose memory waits for the next one of them when it isn't needed any more. The macro `reused!` implements it.
+///
+/// Many programs make a new compressor for each message. Getting its memory and clearing it would take longer than a small message,
+/// and what the last one has left there is as good as zeros.
+///
+/// # Safety
+/// The place with this number in [`SPARES`] is only for this type, and has its layout.
+pub(crate) unsafe trait Reusable: Zeroable + Send + 'static {
+    const NUMBER: usize;
+}
+/// `reused! { static SPARES: A = Type, B = Other }` makes the list of places for all such types, one for each of them.
+macro_rules! reused {
+    ($(#[$m:meta])* static $all:ident: $($(#[$t:meta])* $name:ident = $type:ty),* $(,)?) => {
+        enum Number { $($(#[$t])* $name,)* All }
+        $(#[$m])*
+        pub(crate) static $all: [crate::mem::Spare; Number::All as usize] = [$($(#[$t])* crate::mem::Spare::new::<$type>()),*];
+        $(
+            $(#[$t])*
+            // SAFETY: that's how the list is made.
+            #[allow(unsafe_code)]
+            unsafe impl crate::mem::Reusable for $type {
+                const NUMBER: usize = Number::$name as usize;
+            }
+        )*
+    };
+}
+
+/// A place where memory for one value can wait
+pub(crate) struct Spare {
+    place: Place,
+    layout: Layout,
+}
+impl Spare {
+    pub(crate) const fn new<T>() -> Spare {
+        const { assert!(size_of::<T>() != 0) };
+        Spare { place: Place::new(null_mut()), layout: Layout::new::<T>() }
+    }
+}
+
+/// A box for one of these types
+pub(crate) struct Reused<T: Reusable>(ManuallyDrop<Box<T>>);
+impl<T: Reusable> Reused<T> {
+    /// It has zeros in it, or whatever its last user has left. `None` if memory runs out
+    #[inline(always)]
+    pub(crate) fn new() -> Option<Reused<T>> {
+        // SAFETY: this is memory for a T, which allows zeros, and only `drop` lets others wait there.
+        unsafe {
+            let p = take(T::NUMBER).cast::<T>();
+            if p.is_null() { None } else { Some(Reused(ManuallyDrop::new(Box::from_raw(p)))) }
+        }
+    }
+    /// What is there already, or else a new one
+    #[inline(always)]
+    pub(crate) fn get(memory: &mut Option<Reused<T>>) -> Option<&mut T> {
+        if memory.is_none() {
+            *memory = Reused::new();
+        }
+        memory.as_deref_mut()
+    }
+}
+impl<T: Reusable> Drop for Reused<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: nobody uses it after this, and it is memory for a T.
+        unsafe { give(T::NUMBER, Box::into_raw(ManuallyDrop::take(&mut self.0)).cast()) }
+    }
+}
+impl<T: Reusable> Deref for Reused<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Reusable> DerefMut for Reused<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// Tests want to know whose memory somebody has got.
+#[cfg(test)]
+pub(crate) trait Part {
+    fn place(&self) -> usize;
+    fn size(&self) -> usize;
+    /// Makes it what new memory is.
+    fn clear(&mut self);
+}
+#[cfg(test)]
+impl<T: Reusable> Part for Reused<T> {
+    fn place(&self) -> usize {
+        core::ptr::from_ref::<T>(self).addr()
+    }
+    fn size(&self) -> usize {
+        size_of::<T>()
+    }
+    fn clear(&mut self) {
+        spoil::<T>(self, &mut |bytes| bytes.fill(0));
+    }
+}
+
+/// The memory that waits in the place with this number, or else new memory, or null if that runs out
+#[inline(never)]
+fn take(number: usize) -> *mut u8 {
+    let Some(Spare { place, layout }) = SPARES.get(number) else { return null_mut() };
+    let p = exchange(place, null_mut());
+    // SAFETY: the size isn't 0.
+    if p.is_null() { unsafe { zeros(*layout) } } else { p }
+}
+/// Lets memory wait in the place with this number.
+///
+/// # Safety
+/// Nobody uses it any more, and it has the layout of that place.
+#[inline(always)]
+unsafe fn give(number: usize, p: *mut u8) {
+    // SAFETY: what the caller promises
+    unsafe { put(number, p) };
+}
+/// Gives the system all memory that waits.
+pub(crate) fn free_unused() {
+    let mut number = 0;
+    // SAFETY: this puts nothing there.
+    while unsafe { put(number, null_mut()) } {
+        number += 1;
+    }
+}
+/// Replaces what is in a place by this memory, or by nothing if it is null. What was there goes back to the system. Returns whether
+/// there is such a place.
+///
+/// # Safety
+/// Nobody uses the memory any more, and it has the layout of that place.
+#[inline(never)]
+unsafe fn put(number: usize, p: *mut u8) -> bool {
+    let Some(Spare { place, layout }) = SPARES.get(number) else { return false };
+    let last = exchange(place, p);
+    if !last.is_null() {
+        // SAFETY: whatever was in this place has its layout, and nobody else has it now.
+        unsafe { dealloc(last, *layout) }
+    }
+    true
+}
+
 /// Something that never changes, and that `make` makes out of zeros
 pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
     fn make(&mut self);
@@ -167,8 +314,6 @@ pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
 ))]
 mod once {
     use super::*;
-    use core::marker::PhantomData;
-    use core::ptr::null_mut;
     use core::sync::atomic::{AtomicPtr, Ordering::*};
 
     /// A [`Constant`] that is made when somebody first needs it, once for the whole program
@@ -227,6 +372,33 @@ mod once {
             first
         }
     }
+
+    pub(crate) type Place = AtomicPtr<u8>;
+    /// Puts something there, and returns what was there.
+    #[cfg(any(
+        miri,
+        not(all(target_arch = "aarch64", target_pointer_width = "64", unix, not(target_feature = "lse")))
+    ))]
+    #[inline(always)]
+    pub(crate) fn exchange(place: &Place, p: *mut u8) -> *mut u8 {
+        place.swap(p, AcqRel)
+    }
+    /// The same instructions as for ARM CPUs of which nobody knows that they have a single one for it. Compilers would call a
+    /// function that finds out, and which is much larger. These registers are for pointers with 64 bits.
+    #[cfg(all(not(miri), target_arch = "aarch64", target_pointer_width = "64", unix, not(target_feature = "lse")))]
+    #[inline(always)]
+    pub(crate) fn exchange(place: &Place, p: *mut u8) -> *mut u8 {
+        let last;
+        // SAFETY: this only changes the pointer. If another thread was there in between, it starts again.
+        unsafe {
+            core::arch::asm!(
+                "2: ldaxr {last}, [{place}]", "stlxr {failed:w}, {p}, [{place}]", "cbnz {failed:w}, 2b",
+                place = in(reg) place.as_ptr(), p = in(reg) p, last = out(reg) last, failed = out(reg) _,
+                options(nostack, preserves_flags)
+            );
+        }
+        last
+    }
 }
 /// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own, and also where
 /// Rust says that they are there, but may call functions for them that not every C library has.
@@ -242,7 +414,6 @@ mod once {
 )))]
 mod once {
     use super::*;
-    use core::marker::PhantomData;
 
     pub(crate) struct Once<T>(PhantomData<T>);
     pub(crate) type Own<T> = Option<Box<T>>;
@@ -263,8 +434,20 @@ mod once {
             own.as_deref()
         }
     }
+
+    /// Nothing waits.
+    pub(crate) struct Place;
+    impl Place {
+        pub(crate) const fn new(_: *mut u8) -> Place {
+            Place
+        }
+    }
+    pub(crate) fn exchange(_: &Place, p: *mut u8) -> *mut u8 {
+        p
+    }
 }
 pub(crate) use once::{Once, Own, own};
+use once::{Place, exchange};
 
 #[cfg(test)]
 impl<T: Constant> Once<T> {
@@ -349,7 +532,7 @@ mod vectors {
         // SAFETY: this only adds up to seven instructions that do nothing.
         #[cfg(not(miri))]
         unsafe {
-            core::arch::asm!(".p2align 5 /* {} {} */", in(reg) r.start, in(reg) r.end, options(nomem, nostack, preserves_flags));
+            core::arch::asm!(".p2align 5 /* {:x} {:x} */", in(reg) r.start, in(reg) r.end, options(nomem, nostack, preserves_flags));
         }
     }
 
@@ -458,7 +641,7 @@ mod ends {
 pub(crate) use ends::*;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering::*};
 
@@ -485,5 +668,32 @@ mod tests {
         assert!((1..=8).contains(&made));
         check();
         assert_eq!(MADE.load(Relaxed), made);
+    }
+
+    zeroable! { pub(crate) struct Numbers { all: [u64; 100], } }
+
+    /// The next one gets the memory as it was left. Many threads take some and let it go all the time, and what one of them has is
+    /// its own.
+    #[test]
+    fn reused() {
+        let new = || Reused::<Numbers>::new().unwrap();
+        let mut first = new();
+        assert_eq!(first.all, [0; 100]);
+        first.all = [1; 100];
+        assert_eq!(new().all, [0; 100]);
+        drop(first);
+        assert_eq!(new().all, [1; 100]);
+        let work = |thread: u64| {
+            for i in 0..if cfg!(miri) { 20 } else { 5000 } {
+                let (mut a, mut b) = (new(), Some(new()));
+                (a.all, b.as_mut().unwrap().all) = ([thread; 100], [thread + i; 100]);
+                if i % 3 == 0 {
+                    b = None;
+                }
+                std::thread::yield_now();
+                assert!(a.all == [thread; 100] && b.is_none_or(|b| b.all == [thread + i; 100]));
+            }
+        };
+        std::thread::scope(|s| (0..8).for_each(|thread| _ = s.spawn(move || work(thread << 32))));
     }
 }

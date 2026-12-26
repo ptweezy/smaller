@@ -6,11 +6,17 @@ FLAG      for Miri, such as -Zmiri-tree-borrows
 SEED      of the first round (default: 1). Miri itself uses it, too: for the addresses of memory, and for the order of threads.
 MINUTES   After this, no test begins any more, and those that still run 5 minutes later get stopped. The seed chooses which
           come first, and a second round has the next seed. Without MINUTES, it is one round with all tests, which can take an hour.
+LEAST     This part of the tests gets its turn in any case, and with the next seed, others do. So with 0.5, two runs have all of
+          them. If more than a fifth of this part doesn't have a result in the end, too little was done, and this fails.
+LONGEST   After so many seconds, a test gets stopped, so that a few long ones don't take all cores. Without this, it is a quarter
+          of an hour, and such a test has failed, because nobody would know whether it ever passes.
+CHECKS    of all references and values take up to three quarters of the time. "some" has them only for the tests of unsafe code, as
+          tests/miri.sh does, and "none" for no test at all. Then Miri still finds what is outside of an allocation, or has no value.
 CPU       that the program is compiled for, by its name in rustc, such as znver3: Miri doesn't choose between versions of the
           code while it runs. It doesn't know all instructions, so some tests may not work. The last line says which.
 NIGHTLY   the version of Rust (default: nightly), which needs the components miri and rust-src
 """
-import collections, concurrent.futures, os, pathlib, random, re, shlex, signal, subprocess, sys, time
+import collections, concurrent.futures, math, os, pathlib, random, re, shlex, signal, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -20,14 +26,20 @@ def main():
         sys.exit(__doc__)
     target, flags = sys.argv[1], sys.argv[2:]
     first, minutes = int(os.environ.get("SEED") or 1), float(os.environ.get("MINUTES") or 0)
+    least, longest = float(os.environ.get("LEAST") or 0), int(os.environ.get("LONGEST") or 900)
     env = {"CARGO_PROFILE_TEST_OPT_LEVEL": "0"}  # Miri has no optimizations, and complains if it should.
     cpu = os.environ.get("CPU", "")
     cargo = ["cargo", "+" + os.environ.get("NIGHTLY", "nightly"), "miri", "test", "-q", "--target", target]
     if cpu:
         cargo += ["--config", f"build.rustflags=['-Ctarget-cpu={cpu}']"]
 
-    def run(*arguments, seed=first, limit=None):
-        settings = {**env, "SEED": str(seed), "MIRIFLAGS": " ".join(["-Zmiri-env-forward=SEED", f"-Zmiri-seed={seed}", *flags])}
+    # The flags for fewer checks, and which tests have all of them
+    fast, checked = re.findall(r'^export (?:fast|checked)="(.+)"$', (ROOT / "tests/miri.sh").read_text(), re.M)
+    checked = {"": ("",), "some": tuple(checked.split()), "none": ()}[os.environ.get("CHECKS", "")]
+
+    def run(*arguments, name="", seed=first, limit=None):
+        more = [] if name.startswith(checked) else fast.split()
+        settings = {**env, "SEED": str(seed), "MIRIFLAGS": " ".join(["-Zmiri-env-forward=SEED", f"-Zmiri-seed={seed}", *flags, *more])}
         # Every kind of build has its own folder, so that they don't replace each other.
         p = subprocess.Popen([*cargo, *arguments], cwd=ROOT, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              env={**os.environ, **settings, "CARGO_TARGET_DIR": str(ROOT / "target/miri" / cpu)}, start_new_session=True)
@@ -42,29 +54,38 @@ def main():
 
     names = {}
     for program in ["--test all", "--lib"]:
-        code, text, again = run(*program.split(), "--", "--list")
-        found = re.findall(r"^(\S+): test$", text, re.M)
-        if code or not found:
-            sys.exit(f"Miri can't build the tests, or there are none:\n{text}\n{again}")
-        names |= {name: program for name in found}
+        found = []
+        for which in [], ["--ignored"]:
+            code, text, again = run(*program.split(), "--", "--list", *which)
+            found.append(set(re.findall(r"^(\S+): test$", text, re.M)))
+            if code or not found[0]:
+                sys.exit(f"Miri can't build the tests, or there are none:\n{text}\n{again}")
+        names |= {name: program for name in found[0] - found[1]}
 
-    order = random.Random(first).sample(sorted(names), len(names))
+    # With LEAST, the order is always the same, and each run begins with what the one before it left out.
+    count = math.ceil(least * len(names))
+    order = random.Random(0 if count else first).sample(sorted(names), len(names))
+    start = first * count % len(names)
+    order = order[start:] + order[:start]
+    due = set(order[:count])
     end = time.monotonic() + 60 * minutes if minutes else float("inf")
-    begun, seconds, runs, failed, unknown, stopped, ignored = set(), {}, collections.Counter(), [], {}, set(), set()
+    begun, seconds, runs, failed, unknown, stopped, slow = set(), {}, collections.Counter(), [], {}, [], []
 
     def test(name, seed):
         # A second round doesn't wait for the slowest tests of the first one, so it leaves them out.
-        if failed or name in ignored or name in unknown or time.monotonic() + seconds.get(name, 0) > end or name in begun and name not in seconds:
+        if failed or name in unknown or name in begun and name not in seconds:
             return
+        if (name in begun or name not in due) and time.monotonic() + seconds.get(name, 0) > end:
+            return
+        limit = longest if name in due - begun else min(longest, end + 300 - time.monotonic())
         begun.add(name)
         start = time.monotonic()
-        code, text, again = run(*names[name].split(), "--", name, "--exact", seed=seed, limit=end + 300 - start if minutes else None)
+        code, text, again = run(*names[name].split(), "--", name, "--exact", name=name, seed=seed, limit=limit)
         if code is None:
-            stopped.add(name)
+            stopped.append(name)
+            if limit == longest and not os.environ.get("LONGEST"):
+                slow.append(name)
             print(f"stopped {time.monotonic() - start:4.0f} s  seed {seed}  {name}", flush=True)
-            return
-        if not code and "1 ignored" in text:
-            ignored.add(name)
             return
         seconds[name] = time.monotonic() - start
         passed = not code and "1 passed" in text
@@ -82,11 +103,18 @@ def main():
         for seed in range(first, first + 1000 if minutes else first + 1):
             for name in order:
                 pool.submit(test, name, seed)
-    print(f"Did: {len(seconds) - len(unknown)} of {len(names) - len(ignored)} tests, {sum(runs.values())} runs, the longest {max(seconds.values(), default=0):.0f} s"
+    if later := sorted(set(names) - begun):
+        print(f"\nNo turn this time for {len(later)} of the tests: {', '.join(later)}")
+    print(f"Did: {len(seconds) - len(unknown)} of {len(names)} tests, {sum(runs.values())} runs, the longest {max(seconds.values(), default=0):.0f} s"
           + f"; stopped before their end: {', '.join(sorted(stopped))}" * bool(stopped)
-          + f"; {len(unknown)} more don't work, because Miri doesn't know {', '.join(sorted(set(unknown.values())))}" * bool(unknown))
-    if failed or not runs:
-        sys.exit("\n".join(failed) or "None of the tests works.")
+          + f"; {len(unknown)} don't work, because Miri doesn't know {', '.join(sorted(set(unknown.values())))}" * bool(unknown))
+    if slow:
+        failed.append(f"These take more than {longest / 60:.0f} minutes, so nobody knows whether they pass: {', '.join(sorted(slow))}. "
+                      "They have to do less in Miri: see small() in tests/util/harness.rs.")
+    if not failed and (len(seconds) < 0.8 * count or not runs):
+        failed.append("Too few of the tests have a result.")
+    if failed:
+        sys.exit("\n".join(failed))
 
 
 main()

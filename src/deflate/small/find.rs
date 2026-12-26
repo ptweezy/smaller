@@ -11,6 +11,7 @@
 //! 6. `walk` goes along that way, and makes the list of its matches.
 use super::super::block::{Matches, Segment};
 use super::super::lanes::*;
+use super::super::tokens::{List, list_len};
 use crate::common::*;
 #[cfg(test)]
 use crate::mem::{Junk, spoil};
@@ -44,10 +45,11 @@ zeroable! {
         base: usize,
         /// Where the text begins in the input of the segment
         start: usize,
-        /// The number of matches in `way`
-        count: usize,
-        /// How many literals and matches the new bytes are with these
+        /// How many literals and matches the new bytes are with those of the `way`
         pub(in crate::deflate) tokens: usize,
+        /// The number of matches in `way`. It isn't next to `start`, or else compilers would read both at once, and CPUs would have
+        /// to wait for that until this one, which has just been written, is in their cache.
+        count: usize,
         /// The matches of the chunk in the order of their last hits: start, end, distance, and the number of the one that the way goes
         /// on with
         matches: [[u16; 4]; LIST],
@@ -66,10 +68,14 @@ zeroable! {
         last: [u16; LIST + LANES],
         /// The input, or the last part of a stream
         text: Text,
+        /// For the tokens of a segment
+        list: [[u8; 4]; list_len(MOST)],
     }
 }
 /// More than there can be, with the room that [`Matches`] need
-const WAY: usize = MOST / 3 + 2 * Matches::SLACK;
+const WAY: usize = MOST.div_ceil(3) + 2 * Matches::SLACK;
+/// Rows of the arrays that follow don't lie across the borders of cache lines, at least with 64 bits.
+const _: () = assert!(size_of::<usize>() == 4 || core::mem::offset_of!(Finder, hashes).is_multiple_of(16));
 
 /// For each mask of 4 bits, the numbers of those that are set, in 16 bits each, and on top how many there are
 const SET: [u64; 16] = {
@@ -105,11 +111,11 @@ impl Finder {
 }
 
 impl Finder {
-    /// The matches of the last segment
+    /// The matches of the last segment, and room for its tokens
     #[inline(always)]
-    pub(in crate::deflate) fn matches(&self) -> Matches<'_> {
+    pub(in crate::deflate) fn matches(&mut self) -> (Matches<'_>, &mut List) {
         let [start, end, offset] = &self.way;
-        Matches { base: self.start, count: self.count, start, end, offset }
+        (Matches { base: self.start, count: self.count, start, end, offset }, &mut self.list)
     }
 
     /// Finds the matches of a segment with at most [`MOST`] new bytes, and a way through them. What was in front of it in the
@@ -261,8 +267,12 @@ impl Finder {
                 let hit = hit as usize % LIST;
                 let offset = self.hits[hit];
                 let here = chunk + hit;
-                let differs = |at: usize| load(&self.text, at) ^ load(&self.text, at.wrapping_sub(offset as usize));
-                let (before, after) = (differs(here.wrapping_sub(8)), differs(here));
+                // The 8 bytes on both sides of a position
+                let around = |at: usize| -> &[[u8; 8]; 2] {
+                    self.text[at.wrapping_add(BEFORE - 8) % TEXT..].as_chunks().0.first_chunk().unwrap()
+                };
+                let (now, old) = (around(here), around(here.wrapping_sub(offset as usize)));
+                let [before, after] = [0, 1].map(|i| u64::from_le_bytes(now[i]) ^ u64::from_le_bytes(old[i]));
                 let (before, after) = if unlikely((before == 0) | (after == 0)) {
                     long_match(&self.text, here, offset as usize)
                 } else {
@@ -297,11 +307,11 @@ impl Finder {
             for (number, [start, end, offset, next]) in self.matches[..count % LIST].iter_mut().enumerate().rev() {
                 let number = number as u16; // With 64 bits, x86 needs a long constant to count.
                 let (begin, finish) = (8 * ONE * *start as i32, 8 * ONE * *end as i32);
-                let cost = ONE * (11 + (offset.wrapping_sub(1) as u32 | 2).ilog2() as i32);
+                let cost = ONE * (11 + ((*offset as u32).wrapping_sub(1) | 2).ilog2() as i32);
                 let gain = |saved: i32, sum: i32| saved.min(sum - finish);
                 // Each step has to wait for the last one, so what depends on that comes last.
                 let best = gain(a, a_sum).max(gain(b, b_sum)).max(gain(new, new_sum));
-                *next = best as u16 % LIST as u16;
+                *next = best as u16; // Its lowest bits are the number.
                 // The number doesn't matter. With it, this would be a maximum, and compilers would make a branch of that, which
                 // nobody can predict.
                 let better = new > a | (ONE - 1);
@@ -312,22 +322,23 @@ impl Finder {
             }
         });
         prof!(walk, {
-            let mut number = new.max(a) as usize % LIST;
+            let (mut number, mut found, mut tokens) = (new.max(a) as usize % LIST, self.count, self.tokens);
             while number != END {
                 let [start, end, offset, next] = self.matches[number];
                 let (start, end) = ((start as usize).max(at), end as usize);
                 let real = end >= start + MIN_MATCH;
                 // Matches that have become too short only get overwritten.
                 for (list, value) in self.way.iter_mut().zip([start, end, offset as usize]) {
-                    if let Some(to) = list.get_mut(self.count) {
+                    if let Some(to) = list.get_mut(found) {
                         *to = value as u32;
                     }
                 }
-                self.count += real as usize;
-                self.tokens -= pick(real, end.wrapping_sub(start + 1), 0);
+                found += real as usize;
+                tokens -= pick(real, end.wrapping_sub(start + 1), 0);
                 at = pick(real, end, at);
                 number = next as usize % LIST;
             }
+            (self.count, self.tokens) = (found, tokens);
         });
         at
     }

@@ -24,9 +24,9 @@ every push, and so does the job `Plan` here.
 ## If it fails
 
 The end of the log says what got worse, and how to measure only that. If it is worth it, for example because a level compresses
-better now, nothing has to be done: the next push is compared with this one. Say in the commit what it gains, and write that
-commit into `since`, otherwise the nightly run fails until the next release. A limit for the size of the code has to be raised in
-`limits` (or in `bench/size.sh`, for the first two platforms).
+better now, say in the commit what that gains, and write this commit into `since` with a second one in the same push. Then the
+tables are the same, but what is worse than before doesn't fail, and the nights compare with the new version. A limit for the size
+of the code has to be raised in `limits` (or in `bench/size.sh`, for the first two platforms), also then.
 
 ## How the times are compared
 

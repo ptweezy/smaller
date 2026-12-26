@@ -155,6 +155,7 @@ static void __attribute__((noinline)) memory(size_t size)
 		zmash_compressor *c = zmash_compressor_new(level);
 		n = c ? zmash_compress(c, ZMASH_GZIP, in, size, packed, sizeof(packed)) : 0;
 		zmash_compressor_free(c);
+		zmash_free_unused_memory(); /* The next level shows how much it needs itself. */
 		print("  level ", (size_t)level, "");
 		print(", ", size, n ? " bytes: " : " bytes: not enough of ");
 		print("", most, " bytes, and ");

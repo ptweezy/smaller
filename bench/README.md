@@ -25,7 +25,7 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `memory.c` | measures how much memory a library needs |
 | `unsafe.py FOLDER...` | counts the unsafe code of Rust crates |
 | `results.py` | writes the page of the full benchmark, with pictures that `chart.py` draws |
-| `cpus.sh` | times this library beside the fastest others in the tests that compare CPUs, in about three minutes |
+| `cpus.sh` | times this library beside the fastest others in the tests that compare CPUs, in about four minutes |
 | `cpus.py` | adds up those numbers, and makes `RESULTS.md`, the tables in `docs/design.md` and their pictures |
 | `quick.py`, `top.py`, `report.py` | print results as tables |
 | `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` |

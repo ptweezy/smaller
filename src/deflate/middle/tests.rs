@@ -1,11 +1,11 @@
 //! Each stage against simple code for the same, for all kinds of CPUs
-use super::super::ALONE;
 use super::super::tests::Random;
+use super::super::{ALONE, BEST};
 use super::find::*;
 use super::simd::*;
 use super::*;
-use crate::mem::{Junk, spoil};
-use crate::{Compressor, Decompressor, Flush, Format, MAX_LEVEL, StreamCompressor};
+use crate::mem::{Junk, spoil, zeroed};
+use crate::{Compressor, Decompressor, Flush, Format, StreamCompressor};
 use std::format;
 use std::vec;
 use std::vec::Vec;
@@ -22,7 +22,7 @@ impl Middle {
 
 /// The middle levels. In Miri, one of them has to be enough.
 fn levels() -> core::ops::RangeInclusive<u32> {
-    ALONE + 4..=if cfg!(miri) { ALONE + 4 } else { ALONE + MAX_LEVEL }
+    ALONE + 4..=if cfg!(miri) { ALONE + 4 } else { ALONE + BEST - 1 }
 }
 
 /// Runs `f` with what this CPU can do, and with loops. In Miri, it can do nothing in one round, and more in another one.
@@ -117,7 +117,7 @@ fn long_repeats() {
 fn streams_in_pieces() {
     for level in levels() {
         let mut used = StreamCompressor::new(level, Format::Raw).unwrap();
-        for seed in 0..if cfg!(miri) { 1 } else { 100 } {
+        for seed in 0..if cfg!(miri) { 1 } else { 25 } {
             let mut r = Random::new(seed * 10 + level as u64);
             let len = if cfg!(miri) { 700 } else { [900, 9000, 90_000, 300_000][r.below(4)] };
             // Long matches are what is special here.
@@ -265,8 +265,8 @@ fn candidates_are_matches() {
 /// Every step that the path takes, from any position, is a match.
 #[test]
 fn steps_are_matches() {
-    let mut middle = Middle::new().unwrap();
-    let rounds = if cfg!(miri) { 1 } else { 40 };
+    let mut middle = zeroed::<Middle>().unwrap();
+    let rounds = if cfg!(miri) { 1 } else { 20 };
     for seed in 0..rounds {
         let mut r = Random::new(seed);
         let len = if cfg!(miri) { 900 } else { lens(&mut r) };

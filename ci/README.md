@@ -38,6 +38,9 @@ a regular expression that chooses some of the jobs or platforms. [How to make a 
 
 Beside it, `zmash-VERSION-TARGET.json` says what is in it.
 
+On most platforms, nothing can run the tests. So a warning of the compiler about our code counts as an error when GitHub builds the
+packages: `CARGO_BUILD_WARNINGS=deny ci/package.sh TARGET` does the same.
+
 ## Bundles
 
 These are for more than one platform, or for programs that aren't in C:

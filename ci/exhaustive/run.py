@@ -66,6 +66,14 @@ def debug(minutes):
     return rounds("All tests, with debug assertions", minutes, f"cargo test {ALL} -- --nocapture")
 
 
+def fewer(cpu, minutes):
+    # All tests try all sets of features by themselves, but not each of them does so with everything that it has. The numbers are
+    # in src/cpu.rs.
+    sets = {"x86_64": {"only SSE2": 0, "AVX2, but not AVX-512 and AVX-VNNI": 30}, "arm64": {"only NEON": 0}}[cpu]
+    return [rounds(f"As if the CPU had {what}", minutes / len(sets), f"cargo test --release {ALL} -- --nocapture", CPU_FEATURES=str(n))
+            for what, n in sets.items()]
+
+
 def one_cpu(title, minutes, cpu):
     # RUSTFLAGS would replace the library's own compiler settings. This adds to them.
     return rounds(title, minutes, f"""cargo test --release {ALL} --target-dir target/{cpu} --config "build.rustflags=['-Ctarget-cpu={cpu}']" -- --nocapture""")
@@ -94,7 +102,7 @@ QUICK = rounds("More data to compress, more checksums", 3,
 COVERAGE = once("Code that no test reaches", "JUDGES= ci/exhaustive/coverage.sh", 4, WORK="0.3")
 
 for cpu, machine in LINUX.items():
-    job(f"random-{cpu}", machine, release(5), debug(4), QUICK, c_library("libzmash.so"),
+    job(f"random-{cpu}", machine, release(4), debug(3), *fewer(cpu, 3), QUICK, c_library("libzmash.so"),
         one_cpu("Built for this CPU alone", 3, "native"), OUTPUT, tools="judges", tested=(TARGETS[cpu], "native", "all tests"))
 # On a Mac, everything is built for Apple's CPUs anyway.
 job("random-mac", "macos-15", release(5), debug(4), QUICK, c_library("libzmash.dylib"),
@@ -150,7 +158,7 @@ for cpu, machine in LINUX.items():
 # Miri runs the code for one CPU at a time: Zen 3 has everything up to AVX2 and VPCLMULQDQ, and Zen 5 also AVX-512. The few lines for
 # AVX-VNNI don't run in it. There isn't time for all tests, so each night it's others that run. What stands in for other CPUs has no
 # unsafe code of its own, and is about results, so it does without the checks that take the most time.
-X86, ARM, FAST = TARGETS["x86_64"], TARGETS["arm64"], " -Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
+X86, ARM = TARGETS["x86_64"], TARGETS["arm64"]
 job("miri-x86_64", LINUX["x86_64"], miri("Small tests in Miri", 12, f"{X86} -Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"), tools="miri")
 job("miri-simd", LINUX["x86_64"],
     miri("Small tests in Miri with AVX2", 5, X86, CPU="znver3"),
@@ -158,9 +166,9 @@ job("miri-simd", LINUX["x86_64"],
     miri("Small tests in Miri for ARM", 4, ARM, CPU="apple-m1"), tools="miri")
 job("miri-borrows", LINUX["x86_64"], miri("Small tests in Miri with tree borrows", 12, f"{X86} -Zmiri-tree-borrows", CPU="znver3"), tools="miri")
 job("miri-others", LINUX["arm64"],
-    miri("Small tests in Miri for 32 bits", 6, "i686-unknown-linux-gnu" + FAST),
-    miri("Small tests in Miri for a big-endian CPU", 5, "s390x-unknown-linux-gnu" + FAST),
-    miri("Small tests in Miri for one with 32 bits", 5, "powerpc-unknown-linux-gnu" + FAST), tools="miri")
+    miri("Small tests in Miri for 32 bits", 6, "i686-unknown-linux-gnu", CHECKS="none"),
+    miri("Small tests in Miri for a big-endian CPU", 5, "s390x-unknown-linux-gnu", CHECKS="none"),
+    miri("Small tests in Miri for one with 32 bits", 5, "powerpc-unknown-linux-gnu", CHECKS="none"), tools="miri")
 
 for cpu, machine in LINUX.items():
     job(f"promises-{cpu}", machine,

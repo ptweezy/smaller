@@ -2,7 +2,7 @@
 """size.py OLD [DIR] - how large the library's code is on several platforms, how much memory it needs, and how long it takes
 to build, beside another version of it (a commit, or a folder with a checkout). Writes size.md in DIR (target/performance).
 
-Fails if the code is larger than its limit, or if something needs more memory than before. The limits are in the file `limits`,
+Fails if the code is larger than its limit, or if something needs more memory than before (see README.md). The limits are in `limits`,
 and for the first two platforms in bench/size.sh. This needs Linux, rustup with the component llvm-tools and the platforms'
 `core` (rustup target add), and the test data and zlib in $BENCH_DATA. `size.py --platforms` prints the platforms.
 """
@@ -96,7 +96,7 @@ def main():
     to = os.path.abspath(sys.argv[2] if sys.argv[2:] else f"{ROOT}/target/performance")
     os.makedirs(to, exist_ok=True)
     versions = {"new": ROOT, "old": compare.prepare(sys.argv[1])}
-    wrong, text = [], []
+    wrong, worse, text = [], [], []
 
     seconds = {v: compare.build(v, source, to) for v, source in versions.items()}  # one after the other, because it is timed
 
@@ -119,7 +119,7 @@ def main():
         old = v.get("old")
         lines.append([what, *map(kb, v["new"]), *(map(kb, old) if old else ["", ""])])
         if old and sum(v["new"]) > max(sum(old) * MORE_MEMORY, sum(old) + 1000):
-            wrong.append(f"{what} needs {sum(v['new'])} bytes of heap and stack, and needed {sum(old)} before.")
+            worse.append(f"{what} needs {sum(v['new'])} bytes of heap and stack, and needed {sum(old)} before.")
     text.append("### Memory for a file of 1 MB, in KB\n\n" + rows(["", "heap, new", "stack, new", "heap, old", "stack, old"], lines))
 
     grown = {v: programs(v, source, to) for v, source in versions.items()}
@@ -136,9 +136,11 @@ def main():
     print(text)
     with open(f"{to}/size.md", "w") as f:
         f.write(text)
-    for w in wrong:
+    for w in wrong + worse:
         print(w)
-    sys.exit(bool(wrong))
+    if wrong:
+        sys.exit(1)
+    compare.end(worse, versions)
 
 
 if __name__ == "__main__":

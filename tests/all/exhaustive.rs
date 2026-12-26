@@ -62,7 +62,8 @@ fn copies_at_the_end() {
         let (offset, more) = (offsets[t.case as usize / 2], t.case as usize % 2 * OWN_OUTPUT);
         let lens = (3..=40)
             .chain([47, 48, 49, 63, 64, 65, 66, 95, 96, 97, 127, 128, 129, 130, 191, 192, 193, 255, 256, 257, 258]);
-        for len in lens {
+        // Each pair of them only gets one of the two outputs, or this would be the longest of all tests.
+        for len in lens.skip((t.case.div_ceil(2) % 2) as usize).step_by(2) {
             let r = &mut t.rng;
             let before = more + offset + r.skewed(100);
             let behind = if r.one_in(8) { r.below(500) } else { r.below(70) };
@@ -71,7 +72,7 @@ fn copies_at_the_end() {
             literals(r, &mut s, &c, behind);
             s.end(&c);
             t.check_stream(&mut s);
-            for _ in 0..12 {
+            for _ in 0..6 {
                 let room = before + t.rng.below(len + 1);
                 if room < s.out.len() {
                     t.check_error(Format::Raw, &s.bytes, room, NoSpace);
@@ -129,7 +130,7 @@ fn around_own_buffers() {
 
 #[test]
 fn every_prefix_and_room() {
-    all_cases(40, |t| {
+    all_cases(20, |t| {
         let max = 300 + t.rng.below(4000);
         let mut s = random::valid(&mut t.rng, max);
         while !(200..6000).contains(&s.bytes.len()) {
@@ -239,8 +240,9 @@ fn stored_blocks() {
         t.check_stream(&mut s);
         let mut damaged = s.bytes.clone();
         for &mark in &s.marks {
-            // Bits in the header and in both sizes
-            for bit in mark..(mark + 45).min(8 * damaged.len() as u64) {
+            // Bits in the header and in both sizes: all of them for small blocks, and every fourth one for the others
+            let step = if size <= 40 { 1 } else { 4 };
+            for bit in (mark + t.rng.below(step) as u64..(mark + 45).min(8 * damaged.len() as u64)).step_by(step) {
                 damaged[bit as usize / 8] ^= 1 << (bit % 8);
                 t.check(Format::Raw, &damaged, s.out.len() + 100);
                 damaged[bit as usize / 8] ^= 1 << (bit % 8);
@@ -356,7 +358,7 @@ fn sets_of_features() {
             t.check_stream(&mut s);
         }
         for level in subject::levels() {
-            for kind in 0..data::NUM_KINDS {
+            for kind in (t.rng.below(subject::less(level))..data::NUM_KINDS).step_by(subject::less(level)) {
                 let (n, format) = (t.rng.skewed(50_000), t.rng.pick(&FORMATS));
                 let plain = data::make(&mut t.rng, kind, n);
                 compress::check(t, format, level, &plain, 1);

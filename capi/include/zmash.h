@@ -58,12 +58,20 @@ typedef struct zmash_compressor zmash_compressor;
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is small
  * and costs next to nothing. It gets its memory when it first needs it, and
  * keeps it for the next buffers: up to 1.1 MB at levels 1 to 3, and 1.6 MB from
- * level 4 on.
+ * level 4 on. After zmash_compressor_free(), that memory waits for the next one.
  *
  * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Levels 4 to 8
  * make smaller output, which is the same on every CPU with AVX2 or NEON. */
 ZMASH_API zmash_compressor *zmash_compressor_new(int level);
 ZMASH_API void zmash_compressor_free(zmash_compressor *c);
+
+/* Gives back the memory that waits for the next compressor. It is never more than
+ * a single one needs: at most 1.2 MB after levels 1 to 3, and 1.6 MB after
+ * levels 4 to 8. If a program uses all levels, it's 2.1 MB, as they share some
+ * of it. The next compressors have to get new memory after this. It is for
+ * programs that don't compress any more or have little memory, and for those that
+ * are about to unload the library. Any thread can call it at any time. */
+ZMASH_API void zmash_free_unused_memory(void);
 
 /* Returns the compressed size, or 0 if it would be more than out_size. That
  * can't happen if out_size is at least zmash_compress_bound(format, in_size).

@@ -11,7 +11,7 @@ and all others. The last kind can also be an old x86-64 CPU, or 64-bit ARM witho
 import collections, pathlib, re, sys
 
 # What the names of their targets have in them, and those of the jobs in run.py
-KINDS = {"64-bit ARM": "aarch64(?!_be)|arm64(?!ec)", "x86-64": "x86_64|^random-windows$|^avx512$", "other CPUs": ""}
+KINDS = {"64-bit ARM": "aarch64(?!_be)|arm64(?!ec)|^random-mac$", "x86-64": "x86_64|^random-windows$|^avx512$", "other CPUs": ""}
 
 
 def rounds(what):

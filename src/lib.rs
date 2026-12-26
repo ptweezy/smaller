@@ -23,8 +23,8 @@
 //! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each finds more than the one before |
 //! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
 //!
-//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does
-//! what CPUs without these instructions make at any level. Levels 1 to 8 use faster code for small inputs.
+//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does what
+//! CPUs without these instructions make at levels 4 to 8. All of them use faster code for small inputs.
 //!
 //! # Unsafe code
 //!
@@ -59,7 +59,9 @@ mod inflate;
 pub use checksum::{adler32, crc32};
 #[cfg(feature = "std")]
 pub use deflate::CompressWriter;
-pub use deflate::{CompressError, Compressor, Flush, MAX_LEVEL, MIN_LEVEL, StreamCompressor, compress_bound};
+pub use deflate::{
+    CompressError, Compressor, Flush, MAX_LEVEL, MIN_LEVEL, StreamCompressor, compress_bound, free_unused_memory,
+};
 #[cfg(feature = "std")]
 pub use inflate::DecompressReader;
 pub use inflate::{DecompressError, Decompressed, Decompressor, StreamDecompressor};

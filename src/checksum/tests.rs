@@ -319,15 +319,16 @@ fn any_start() {
     }
 }
 
-/// Every length up to 5000, and longer ones of all magnitudes. In the code for ARM, the length decides what goes through
-/// each of several loops.
+/// Every length up to 5000 and from 16 KB on for a while, and longer ones of all magnitudes. In the code for ARM, the length decides
+/// what goes through each of several loops, and from 16 KB on, one of them takes 160 bytes at a time.
 #[test]
 fn lengths() {
     let mut rng = Rng::new(8);
-    let (short, long, most) = if cfg!(miri) { (0, 4, 14) } else { (5000, work(60), 22) };
+    let (short, rounds, long, most) = if cfg!(miri) { (0, 0, 4, 14) } else { (5000, 160, work(60), 22) };
     let data = rng.bytes((1 << most) + 64);
-    for i in 0..=short + long {
-        let n = if i <= short { i } else { rng.next() as usize % (1 << most) >> rng.below(most - 11) };
+    let all = (0..=short).chain((16 << 10)..(16 << 10) + rounds);
+    let more: Vec<_> = (0..long).map(|_| rng.next() as usize % (1 << most) >> rng.below(most - 11)).collect();
+    for n in all.chain(more) {
         let d = &data[rng.below(64)..][..n];
         let (c, a) = (rng.next() as u32, rng.adler());
         let want = (judge_crc(c, d), judge_adler(a, d));

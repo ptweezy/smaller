@@ -43,6 +43,9 @@ permissions: {}
 env:
   # The same compiler makes the same packages. So this is an exact version, and the .json files say which one it was.
   RUST: ${{ inputs.rust || '1.100.1' }}
+  # Most of these platforms only get built, so a warning about our code can be the only sign of a mistake. Another version of Rust can
+  # have new warnings, which say nothing about the platform.
+  CARGO_BUILD_WARNINGS: ${{ inputs.rust && 'warn' || 'deny' }}
 
 defaults:
   run:

@@ -6,7 +6,7 @@ use super::super::tests::{Random, check, mixed_input, old_positions, random_case
 use super::super::{ALONE, Compressor, compress_bound};
 use super::*;
 use crate::Format;
-use crate::mem::{Junk, spoil};
+use crate::mem::{Junk, spoil, zeroed};
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
@@ -63,10 +63,8 @@ impl FastAvx2 {
     /// Puts junk into all that an earlier stream may have changed.
     pub(crate) fn spoil(&mut self, junk: &mut Junk) {
         let FastAvx2 { table, used, lists, space } = self;
-        let order = lists.order;
         spoil(lists, junk);
         space.spoil(junk);
-        lists.order = order;
         lists.start[..AHEAD].fill(0);
         old_positions(table, used, POSITION_BITS, ROUND, junk);
     }
@@ -85,7 +83,7 @@ fn seeds() -> u64 {
 #[test]
 fn like_plain() {
     let Some(cpu) = Avx2::get() else { return };
-    let (mut fast, mut slow) = (FastAvx2::new().unwrap(), FastAvx2::new().unwrap());
+    let (mut fast, mut slow) = (zeroed::<FastAvx2>().unwrap(), zeroed::<FastAvx2>().unwrap());
     let (mut space, mut other) = (zeroed::<Space>().unwrap(), zeroed::<Found>().unwrap());
     let mut scratch = Memory::default();
     for seed in 1..=seeds() {
@@ -98,11 +96,13 @@ fn like_plain() {
         let step = seed as usize / 5 % 3 + 1;
         fast.table.fill(0);
         slow.table.fill(0);
-        for lists in [&mut fast.lists, &mut slow.lists] {
-            lists.long = seed % 4 == 0;
-        }
+        fast.lists.long = seed % 4 == 0;
         let mut output = vec![0; compress_bound(Format::Raw, input.len())];
+        let mut r = Random(seed);
         let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
+            // Some batches are looked up with other strings, whatever they are.
+            let strings = [b.strings, b.strings, batches::THREE, batches::EVERY_OTHER][r.below(4)];
+            let b = &Batch { strings, ..*b };
             let what = format!("seed {seed}, step {}, batch at {} of {}", step, b.base + b.from, input.len());
             avx2::compare_with_plain(
                 cpu,
@@ -116,7 +116,7 @@ fn like_plain() {
         };
         let mut out = BitWriter::new(&mut output);
         let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        batches::compress(&mut stream, &mut space, &mut passes).unwrap();
+        batches::compress(step == 1, &mut stream, &mut space, &mut passes).unwrap();
         let n = stream.finish();
         check(&output[..n], &input, &format!("seed {seed}"));
     }

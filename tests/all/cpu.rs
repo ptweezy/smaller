@@ -50,7 +50,7 @@ fn features() {
     // A library for users doesn't say what it has found, but those that tests/mutants.py makes do.
     let name = b"zmash_detect_cpu";
     let says_it = |library| std::fs::read(library).unwrap().windows(name.len()).any(|part| part == name);
-    if std::env::var("LIBRARY").map_or(true, says_it) {
+    if subject::allowed_features() == !0 && std::env::var("LIBRARY").map_or(true, says_it) {
         let wrong: Vec<_> = expected.iter().filter(|e| e.1 != names.contains(&e.0)).map(|e| e.0).collect();
         assert!(
             wrong.is_empty(),

@@ -76,6 +76,7 @@ int main(void)
 	if (zmash_decompress(d, ZMASH_ZLIB, "no", 2, out, sizeof out, NULL, NULL) != ZMASH_BAD_DATA)
 		failed = 1;
 	zmash_decompressor_free(d);
+	zmash_free_unused_memory();
 
 	/* The check values of these two checksums */
 	if (zmash_crc32(0, "123456789", 9) != 0xcbf43926UL || zmash_adler32(1, "123456789", 9) != 0x091e01deUL)

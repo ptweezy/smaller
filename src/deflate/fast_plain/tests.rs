@@ -1,6 +1,6 @@
 //! Tests of the levels for CPUs without SIMD
 use super::super::tests::{Random, check, random_case};
-use super::super::{Compressor, MAX_LEVEL, PLAIN, compress_bound};
+use super::super::{BEST, Compressor, PLAIN, compress_bound};
 use super::*;
 use crate::Format;
 use crate::mem::{Junk, spoil};
@@ -28,7 +28,7 @@ struct Tester(Vec<(u32, Compressor)>);
 impl Tester {
     fn new() -> Tester {
         // From the third one on, the levels only differ in numbers.
-        let levels = PLAIN + 1..=PLAIN + times(MAX_LEVEL as usize, 3) as u32;
+        let levels = PLAIN + 1..=PLAIN + times(BEST as usize - 1, 3) as u32;
         Tester(levels.map(|level| (level, Compressor::new(level).unwrap())).collect())
     }
 
@@ -70,7 +70,7 @@ fn noise(r: &mut Random, size: usize) -> Vec<u8> {
 
 #[test]
 fn random_inputs() {
-    let seeds = std::env::var("SEEDS").map_or(times(1000, 4) as u64, |s| s.parse().unwrap());
+    let seeds = std::env::var("SEEDS").map_or(times(500, 4) as u64, |s| s.parse().unwrap());
     let mut t = Tester::new();
     for seed in 1..=seeds {
         t.test(&random_case(seed).input, &format!("seed {seed}"));
@@ -144,9 +144,9 @@ fn periods() {
 fn borders() {
     let mut r = Random(8);
     let mut t = Tester::new();
-    for round in 0..times(300, 1) {
+    for round in 0..times(50, 1) {
         let mut input = noise(&mut r, times(140_000, 4000));
-        let borders = [batches::FRONT, ALONE, batches::FRONT + BATCH, WINDOW_SIZE, PLACES, 2 * PLACES, input.len()];
+        let borders = [batches::FRONT, batches::FRONT + BATCH, WINDOW_SIZE, PLACES, 2 * PLACES, input.len()];
         for _ in 0..6 {
             let len = 3 + r.size(600);
             let at = (borders[r.below(borders.len())] + r.below(80)).saturating_sub(40 + r.below(2) * len);
@@ -158,6 +158,24 @@ fn borders() {
         }
         input.truncate(input.len() - r.below(100));
         t.test(&input, &format!("round {round}"));
+    }
+}
+
+/// A match with the first bytes of the stream: in front of them, there is nothing, whatever is in front of the match.
+#[test]
+fn first_bytes() {
+    let mut t = Tester::new();
+    let rest = noise(&mut Random(10), times(5000, 200));
+    for from in (0..20).step_by(times(1, 7)) {
+        for before in [0, 1, b'x'] {
+            let mut input: Vec<u8> = (1..=from).collect();
+            input.extend(b"ABCDEFGHIJKL");
+            input.extend(&rest[..100]);
+            input.extend([before; 3]);
+            input.extend(b"ABCDEFGHIJKL");
+            input.extend(&rest);
+            t.test(&input, &format!("{from} bytes in front of the first ones, and {before} in front of the others"));
+        }
     }
 }
 

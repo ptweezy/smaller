@@ -9,7 +9,7 @@ use crate::common::*;
 pub(crate) fn write(table: &Table, words: &[[u8; 4]], input: &[u8], out: &mut BitWriter) {
     for part in parts(words, input) {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if let Some(cpu) = crate::cpu::Avx2::get() {
+        if let Some(cpu) = crate::cpu::Avx2::of(crate::cpu::Features::so_far()) {
             write_avx2(cpu, table, &part, out);
             continue;
         }
@@ -30,10 +30,24 @@ pub(crate) fn write(table: &Table, words: &[[u8; 4]], input: &[u8], out: &mut Bi
 /// Appends some tokens one after the other.
 #[cold]
 #[inline(never)]
-fn write_each(table: &Table, tokens: &[[u8; 4]], out: &mut BitWriter) {
-    for token in tokens {
-        no_unrolling();
+fn write_each(table: &Table, mut tokens: &[[u8; 4]], out: &mut BitWriter) {
+    loop {
+        if let Some(mut tail) = out.tail() {
+            while let Some((token, rest)) = tokens.split_first() {
+                no_unrolling();
+                let entry = whole_entry(table, *token);
+                if !tail.append((entry, entry)) {
+                    break;
+                }
+                tokens = rest;
+            }
+            let state = tail.state();
+            out.set(state);
+        }
+        // The output begins or ends here.
+        let Some((token, rest)) = tokens.split_first() else { break };
         out.append(whole_entry(table, *token));
+        tokens = rest;
     }
 }
 
@@ -57,6 +71,7 @@ fn in_groups(table: &Table, part: &Part, out: &mut BitWriter) {
     let not_extra = core::hint::black_box(!0 >> 16);
     let mut words = &part.0[HEAD - BEFORE..];
     loop {
+        let mut left = None;
         if let Some(mut tail) = out.tail() {
             while let Some(group) = words.first_chunk::<{ BEFORE + TRIPLE }>() {
                 let tokens: &[_; TRIPLE] = group.last_chunk().unwrap();
@@ -69,18 +84,27 @@ fn in_groups(table: &Table, part: &Part, out: &mut BitWriter) {
                 } else {
                     tokens.map(|token| whole_entry(table, token))
                 });
-                if unlikely(!Tail::fits(all.1)) || !tail.append(all) {
+                if unlikely(!Tail::fits(all.1)) {
                     break;
                 }
                 words = &words[TRIPLE..];
+                if !tail.append(all) {
+                    left = Some(all);
+                    break;
+                }
             }
             let state = tail.state();
             out.set(state);
         }
-        // One token if three have too many bits, and where the output begins and at the end
-        let Some(&[.., token]) = words.first_chunk::<{ BEFORE + 1 }>() else { break };
-        out.append(whole_entry(table, token));
-        words = &words[1..];
+        // Three tokens where the output begins or ends, and one if three have too many bits, or at the end
+        out.append(if let Some((word, bits)) = left {
+            word & !63 | bits & 63
+        } else if let Some(&[.., token]) = words.first_chunk::<{ BEFORE + 1 }>() {
+            words = &words[1..];
+            whole_entry(table, token)
+        } else {
+            break;
+        });
     }
     write_literals(table, part.1, out);
 }

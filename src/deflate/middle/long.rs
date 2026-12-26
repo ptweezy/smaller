@@ -143,12 +143,12 @@ impl Longs {
     }
 
     /// Finds out how far the matches of the runs go in both directions, but not behind `max`, and lists those that are better
-    /// than all before from where they begin on. The list begins with an empty one.
+    /// than all before from where they begin on.
     #[inline(always)]
     fn extend<S: Simd>(&mut self, cpu: S, found: &Found, from: usize, count: usize, max: usize) {
         // The last match for each offset, or for one of those that have the same lowest bits: where it ends, and its offset
         let mut newest = [[0, u16::MAX]; 64];
-        let (mut all, mut best, mut steps) = (1, 0, 0);
+        let (mut all, mut best, mut steps) = (0, 0, 0);
         for &start in &self.runs[..count] {
             let start = start as usize % CHUNK;
             let offset = found.offset[start];
@@ -187,7 +187,7 @@ impl Longs {
         self.starts.fill(0);
         self.last.fill(0);
         let (mut first, mut next, mut events) = (self.count, size, 0);
-        for i in (1..self.count).rev() {
+        for i in (0..self.count).rev() {
             no_unrolling();
             let packed = self.list[i % MAX];
             let Long { start, end, offset } = Long::unpack(packed);
@@ -198,7 +198,7 @@ impl Longs {
             self.list[first % MAX] = packed;
             self.starts[start / 64 % (CHUNK / 64)] |= 1 << (start % 64);
             // It is possible up to here, where the next one is better or less than 16 bytes of it are left.
-            let to = next.min((end + 1).saturating_sub(LONG));
+            let to = next.min(end + 1 - LONG);
             next = start;
             let mut from = start;
             while from < to && events < EVENTS {
@@ -221,7 +221,6 @@ impl Longs {
             }
         }
         self.first = first;
-        self.list[(first - 1) % MAX] = 0;
         let mut sum = 0;
         for (in_front, starts) in self.in_front.iter_mut().zip(&self.starts) {
             no_unrolling();
@@ -241,7 +240,7 @@ impl Longs {
         }
     }
 
-    /// Offset - 1 and end of the last long match that begins at a position or in front of it. If there is none, the end is 0.
+    /// Offset - 1 and end of the last long match that begins at a position or in front of it. If there is none, it can be anything.
     #[inline(always)]
     pub(super) fn last_from(&self, at: usize) -> (u16, usize) {
         let (group, bit) = (at / 64 % (CHUNK / 64), at % 64);

@@ -231,18 +231,40 @@ mod both {
     /// The same for a Cortex-A76 and other cores without SHA-3, which start one PMULL per cycle and run at most four instructions
     const MIN_A76: usize = 480;
     /// From here on, rounds have 160 bytes, of which the CRC32 instructions take 96. That is best on a Neoverse V3, which starts
-    /// two PMULLs per cycle.
-    const LONG: usize = 4096;
+    /// two PMULLs per cycle, and as fast as the others on an N2, but not for shorter inputs.
+    const LONG: usize = 16 << 10;
 
-    /// Continues the state `s` with a block and rounds of `N` bytes after it. The keys `k` move a block by as many, onto the last 64 of
-    /// each round.
-    #[target_feature(enable = "neon,aes,crc")]
-    #[inline]
-    fn rounds<'a, const N: usize>(s: u32, b: &[u8; 64], rest: &'a [u8], k: &'static Fixed128) -> (Four, &'a [u8]) {
+    simd_fn! { Pmull = "neon,aes,crc";
+    /// Continues a CRC with rounds of 128 bytes, of which the last 64 are folded.
+    fn blocks(crc: u32, data: &[u8]) -> u32 {
+        // The chain takes what is more than whole rounds, and overlaps with the first of them.
+        let (first, more) = data.split_at(data.len().wrapping_sub(MIN) % 128 + MIN - 192);
+        let s = chain(!crc, first);
+        let Some((b, mut rest)) = more.split_first_chunk() else { return !s };
         let mut x = four(b);
         x[0] = veorq_u64(x[0], low(s));
-        let k = k.load();
-        let (rounds, rest) = rest.as_chunks::<N>();
+        let k = T.rounds[0].load();
+        while let Some((round, more)) = rest.split_first_chunk::<128>() {
+            let Some((words, b)) = round.split_last_chunk::<64>() else { break };
+            let s = go_on(0, words);
+            // On a Neoverse N2, this takes 3 to 5% longer if all four are loaded first.
+            for (x, c) in x.iter_mut().zip(b.as_chunks::<16>().0) {
+                *x = onto(*x, k, load(c));
+            }
+            x[0] = veorq_u64(x[0], low(s));
+            rest = more;
+        }
+        end(x)
+    } }
+
+    simd_fn! { Sha3 = "neon,aes,crc";
+    /// Continues a CRC with rounds of 160 bytes, of which the last 64 are folded.
+    fn long(crc: u32, data: &[u8]) -> u32 {
+        let Some((b, rest)) = data.split_first_chunk() else { return crc };
+        let mut x = four(b);
+        x[0] = veorq_u64(x[0], low(!crc));
+        let k = T.rounds[1].load();
+        let (rounds, rest) = rest.as_chunks::<160>();
         for round in rounds {
             let Some((words, b)) = round.split_last_chunk() else { break };
             let s = go_on(0, words);
@@ -250,26 +272,8 @@ mod both {
                 *x = onto(*x, k, c);
             }
             // A move between the registers takes a unit that the V3 needs for the others.
-            x[0] = veorq_u64(x[0], if N == 128 { low(s) } else { vreinterpretq_u64_u32(through_memory(s)) });
+            x[0] = veorq_u64(x[0], vreinterpretq_u64_u32(through_memory(s)));
         }
-        (x, rest)
-    }
-
-    simd_fn! { Pmull = "neon,aes,crc";
-    /// Continues a CRC with rounds of 128 bytes.
-    fn blocks(crc: u32, data: &[u8]) -> u32 {
-        // The chain takes what is more than whole rounds, and overlaps with the first of them.
-        let (first, more) = data.split_at(data.len().wrapping_sub(MIN) % 128 + MIN - 192);
-        let s = chain(!crc, first);
-        let Some((b, rest)) = more.split_first_chunk() else { return !s };
-        end(rounds::<128>(s, b, rest, &T.rounds[0]).0)
-    } }
-
-    simd_fn! { Sha3 = "neon,aes,crc";
-    /// Continues a CRC with rounds of 160 bytes. What is left goes through the chain alone.
-    fn long(crc: u32, data: &[u8]) -> u32 {
-        let Some((b, rest)) = data.split_first_chunk() else { return crc };
-        let (x, rest) = rounds::<160>(!crc, b, rest, &T.rounds[1]);
         // The chain takes the block that is left, too, which is less code than to fold it.
         let s = x.iter().fold(0, |s, x| __crc32d(__crc32d(s, vgetq_lane_u64::<0>(*x)), vgetq_lane_u64::<1>(*x)));
         crate::checksum::crc32(!s, rest)

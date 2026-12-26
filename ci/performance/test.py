@@ -22,7 +22,7 @@ class Folder(unittest.TestCase):
 
 
 class Compare(Folder):
-    def compare(self, longer=lambda case, file, process: 1, sizes=(1000, 1000), code=("a", "b")):
+    def compare(self, longer=lambda case, file, process: 1, sizes=(1000, 1000), code=("a", "b"), old="OLD"):
         """(exit code, table and list of what is worse) of compare.py. `longer` says how many times as long the new version
         takes, and every process adds its own noise to that."""
         chance = random.Random(1)
@@ -40,7 +40,7 @@ class Compare(Folder):
             "bench": bench, "code_of": lambda version, source, to: code[version == "old"], "cpu": lambda: ("Test CPU", False),
             "levels_and_modes": lambda versions, to: ({0: 9000, 1: 200}, ["c", "d", "k"], ""),
         }  # fmt: skip
-        with mock.patch.multiple(compare, **fakes), mock.patch.object(sys, "argv", ["compare.py", "-o", str(self.at), "OLD"]):
+        with mock.patch.multiple(compare, **fakes), mock.patch.object(sys, "argv", ["compare.py", "-o", str(self.at), old]):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as end:
                 compare.main()
         return int(end.exception.code), (self.at / "compare.md").read_text()
@@ -62,6 +62,26 @@ class Compare(Folder):
         self.assertEqual(text.count("**slower**"), 1, text)
         self.assertRegex(text, r"\n- Level 1, 64 bytes: takes [45]\.\d% more time, and the limit is 3%\.\n")
         self.assertIn("ci/performance/compare.py -c 'c1-64' OLD\n", text)
+
+    def test_on_purpose(self):
+        """After a push that writes another commit into `since`, nothing fails that is slower. Nothing else gets away with it."""
+        for folder, commit in ("new", "b" * 40), ("other", "a" * 40), ("same", "b" * 40):
+            (self.at / folder / "ci/performance").mkdir(parents=True)
+            (self.at / folder / "ci/performance/since").write_text(f"# {folder}\n{commit}\n")
+        for event, kind, old, code in [
+            ("push", "branch", "other", 0),
+            ("push", "branch", "same", 1),
+            ("push", "branch", "has none", 1),
+            ("push", "tag", "other", 1),
+            ("pull_request", "branch", "other", 1),
+            ("schedule", "branch", "other", 1),
+        ]:
+            env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF_TYPE": kind}
+            with self.subTest(**env, old=old), mock.patch.dict(os.environ, env), mock.patch.object(compare, "ROOT", str(self.at / "new")):
+                failed, text = self.compare(lambda *_: 1.05, old=str(self.at / old))
+                self.assertEqual(failed, code, text)
+                self.assertIn("**slower**", text)
+                self.assertEqual(compare.MEANT in text, not code, text)
 
     def test_one_file(self):
         code, text = self.compare(lambda case, file, process: 1.1 if (case, file) == ("Decompression, 1 MB", "b") else 1)
@@ -138,6 +158,28 @@ class Compare(Folder):
         path.write_text(line("new", "FAILED\t-\t0"))
         with self.assertRaisesRegex(SystemExit, "new: wrong output in Level 1, file"):
             compare.read(run, path)
+
+
+class Size(Folder):
+    def size(self, bytes, heap, meant):
+        """The exit code of size.py: `bytes` of code, where 100 are allowed, a `heap` that had 9000 bytes, and whether that is on purpose"""
+        fakes = {
+            "limits": lambda: {"cpu": 100}, "code": lambda *args: bytes, "programs": lambda *args: (1, 2, 3), "start_times": lambda to: (1, 2),
+            "memory": lambda versions, to: {("d", 0): {"new": (heap, 0), "old": (9000, 0)}},
+        }  # fmt: skip
+        tools = {"check_data": lambda: None, "prepare": lambda old: old, "build": lambda *args: 1, "on_purpose": lambda versions: meant}
+        with mock.patch.multiple(size, **fakes), mock.patch.multiple(compare, **tools):
+            with mock.patch.object(sys, "argv", ["size.py", "OLD", str(self.at)]), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as end:
+                    size.main()
+        return int(end.exception.code)
+
+    def test_fails(self):
+        self.assertEqual([self.size(100, 9000, False), self.size(101, 9000, False), self.size(100, 11000, False)], [0, 1, 1])
+
+    def test_on_purpose(self):
+        """More memory can be on purpose. A limit that is too low can't, because the nights would fail then."""
+        self.assertEqual([self.size(100, 11000, True), self.size(101, 9000, True), self.size(101, 11000, True)], [0, 1, 1])
 
 
 class Plan(Folder):

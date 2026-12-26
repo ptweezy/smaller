@@ -11,6 +11,7 @@ use core::mem::take;
 
 /// What has to happen to the end of the input that a [`StreamCompressor`] gets. The numbers are zlib's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Flush {
     /// Nothing special: it can wait for more input. This compresses best.
     None = 0,
@@ -121,7 +122,7 @@ pub(super) struct Place {
 /// 0.2% larger at levels 1 to 3, and 0.05 to 0.1% above that. With 64 KB, it would be twice as much.
 const SEGMENT: usize = 1 << 17;
 
-/// The most that comes out of so many bytes, with everything that can be around them. A segment takes up to 10 more if it is
+/// The most that comes out of so many bytes, with everything that can be around them. A segment takes up to 15 more if it is
 /// stored.
 const fn room(len: usize) -> usize {
     len.saturating_add(len / (1 << 12) + 64)
@@ -369,21 +370,21 @@ impl Place {
 
     /// Writes what comes in front of the compressed data.
     fn begin(&self, level: u32, out: &mut BitWriter) {
-        let mut header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]; // gzip's. 255 is an unknown operating system.
-        let size = match self.format {
-            Format::Raw => 0,
-            Format::Gzip => 10,
+        let (header, bytes) = match self.format {
+            Format::Raw => return,
+            Format::Gzip => {
+                out.put(0x08_8b1f, 56);
+                (0xff_0000, 3) // 255 is an unknown operating system.
+            }
             Format::Zlib => {
                 let (named, id) = (self.dictionary.is_some(), self.dictionary.unwrap_or(0));
                 // How hard the compressor has tried, from 0 to 3. Two bits for each level give what zlib writes for that.
                 let tried = 0xffff_e550_u32.wrapping_shr(2 * level) & 3;
                 // The second byte for each of these, and then with a dictionary. With the first one, it's a multiple of 31.
-                let flags = 0xf9bb_7d3f_da9c_5e01_u64.wrapping_shr(8 * tried + 32 * named as u32);
-                [header[0], header[1]] = [0x78, flags as u8];
-                header[2..6].copy_from_slice(&id.to_be_bytes());
-                2 + 4 * named as usize
+                let flags = 0xf9bb_7d3f_da9c_5e01_u64.wrapping_shr(8 * tried + 32 * named as u32) as u8;
+                (0x78 | (flags as u64) << 8 | (id.swap_bytes() as u64) << 16, 2 + 4 * named as u32)
             }
         };
-        out.put_bytes(&header[..size]);
+        out.put(header, 8 * bytes);
     }
 }
