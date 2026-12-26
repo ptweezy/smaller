@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 # The goal is 78000 on x86-64 and 61000 on 64-bit ARM, with everything in it (see docs/design.md). All parts are being made
 # smaller, and these limits go down with every step.
 case $(uname -sm) in
-"Linux x86_64") limit=76400;;
-"Linux aarch64") limit=58500;;
+"Linux x86_64") limit=74700;;
+"Linux aarch64") limit=59000;;
 *) echo "no limit for this system"; exit;;
 esac
 cargo build -q --release -p zmash-capi

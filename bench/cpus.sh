@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# cpus.sh [compress|decompress|checksums] - times this library beside the fastest others on this machine, in the tests that the tables
-# of docs/design.md and RESULTS.md are made from, and prints one line per measurement. Takes about three minutes, or with a word, only
+# cpus.sh [compress|decompress|pieces|checksums] - times this library beside the fastest others on this machine, in the tests that the tables
+# of docs/design.md and RESULTS.md are made from, and prints one line per measurement. Takes about four minutes, or with a word, only
 # this part of them.
 # The other libraries and the test data come from "setup.sh ~/bench-data" (or the folder that BENCH_DATA names).
 #   BUILT=1  uses what was built last time.  BUILD_ONLY=1  stops after building.  CPU=N  runs on this one (Linux, default 2)
@@ -45,6 +45,11 @@ if wants decompress; then
 	z=$(find_it zlib) l=$(find_it libdeflate)
 	t d -m d -r 40 -T 20 -S "$z:6"
 	t d -m d -r 40 -T 20 -s 64,256,1024,4096,65536 -B 131072 -S "$z:6,$l:12"
+fi
+if wants pieces; then
+	# gzip files that arrive bit by bit, like everything that a program gets from a network
+	libs=$to/zmash.$X; for l in isal zlib-ng zlib zlib-rs dougallj chromium cloudflare; do add $l; done 2>/dev/null
+	for n in 1024 4096 65536; do t "s$n" -m ds -f gzip -k "$n,65536" -r 40 -T 6 -S "$(find_it zlib):6"; done
 fi
 if wants checksums; then
 	libs=$to/zmash.$X; for l in libdeflate isal zlib-ng zlib crcfast crc32fast dougallj; do add $l; done 2>/dev/null

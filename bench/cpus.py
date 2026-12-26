@@ -42,6 +42,7 @@ LEVELS = range(1, 9)
 # The rows of the picture: (group, name, test, size, level or checksum)
 ROWS = (
     [("Decompression", SIZES[s] if s else "Files of 1 MB", "d", s, None) for s in (0, 65536, 4096, 1024, 256, 64)]
+    + [("Decompression in pieces", f"Pieces of {SIZES[s]}", "s", s, None) for s in (65536, 4096, 1024)]
     + [("Compression, files of 1 MB", f"Level {n}", "c", 0, n) for n in LEVELS]
     + [("Compression, small inputs", f"{SIZES[s]}, level {n}", "c", s, n) for n in (1, 8) for s in (4096, 1024, 256, 64)]
     + [("Checksums", f"{name}, {SIZES[s]}", "k", s, k) for k, name in enumerate(("CRC-32", "Adler-32")) for s in (0, 1024, 64, -1024, -64)]
@@ -67,12 +68,13 @@ def add(name, files):
             r = line.rstrip("\n").split("\t")
             if r[0] == "cpu":
                 cpu = r[1]
-            if len(r) < 13 or r[0] not in ("c", "d", "k"):
+            if len(r) < 13 or r[0][:1] not in ("c", "d", "s", "k"):
                 continue
             # test machine mode format library level maker file size pieces bytes compressed-bytes best median rounds
             if r[12] == "FAILED":
                 sys.exit(f"cpus.py: wrong output: {line}")
-            x = sums[r[0], int(r[8]), r[4], int(r[5])]
+            # In pieces, what counts is their size, which is behind the s. The files are whole.
+            x = sums[r[0][0], int(r[0][1:] or r[8]), r[4], int(r[5])]
             for i, value in enumerate((int(r[10]), int(r[11]), float(r[12]))):
                 x[i] += value
     if not sums:
