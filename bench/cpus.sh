@@ -23,7 +23,11 @@ find_it() { for d in clangn gccn clang gcc; do [ ! -e "$B/libraries/out/$d/$1.$X
 libs=$to/zmash.$X levels=()
 add() { local f; f=$(find_it "$1"); [ -z "$f" ] || { libs=$libs,$f; [ -z "${2:-}" ] || levels+=(-L "$2"); }; }
 # TEST BENCH_ARGS...
-t() { local n=$1; shift; (cd "$B/corpus/s1" && $PIN "$to/bench" -R "$libs" "$@" -- * 2>"$to/err" | sed "s/^/$n	/"); grep -E 'FAILED|skipped' "$to/err" >&2 || true; }
+t() {
+	local n=$1; shift
+	(cd "$B/corpus/s1" && { $PIN "$to/bench" -R "$libs" "$@" -- * 2>"$to/err" || echo "cpus.sh: the benchmark for '$n' ended with exit code $?" >&2; } | sed "s/^/$n	/")
+	grep -E 'FAILED|skipped' "$to/err" >&2 || true
+}
 if [ $what != decompress ]; then
 	libs=$to/zmash.$X; levels=(-L zmash=1,2,3,4,5,6,7,8)
 	add libdeflate-prs libdeflate+PRs=1,2,3,4,5,6,7,8,9,10,11,12; add libdeflate libdeflate=1; add isal isa-l=0,1,2,3

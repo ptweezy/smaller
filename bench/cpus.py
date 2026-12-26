@@ -19,7 +19,7 @@ CPUS = {  # in the order of the columns: name, its design, what it is, SIMD
     "zen4": ("EPYC 9V74", "Zen 4", "server", "AVX-512"),
     "zen3": ("EPYC 7763", "Zen 3", "server", "AVX2"),
     "alderlake": ("Core i5-12400T", "Alder Lake", "desktop", "AVX2"),
-    "granite": ("Xeon 6973P-C", "Granite Rapids", "server", "AVX-512"),
+    "granite": ("Xeon 6975P-C", "Granite Rapids", "server", "AVX-512"),
     "emerald": ("Xeon 8573C", "Emerald Rapids", "server", "AVX-512"),
     "icelake": ("Xeon 8370C", "Ice Lake", "server", "AVX-512"),
     "coffeelake": ("Core i7-8700B", "Coffee Lake", "Mac mini", "AVX2"),
@@ -27,7 +27,11 @@ CPUS = {  # in the order of the columns: name, its design, what it is, SIMD
     "m1": ("Apple M1", "M1", "MacBook Air", "NEON"),
     "v3": ("Neoverse V3", "V3", "server", "NEON"),
     "n2": ("Neoverse N2", "N2", "server", "NEON"),
+    "pi5": ("Cortex-A76", "A76", "Raspberry Pi 5", "NEON"),
+    "pi4": ("Cortex-A72", "A72", "Raspberry Pi 4", "NEON"),
 }
+# One of each kind, for the tables on the design page
+SOME = "zen5", "zen4", "alderlake", "granite", "m4", "n2", "pi5"
 APPLE = "m4", "m1"
 US = "zmash"
 NAMES = {"isa-l": "ISA-L", "libdeflate+PRs": "libdeflate + PRs", "crc32fast+simd-adler32": "crc32fast, simd-adler32", "crc-fast": "crc-fast", "dougallj": "dougallj's zlib"}
@@ -351,6 +355,12 @@ def level_lines(data, theme, which):
     return svg(2 * W, 40 + (len(which) + 1) // 2 * H, "Speed and size of the output of every level, zmash beside all other libraries", theme, body)
 
 
+def both(data):
+    """The CPUs of each kind, for pictures and tables that are narrow enough to read"""
+    arm = [c for c in data if CPUS[c][3] == "NEON"]
+    return [("x86", "x86-64", {c: d for c, d in data.items() if c not in arm}), ("arm", "64-bit ARM", {c: data[c] for c in arm})]
+
+
 def picture(name, words, up=""):
     return f'<picture><source media="(prefers-color-scheme: dark)" srcset="{up}{name}-dark.svg"><img alt="{words}" src="{up}{name}.svg"></picture>'
 
@@ -372,17 +382,20 @@ def main():
         sys.exit(__doc__)
     data = {c: load(c) for c in CPUS if (DATA / f"{c}.tsv").exists()}
     for kind, theme in THEMES.items():
-        (ROOT / f"docs/cpus{kind}.svg").write_text(grid(data, theme))
+        for cpus, _, those in both(data):
+            (ROOT / f"docs/cpus-{cpus}{kind}.svg").write_text(grid(those, theme))
         (ROOT / f"docs/levels{kind}.svg").write_text(level_lines(data, theme, [c for c in ("zen5", "alderlake", "m4", "n2") if c in data]))
     some = {("libslz", 1), ("isa-l", 0), ("isa-l", 1), ("isa-l", 3), ("zlib-ng", 1), ("zlib", 6), ("libdeflate+PRs", 1)} | {("libdeflate+PRs", l) for l in (2, 5, 6, 7, 9, 10, 12)}
     grid_words, lines_words = "How many times as fast zmash is as the best other library, for each task and CPU", "Speed and ratio of every level, with a chart for each CPU"
+    grids = lambda up: "\n\n".join(f"**{name}**\n\n{picture(f'cpus-{cpus}', f'{grid_words}, {name}', up)}" for cpus, name, _ in both(data))
+    few = {c: data[c] for c in SOME if c in data}
     parts = {
-        "cpus": picture("cpus", grid_words), "levels": picture("levels", lines_words), "level table": all_levels(data, some),
-        "decoding table": decoding(data, 0), "machines": machines(data), "small table": small(data),
+        "cpus": grids(""), "levels": picture("levels", lines_words), "level table": all_levels(few, some),
+        "decoding table": decoding(few, 0), "machines": machines(data), "small table": small(data),
     }  # fmt: skip
     fill(ROOT / "docs/design.md", parts)
     parts = {
-        "improve": improve(data), "cpus": picture("cpus", grid_words, "docs/"), "factors": factors(data), "levels": picture("levels", lines_words, "docs/"),
+        "improve": improve(data), "cpus": grids("docs/"), "factors": "\n\n".join(factors(those) for _, _, those in both(data)), "levels": picture("levels", lines_words, "docs/"),
         "level table": all_levels(data), "decoding table": decoding(data, 0), "small decoding table": "\n\n".join(f"{SIZES[s]}:\n\n{decoding(data, s)}" for s in (64, 1024, 4096)), "machines": machines(data),
     }  # fmt: skip
     fill(ROOT / "RESULTS.md", parts)

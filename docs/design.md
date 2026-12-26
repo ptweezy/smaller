@@ -7,7 +7,13 @@ zmash is a DEFLATE, zlib and gzip library. The goal is to beat every existing li
 How many times as fast zmash is as the best other library, on each CPU. "Best other library" is the fastest one whose output is at least as small, and where nothing else is as small, it says "smallest".
 
 <!-- cpus.py cpus -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="cpus-dark.svg"><img alt="How many times as fast zmash is as the best other library, for each task and CPU" src="cpus.svg"></picture>
+**x86-64**
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="cpus-x86-dark.svg"><img alt="How many times as fast zmash is as the best other library, for each task and CPU, x86-64" src="cpus-x86.svg"></picture>
+
+**64-bit ARM**
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="cpus-arm-dark.svg"><img alt="How many times as fast zmash is as the best other library, for each task and CPU, 64-bit ARM" src="cpus-arm.svg"></picture>
 <!-- end -->
 
 [The results](../RESULTS.md) have the same numbers as a table, and a list of [what to improve next](../RESULTS.md#what-to-improve-next). "libdeflate + PRs" is libdeflate with all open pull requests that make it faster, which no release has: [#478](https://github.com/ebiggers/libdeflate/pull/478), [#486](https://github.com/ebiggers/libdeflate/pull/486), [#488](https://github.com/ebiggers/libdeflate/pull/488), [#501](https://github.com/ebiggers/libdeflate/pull/501) and [#504](https://github.com/ebiggers/libdeflate/pull/504).
@@ -32,30 +38,30 @@ Higher is faster, and further to the right is smaller output. The scale for the 
 <!-- end -->
 
 <!-- cpus.py level table -->
-| MB/s | Ratio | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
-|---|---:|---:|---:|---:|---:|
-| libslz, level 1 | 1.892 | 894 | 707 | 900 | 663 |
-| ISA-L, level 0 | 2.153 | 884 | 643 | 526 | 375 |
-| zlib-ng, level 1 | 2.429 | 401 | 290 | 386 | 294 |
-| ISA-L, level 1 | 2.450 | 879 | 665 | 378 | 288 |
-| libdeflate + PRs, level 1 | 2.490 | 906 | 688 | 825 | 610 |
-| **zmash, level 1** | 2.509 | **1,173** | **829** | **1,165** | **825** |
-| ISA-L, level 3 | 2.537 | 535 | 323 | 235 | 167 |
-| **zmash, level 2** | 2.625 | **1,028** | **729** | **994** | **707** |
-| libdeflate + PRs, level 2 | 2.677 | 257 | 186 | 251 | 195 |
-| **zmash, level 3** | 2.690 | **825** | **572** | **803** | **569** |
-| zlib, level 6 | 2.780 | 44 | 33 | 46 | 34 |
-| libdeflate + PRs, level 5 | 2.782 | 195 | 137 | 188 | 143 |
-| libdeflate + PRs, level 6 | 2.813 | 172 | 120 | 164 | 126 |
-| libdeflate + PRs, level 7 | 2.827 | 140 | 101 | 130 | 101 |
-| **zmash, level 4** | 2.831 | **465** | **309** | **402** | **292** |
-| **zmash, level 5** | 2.843 | **371** | **254** | **328** | **240** |
-| libdeflate + PRs, level 9 | 2.844 | 86 | 60 | 75 | 57 |
-| **zmash, level 6** | 2.862 | **364** | **242** | **302** | **222** |
-| **zmash, level 7** | 2.870 | **301** | **200** | **242** | **178** |
-| **zmash, level 8** | 2.883 | **233** | **148** | **183** | **135** |
-| libdeflate + PRs, level 10 | 2.928 | 31 | 20 | 32 | 23 |
-| libdeflate + PRs, level 12 | 2.934 | 19 | 12 | 19 | 13 |
+| MB/s | Ratio | Ryzen 7 9800X3D | EPYC 9V74 | Core i5-12400T | Xeon 6975P-C | Apple M4 | Neoverse N2 | Cortex-A76 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| libslz, level 1 | 1.892 | 894 | 608 | 707 | 638 | 900 | 642 | 365 |
+| ISA-L, level 0 | 2.153 | 884 | 566 | 643 | 600 | 526 | 419 | 231 |
+| zlib-ng, level 1 | 2.429 | 401 | 277 | 290 | 270 | 386 | 293 | 175 |
+| ISA-L, level 1 | 2.450 | 879 | 573 | 665 | 649 | 378 | 243 | 132 |
+| libdeflate + PRs, level 1 | 2.490 | 906 | 585 | 688 | 644 | 825 | 551 | 297 |
+| **zmash, level 1** | 2.509 | **1,173** | **702** | **829** | **774** | **1,165** | **553** | **307** |
+| ISA-L, level 3 | 2.537 | 535 | 308 | 323 | 472 | 235 | 146 | 78 |
+| **zmash, level 2** | 2.625 | **1,028** | **615** | **729** | **676** | **994** | **482** | **267** |
+| libdeflate + PRs, level 2 | 2.677 | 257 | 172 | 186 | 179 | 251 | 169 | 99 |
+| **zmash, level 3** | 2.690 | **825** | **486** | **572** | **534** | **803** | **381** | **213** |
+| zlib, level 6 | 2.780 | 44 | 28 | 33 | 30 | 46 | 34 | 20 |
+| libdeflate + PRs, level 5 | 2.782 | 195 | 127 | 137 | 132 | 188 | 124 | 72 |
+| libdeflate + PRs, level 6 | 2.813 | 172 | 111 | 120 | 115 | 164 | 110 | 64 |
+| libdeflate + PRs, level 7 | 2.827 | 140 | 90 | 101 | 96 | 130 | 91 | 53 |
+| **zmash, level 4** | 2.831 | **465** | **281** | **309** | **305** | **402** | **180** | **104** |
+| **zmash, level 5** | 2.843 | **371** | **222** | **254** | **246** | **328** | **137** | **79** |
+| libdeflate + PRs, level 9 | 2.844 | 86 | 54 | 60 | 57 | 75 | 54 | 31 |
+| **zmash, level 6** | 2.862 | **364** | **217** | **242** | **233** | **302** | **131** | **76** |
+| **zmash, level 7** | 2.870 | **301** | **178** | **200** | **191** | **242** | **103** | **60** |
+| **zmash, level 8** | 2.883 | **233** | **135** | **148** | **142** | **183** | **74** | **45** |
+| libdeflate + PRs, level 10 | 2.928 | 31 | 20 | 20 | 19 | 32 | 20 | 10 |
+| libdeflate + PRs, level 12 | 2.934 | 19 | 12 | 12 | 12 | 19 | 11 | 6 |
 <!-- end -->
 
 The ratios are those on the first CPU that has the level. On ARM, those of ISA-L and of levels 1 to 3 of zmash differ by up to 1.5%, because they have other code there. Smaller output than all of these, at less than 1 MB/s: Zopfli with 15 iterations has a ratio of 2.940, ECT -9 one of 2.943, and ECT with its strongest settings (-30250) one of 2.946, at 0.03 MB/s.
@@ -63,14 +69,14 @@ The ratios are those on the first CPU that has the level. On ARM, those of ISA-L
 ### Decoding zlib -6 streams of the same files
 
 <!-- cpus.py decoding table -->
-| MB/s | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
-|---|---:|---:|---:|---:|
-| **zmash** | **2,693** | **1,852** | **3,206** | **2,160** |
-| libdeflate + PRs | 1,665 | 1,131 | 2,144 | 1,468 |
-| libdeflate | 1,410 | 1,142 | 1,480 | 1,140 |
-| zlib-ng | 1,227 | 957 | 1,298 | 965 |
-| ISA-L | 1,318 | 985 | 426 | 320 |
-| zlib | 597 | 449 | 577 | 434 |
+| MB/s | Ryzen 7 9800X3D | EPYC 9V74 | Core i5-12400T | Xeon 6975P-C | Apple M4 | Neoverse N2 | Cortex-A76 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **zmash** | **2,693** | **1,549** | **1,852** | **1,906** | **3,206** | **1,280** | **702** |
+| libdeflate + PRs | 1,665 | 1,100 | 1,131 | 1,193 | 2,144 | 1,125 | 717 |
+| libdeflate | 1,410 | 968 | 1,142 | 1,060 | 1,480 | 1,130 | 717 |
+| zlib-ng | 1,227 | 892 | 957 | 899 | 1,298 | 964 | 584 |
+| ISA-L | 1,318 | 948 | 985 | 920 | 426 | 463 | 272 |
+| zlib | 597 | 438 | 449 | 425 | 577 | 471 | 283 |
 <!-- end -->
 
 ## How the numbers are made
@@ -79,14 +85,23 @@ The ratios are those on the first CPU that has the level. On ARM, those of ISA-L
 | CPU | Design | Kind | SIMD |
 |---|---|---|---|
 | Ryzen 7 9800X3D | Zen 5 | desktop | AVX-512 |
+| EPYC 9V45 | Zen 5 | server | AVX-512 |
+| EPYC 9V74 | Zen 4 | server | AVX-512 |
+| EPYC 7763 | Zen 3 | server | AVX2 |
 | Core i5-12400T | Alder Lake | desktop | AVX2 |
+| Xeon 6975P-C | Granite Rapids | server | AVX-512 |
+| Core i7-8700B | Coffee Lake | Mac mini | AVX2 |
 | Apple M4 | M4 | Mac mini | NEON |
 | Apple M1 | M1 | MacBook Air | NEON |
+| Neoverse V3 | V3 | server | NEON |
+| Neoverse N2 | N2 | server | NEON |
+| Cortex-A76 | A76 | Raspberry Pi 5 | NEON |
+| Cortex-A72 | A72 | Raspberry Pi 4 | NEON |
 <!-- end -->
 
-These are machines of our own, where no other measurement, build or test runs at the same time. Servers are going to follow, on GitHub's machines: AMD EPYC, Intel Xeon and ARM Neoverse.
+The servers and the i7-8700B are GitHub's machines. Others may use them at the same time, so their numbers can vary by a few percent. The rest are machines of our own, where no other measurement, build or test runs meanwhile.
 
-**Other libraries** are built from the newest commit of each ([bench/setup.sh](../bench/setup.sh) lists them), for the CPU at hand (`-march=native`), with gcc or clang, whichever makes them faster: libdeflate, ISA-L, zlib-ng, zlib-rs, zlib, Cloudflare zlib, Chromium zlib, miniz_oxide, libslz, Intel QPL (software path), 7-Zip, Zopfli and ECT. A first comparison that picks the fastest ones also has miniz, zultra, klauspost/compress, Wuffs, zune-inflate, fdeflate, dougallj's zlib, AOCL-Compression, Apple's zlib and libcompression, crc32fast, simd-adler32 and crc-fast.
+**Other libraries** are built from the newest commit of each ([bench/setup.sh](../bench/setup.sh) lists them), for the CPU at hand (`-march=native`, or `-mcpu=native` on ARM), with gcc or clang, whichever makes them faster: libdeflate, ISA-L, zlib-ng, zlib-rs, zlib, Cloudflare zlib, Chromium zlib, miniz_oxide, libslz, Intel QPL (software path), 7-Zip, Zopfli and ECT. A first comparison that picks the fastest ones also has miniz, zultra, klauspost/compress, Wuffs, zune-inflate, fdeflate, dougallj's zlib, AOCL-Compression, Apple's zlib and libcompression, crc32fast, simd-adler32 and crc-fast.
 
 **Data** are the Silesia files, 20 other kinds (JSON, CSV, logs, HTML, DNA, base64, executables, already compressed data and so on), and pieces of 64 bytes to 64 KB. "Whole files" on this page means 1 MiB from the middle of each of the 12 Silesia files. Speeds are total bytes divided by total time, so slow files count most.
 
