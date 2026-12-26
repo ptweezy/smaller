@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""cpus.py - makes the tables and pictures that compare CPUs, from the numbers of cpus.sh.
+
+  cpus.py add NAME RAW...   adds up what cpus.sh printed on a machine, and keeps it in bench/cpus/NAME.tsv. NAME is one of CPUS below
+  cpus.py add files RAW...  keeps what "cpus.sh files" printed, the size of the output for each file, in bench/smallest.tsv
+  cpus.py                   writes RESULTS.md, the marked parts of docs/design.md, and the pictures docs/cpus*.svg and docs/levels*.svg
+
+For a new version: run cpus.sh on every machine, add its numbers, run this again. "What to improve next" then has a new order.
+"""
+import math, re, sys
+from collections import defaultdict
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "bench/cpus"
+CPUS = {  # in the order of the columns: name, its design, what it is, SIMD
+    "zen5": ("Ryzen 7 9800X3D", "Zen 5", "desktop", "AVX-512"),
+    "zen5-server": ("EPYC 9V45", "Zen 5", "server", "AVX-512"),
+    "zen4": ("EPYC 9V74", "Zen 4", "server", "AVX-512"),
+    "zen3": ("EPYC 7763", "Zen 3", "server", "AVX2"),
+    "alderlake": ("Core i5-12400T", "Alder Lake", "desktop", "AVX2"),
+    "granite": ("Xeon 6975P-C", "Granite Rapids", "server", "AVX-512"),
+    "emerald": ("Xeon 8573C", "Emerald Rapids", "server", "AVX-512"),
+    "icelake": ("Xeon 8370C", "Ice Lake", "server", "AVX-512"),
+    "coffeelake": ("Core i7-8700B", "Coffee Lake", "Mac mini", "AVX2"),
+    "m4": ("Apple M4", "M4", "Mac mini", "NEON"),
+    "m1": ("Apple M1", "M1", "MacBook Air", "NEON"),
+    "v3": ("Neoverse V3", "V3", "server", "NEON"),
+    "n2": ("Neoverse N2", "N2", "server", "NEON"),
+    "pi5": ("Cortex-A76", "A76", "Raspberry Pi 5", "NEON"),
+    "pi4": ("Cortex-A72", "A72", "Raspberry Pi 4", "NEON"),
+}
+# One of each kind, for the tables on the design page
+SOME = "zen5", "zen4", "alderlake", "granite", "m4", "n2", "pi5"
+APPLE = "m4", "m1"
+US = "zmash"
+NAMES = {"ect": "ECT", "zopfli": "Zopfli", "zultra": "Zultra", "7zip": "7-Zip", "isa-l": "ISA-L", "libdeflate+PRs": "libdeflate + PRs", "crc32fast+simd-adler32": "crc32fast, simd-adler32", "crc-fast": "crc-fast", "dougallj": "dougallj's zlib"}
+WIN, SAME = 1.03, 1.001  # less than 3% can come from where the code lies in memory; 0.1% more output still counts as the same size
+SIZES = {64: "64 bytes", 256: "256 bytes", 1024: "1 KB", 4096: "4 KB", 65536: "64 KB", 0: "1 MB", -64: "1 to 64 bytes", -1024: "1 to 1024 bytes"}
+LEVELS = range(1, 11)
+
+# The rows of the picture: (group, name, test, size, level or checksum)
+ROWS = (
+    [("Decompression", SIZES[s] if s else "Files of 1 MB", "d", s, None) for s in (0, 65536, 4096, 1024, 256, 64)]
+    + [("Decompression in pieces", f"Pieces of {SIZES[s]}", "s", s, None) for s in (65536, 4096, 1024)]
+    + [("Compression, files of 1 MB", f"Level {n}", "c", 0, n) for n in LEVELS]
+    + [("Compression, small inputs", f"{SIZES[s]}, level {n}", "c", s, n) for n in (1, 8, 9, 10) for s in (4096, 1024, 256, 64)]
+    + [("Checksums", f"{name}, {SIZES[s]}", "k", s, k) for k, name in enumerate(("CRC-32", "Adler-32")) for s in (0, 1024, 64, -1024, -64)]
+)
+
+
+def known(data):
+    """The rows that one of these CPUs has a number for"""
+    return [row for row in ROWS if any(beside(numbers, *row[2:]) for numbers in data.values())]
+
+
+def goal(cpu, test, size, level):
+    """How many times as fast as the best other library this should be"""
+    if test == "d":
+        return (1.9 if cpu.startswith("zen5") else 1.5 if cpu in APPLE else 1.7) if size in (0, 65536) else 1.5
+    if test == "k":  # Real messages have different sizes, so a CPU can't guess when one ends. That's where most time can be saved.
+        return {-64: 2, -1024: 1.2}.get(size, 1.5 if (size, level) == (0, 0) and cpu.startswith("zen5") else WIN)
+    if size == 64:
+        return 5 if CPUS[cpu][3] == "AVX-512" else 3 if CPUS[cpu][3] == "NEON" else 2.7
+    return 1.5
+
+
+def add(name, files):
+    """Adds up the lines of cpus.sh. The ones for single files of the test data aren't kept. What wasn't measured stays as it is, so the
+    slowest of the other libraries don't have to be timed again for each version of this one"""
+    sums, cpu = defaultdict(lambda: [0, 0, 0]), ""
+    for file in files:
+        for line in open(file, errors="replace"):
+            r = line.rstrip("\n").split("\t")
+            if r[0] == "cpu":
+                cpu = r[1]
+            if len(r) < 13 or r[0][:1] not in ("c", "d", "s", "k"):
+                continue
+            # test machine mode format library level maker file size pieces bytes compressed-bytes best median rounds
+            if r[12] == "FAILED":
+                sys.exit(f"cpus.py: wrong output: {line}")
+            # In pieces, what counts is their size, which is behind the s. The files are whole.
+            x = sums[r[0][0], int(r[0][1:] or r[8]), r[4], int(r[5])]
+            for i, value in enumerate((int(r[10]), int(r[11]), float(r[12]))):
+                x[i] += value
+    if not sums:
+        sys.exit("cpus.py: no numbers in " + " ".join(files))
+    if (DATA / f"{name}.tsv").exists():
+        first, _, *old = (DATA / f"{name}.tsv").read_text().splitlines()
+        for test, size, lib, level, *values in (line.split("\t") for line in old):
+            key = test, int(size), lib, int(level)
+            if key not in sums:
+                if first != f"# {cpu}":
+                    sys.exit(f"cpus.py: {name} is {first[2:]}, not {cpu}")
+                sums[key] = list(map(int, values))
+    lines = [f"# {cpu}", "test\tsize\tlibrary\tlevel\tbytes\tcompressed\tns"]
+    lines += ["\t".join(map(str, (*key, a, b, round(c)))) for key, (a, b, c) in sorted(sums.items())]
+    (DATA / f"{name}.tsv").write_text("\n".join(lines) + "\n")
+
+
+def add_files(files):
+    """Keeps the size of the output of each file. What wasn't measured stays as it is, except for other levels of this library"""
+    sizes, kept = {}, ROOT / "bench/smallest.tsv"
+    for raw in files:
+        for line in open(raw, errors="replace"):
+            r = line.rstrip("\n").split("\t")
+            if len(r) >= 13 and r[0][:1] == "f":
+                if r[12] == "FAILED":
+                    sys.exit(f"cpus.py: wrong output: {line}")
+                sizes[f"{r[0][1:]}/{r[7]}", int(r[10]), r[4], int(r[5])] = int(r[11])
+    own = any(lib == US for _, _, lib, _ in sizes)
+    if kept.exists():
+        for file, size, lib, level, packed in (line.split("\t") for line in kept.read_text().splitlines()[1:]):
+            if lib != US or not own:
+                sizes.setdefault((file, int(size), lib, int(level)), int(packed))
+    lines = ["file\tbytes\tlibrary\tlevel\tcompressed"] + ["\t".join(map(str, (*key, sizes[key]))) for key in sorted(sizes, key=lambda key: (key[0][:3] != "s1/", key))]
+    kept.write_text("\n".join(lines) + "\n")
+
+
+def load(name):
+    """{(test, size): {(library, level): (MB/s, ratio)}}. For checksums, the level says which one it is, and ratio is 1"""
+    out = defaultdict(dict)
+    for line in (DATA / f"{name}.tsv").read_text().splitlines()[2:]:
+        test, size, lib, level, a, b, ns = line.split("\t")
+        out[test, int(size)][lib, int(level)] = 1000 * int(a) / int(ns), int(a) / int(b) if test == "c" else 1
+    return out
+
+
+def called(lib, level=None):
+    return NAMES.get(lib, lib) + (f" -{level}" if level is not None else "")
+
+
+def beside(numbers, test, size, level):
+    """How many times as fast as the best other library, and which one that is. For compression: the fastest level of all whose
+    output is as small. (inf, None) if there is none"""
+    them = numbers[test, size]
+    own = next((v for (lib, l), v in them.items() if lib == US and level in (None, l)), None)
+    if not own:
+        return None
+    others = [(v[0], lib, l) for (lib, l), v in them.items() if lib != US and (l == level if test == "k" else v[1] * SAME >= own[1])]
+    if not others:
+        return math.inf, None
+    best = max(others)
+    return own[0] / best[0], called(best[1], best[2] if test == "c" else None)
+
+
+def frontier(them, of):
+    """The levels that no other level of these libraries beats on both speed and size, from the fastest"""
+    levels = sorted(((*v, lib, l) for (lib, l), v in them.items() if of(lib)), reverse=True)
+    out, best = [], 0
+    for speed, ratio, lib, l in levels:
+        if ratio > best:
+            out.append((speed, ratio, lib, l))
+            best = ratio
+    return out
+
+
+def mbs(x):
+    return f"{x:,.0f}" if x >= 9.95 else f"{x:.1f}" if x >= 0.95 else f"{x:.2f}"
+
+
+def times(x):
+    return "smallest" if x == math.inf else f"{x:.1f}×" if x >= 9.95 else f"{x:.2f}×" if x >= 0.1 else f"{x:.2g}×"
+
+
+# ---- what to improve next
+
+
+def gaps(data):
+    """Everything on any CPU that is below its goal: {what: [(factor, goal, cpu, beside whom)]}"""
+    out = defaultdict(list)
+    for cpu, numbers in data.items():
+        for group, name, test, size, level in ROWS:
+            x = beside(numbers, test, size, level)
+            if x:
+                aim = goal(cpu, test, size, level)
+                what = f"{group.split(',')[0]}, {name[0].lower() + name[1:] if name[0] in 'FL' else name}"
+                out[what + (", files of 1 MB" if test == "c" and size == 0 else "")].append((x[0], aim, cpu, x[1]))
+        # The other way round: the best levels of the others that are faster than everything of ours that is as small
+        for size in (0, 4096, 1024, 256, 64):
+            them = numbers["c", size]
+            behind = []
+            for speed, ratio, lib, l in frontier(them, lambda lib: lib != US):
+                own = [v[0] for (who, _), v in them.items() if who == US and v[1] * SAME >= ratio]
+                if ratio > 1.01 and own and max(own) < speed / WIN:
+                    behind.append((max(own) / speed, WIN, cpu, f"{called(lib, l)}, ratio {ratio:.2f}"))
+            if behind:
+                out[f"Compression, {'files of 1 MB' if size == 0 else SIZES[size]}: others are faster, with larger output"].append(min(behind))
+    return out
+
+
+def improve(data):
+    rows = []
+    for what, them in gaps(data).items():
+        # The worst CPU comes first: a loss before a tie before a win, and then what is furthest from the goal
+        below = sorted(((f >= 1 / WIN) + (f > WIN) + f / aim / 100, f, aim, cpu, who) for f, aim, cpu, who in them if f < aim)
+        if below:
+            rows.append((below[0], what, below, len(them)))
+    rows.sort(key=lambda r: r[0][0])
+    kinds = {"Losses: another library is faster": [], "Ties: within 3% of the best other library": [], "Wins that are below the goal": []}
+    for first, what, below, count in rows:
+        f = first[1]
+        kind = list(kinds)[0 if f < 1 / WIN else 1 if f <= WIN else 2]
+        kinds[kind].append((what, first, below, count))
+    out, k = [], 0
+    for title, them in kinds.items():
+        if not them:
+            continue
+        table = ["| | What | Where it is worst | Now | Goal | Best other library there | Below the goal on |", "|---:|---|---|---:|---:|---|---|"]
+        for what, (_, f, aim, cpu, who), below, count in them:
+            k += 1
+            others = ", ".join(CPUS[c][0] for _, _, _, c, _ in below[1:])
+            if len(below) == len(data):
+                others = "every CPU"
+            elif len(below) == 1:
+                others = "only there"
+            elif len(below) > 4:
+                others = f"{len(below)} of {len(data)} CPUs"
+            table.append(f"| {k} | {what} | {CPUS[cpu][0]} | **{times(f)}** | {'a win' if aim == WIN else f'{aim:g}×'} | {who or '-'} | {others} |")
+        text = "\n".join(table)
+        out.append(f"### {title}\n\n{text}" if "Wins" not in title else f"### {title}\n\n<details><summary>{len(them)} of them</summary>\n\n{text}\n\n</details>")
+    return "\n\n".join(out)
+
+
+# ---- tables
+
+
+def table(head, rows, left=1):
+    return "\n".join(["| " + " | ".join(head) + " |", "|" + "|".join(["---"] * left + ["---:"] * (len(head) - left)) + "|"] + ["| " + " | ".join(r) + " |" for r in rows])
+
+
+def factors(data):
+    rows, last = [], None
+    for group, name, test, size, level in known(data):
+        if group != last:
+            rows.append([f"**{group}**"] + [""] * len(data))
+            last = group
+        cells = [beside(d, test, size, level) for d in data.values()]
+        rows.append([name] + ["-" if not x else f"**{times(x[0])}**" if x[0] < 1 / WIN else times(x[0]) for x in cells])
+    return table(["Times as fast as the best other library"] + [CPUS[c][0] for c in data], rows)
+
+
+def all_levels(data, only=None):
+    """MB/s of every level of every library, sorted by the size of the output"""
+    ratios = {}
+    for d in data.values():  # those of the first CPU that has this level
+        for key, (_, ratio) in d["c", 0].items():
+            ratios.setdefault(key, ratio)
+    rows = []
+    for key, ratio in sorted(ratios.items(), key=lambda x: x[1]):
+        if only and key not in only and key[0] != US:
+            continue
+        name = f"{called(key[0])}, level {key[1]}"
+        cells = [mbs(d["c", 0][key][0]) if key in d["c", 0] else "-" for d in data.values()]
+        bold = "**" if key[0] == US else ""
+        rows.append([f"{bold}{name}{bold}", f"{ratio:.3f}"] + [c if c == "-" else f"{bold}{c}{bold}" for c in cells])
+    return table(["MB/s", "Ratio"] + [CPUS[c][0] for c in data], rows)
+
+
+def small(data):
+    """Ratio and MB/s of a few levels for small inputs, on one CPU of each kind"""
+    cpus, sizes, rows = [c for c in ("zen5", "alderlake", "m4") if c in data], (64, 256, 1024, 4096), []
+    for lib, level in [(US, 1), (US, 3), (US, 8), (US, 9), (US, 10), ("libslz", 1), ("libdeflate+PRs", 1), ("libdeflate+PRs", 6), ("libdeflate+PRs", 12), ("zopfli", 15), ("ect", 9)]:
+        numbers = [[data[c]["c", size].get((lib, level)) for c in cpus] for size in sizes]
+        if not any(x for them in numbers for x in them):
+            continue
+        cells = [f"{x[0][1]:.2f}: " + ", ".join(mbs(speed) for speed, _ in x) if all(x) else "-" for x in numbers]
+        rows.append([f"**{called(lib)}, level {level}**" if lib == US else f"{called(lib)}, level {level}"] + cells)
+    return table(["Ratio: MB/s on " + ", ".join(CPUS[c][0] for c in cpus)] + [SIZES[s] for s in sizes], rows, 5)
+
+
+def smallest():
+    """The size of the output for each file, beside the smallest one of all other libraries"""
+    by, sizes = defaultdict(dict), {}
+    for file, size, lib, level, packed in (line.split("\t") for line in (ROOT / "bench/smallest.tsv").read_text().splitlines()[1:]):
+        by[file][lib, int(level)], sizes[file] = int(packed), int(size)
+    top = max(level for them in by.values() for lib, level in them if lib == US)
+    rows, more = [], []
+    for file, them in by.items():
+        own = them[US, top]
+        best, who = min((v, called(*key)) for key, v in them.items() if key[0] != US)
+        more.append((own / best - 1, file.split("/")[1]))
+        rows.append([file.split("/")[1], f"{sizes[file] / own:.3f}", f"{own:,}", f"{best:,}", who, f"**{more[-1][0]:+.2%}**" if own > best else f"{more[-1][0]:+.2%}"])
+    larger = sorted(x for x in more if x[0] > 0)
+    # Each setting of the others that has all files, beside our highest level: how much larger or smaller its output is in total
+    totals = lambda key: sum(them[key] for them in by.values()) if all(key in them for them in by.values()) else None
+    own = totals((US, top))
+    others = sorted((total / own - 1, called(*key)) for key in {k for them in by.values() for k in them if k[0] != US} if (total := totals(key)))
+    mean = math.exp(sum(math.log(1 + x) for x, _ in more) / len(more)) - 1
+    words = f"With {len(rows) - len(larger)} of {len(rows)} files, no other library's output is smaller. On average, the output is {abs(mean):.2%} {'smaller' if mean < 0 else 'larger'} than the best of all others for each file"
+    words += f", and at most {larger[-1][0]:.2%} larger ({larger[-1][1]})." if larger else "."
+    smaller, rest = [x for x in others if x[0] < 0], [x for x in others if x[0] >= 0]
+    words += " In total over all files, " + (f"level {top}'s output is larger than that of {', '.join(f'{name} (by {-x:.2%})' for x, name in smaller)}, and smaller than that of all other settings" if smaller else f"level {top}'s output is smaller than that of every other setting")
+    words += f", by {rest[0][0]:.2%} ({rest[0][1]}) to {rest[-1][0]:.2%} ({rest[-1][1]})." if rest else "."
+    return words + "\n\n" + table(["File", "Ratio", f"zmash, level {top}", "Smallest other output", "Made by", "Difference"], rows)
+
+
+def decoding(data, size):
+    libs = {lib for d in data.values() for lib, _ in d["d", size]}
+    mean = lambda lib: -sum(math.log(d["d", size][k][0]) for d in data.values() for k in d["d", size] if k[0] == lib)
+    speed = lambda d, lib: next((v[0] for (who, _), v in d["d", size].items() if who == lib), None)
+    rows = []
+    for lib in sorted(libs, key=lambda lib: (lib != US, mean(lib))):
+        bold = "**" if lib == US else ""
+        rows.append([f"{bold}{called(lib)}{bold}"] + [f"{bold}{s:,.0f}{bold}" if (s := speed(d, lib)) else "-" for d in data.values()])
+    return table(["MB/s"] + [CPUS[c][0] for c in data], rows)
+
+
+def machines(data):
+    return table(["CPU", "Design", "Kind", "SIMD"], [list(CPUS[c]) for c in data], 4)
+
+
+# ---- pictures. Each one comes for a light and a dark page
+
+THEMES = {
+    "": dict(back="#ffffff", ink="#191919", soft="#5f5f5f", grid="#e4e4e4", us="#257de0", other="#8a8a8a", second="#f47230",
+             win=("#dcebfc", "#b6d5f8", "#84b9f3", "#2370cd"), tie="#ececec", loss="#f6b3ae", deep="#ffffff"),
+    "-dark": dict(back="#0d1117", ink="#efefef", soft="#a8a8a8", grid="#2b3038", us="#4d9ff0", other="#8a8a8a", second="#e76624",
+                  win=("#12304f", "#17467a", "#1b64be", "#9dc8f7"), tie="#30343b", loss="#a33a3a", deep="#0d1117"),
+}  # fmt: skip
+FONT = "system-ui, -apple-system, 'Segoe UI', sans-serif"
+
+
+def svg(width, height, title, theme, body):
+    style = f"text {{ font: 14px {FONT}; fill: {theme['ink']} }} .soft {{ fill: {theme['soft']}; font-size: 12.5px }} .bold {{ font-weight: 600 }}"
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img"><title>{escape(title)}</title>'
+        f'<style>{style}</style><rect width="{width}" height="{height}" fill="{theme["back"]}"/>{"".join(body)}</svg>\n'
+    )
+
+
+def text(x, y, words, anchor="start", kind="", more=""):
+    return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}"' + (f' class="{kind}"' if kind else "") + f"{more}>{escape(words)}</text>"
+
+
+def cell_color(f, theme):
+    if f < 1 / WIN:
+        return theme["loss"], theme["ink"]
+    if f <= WIN:
+        return theme["tie"], theme["ink"]
+    k = 0 if f < 1.5 else 1 if f < 2.5 else 2 if f < 5 else 3
+    return theme["win"][k], theme["deep"] if k == 3 else theme["ink"]
+
+
+def grid(data, theme):
+    names, wide, high = 190, 96, 27
+    width, y = max(names + wide * len(data) + 12, 790), 100
+    body, x = [], names
+    kinds = [("slower", 0.5), ("tie", 1), ("up to 1.5×", 1.2), ("1.5 to 2.5×", 2), ("2.5 to 5×", 3), ("5× and more", 9)]
+    for words, f in kinds:
+        body += [f'<rect x="{x}" y="12" width="16" height="16" rx="3" fill="{cell_color(f, theme)[0]}"/>', text(x + 22, 25, words, kind="soft")]
+        x += 38 + 7 * len(words)
+    for i, c in enumerate(data):
+        name, design, kind, _ = CPUS[c]
+        at = names + wide * (i + 0.5)
+        first, last = name.split(" ", 1) if " " in name else (name, "")
+        if last.startswith("7 "):  # Ryzen 7
+            first, last = first + " 7", last[2:]
+        body += [text(at, 56, first, "middle", "bold"), text(at, 73, last, "middle", "bold"), text(at, 90, design if design not in name else kind, "middle", "soft")]
+    last = None
+    for group, name, test, size, level in known(data):
+        if group != last:
+            y += 30
+            body.append(text(12, y - 8, group, kind="bold"))
+            last = group
+        body.append(text(names - 12, y + 18, name, "end"))
+        for i, d in enumerate(data.values()):
+            x = beside(d, test, size, level)
+            at = names + wide * i
+            if x:
+                fill, ink = cell_color(x[0], theme)
+                body.append(f'<rect x="{at + 1}" y="{y + 1}" width="{wide - 2}" height="{high - 2}" rx="3" fill="{fill}"/>')
+                body.append(text(at + wide / 2, y + 18, times(x[0]), "middle", "bold" if x[0] < 1 / WIN else "", f' style="fill: {ink}"'))
+        y += high
+    return svg(width, y + 14, "How many times as fast zmash is as the best other library, for each task and CPU", theme, body)
+
+
+def level_lines(data, theme, which):
+    """Speed and size of the output: one chart for each CPU, the levels of zmash beside those of the others"""
+    W, H, left, right, top, bottom = 540, 440, 62, 22, 46, 50
+    body = []
+    places = [v for c in which for v in data[c]["c", 0].values() if v[1] > 2.3]
+    r0, r1 = 2.4, 2.96
+    s0, s1 = 0.2, max(2000, max(v[0] for v in places))
+    px = lambda r: left + (r - r0) / (r1 - r0) * (W - left - right)
+    py = lambda s: H - bottom - math.log(s / s0) / math.log(s1 / s0) * (H - top - bottom)
+    for i, c in enumerate(which):
+        them, g = data[c]["c", 0], []
+        g.append(text(left, 24, f"{CPUS[c][0]} ({CPUS[c][1]})" if CPUS[c][1] not in CPUS[c][0] else CPUS[c][0], kind="bold"))
+        for s in (1, 10, 100, 1000):
+            g += [f'<path d="M{left} {py(s):.1f}H{W - right}" stroke="{theme["grid"]}"/>', text(left - 8, py(s) + 4, f"{s:,}", "end", "soft")]
+        for r in (2.4, 2.5, 2.6, 2.7, 2.8, 2.9):
+            g.append(text(px(r), H - bottom + 19, f"{r:.1f}", "middle", "soft"))
+        g.append(text((left + W - right) / 2, H - 10, "Ratio: smaller output →", "middle", "soft"))
+        g.append(text(0, 0, "MB/s: faster →", "middle", "soft", f' transform="translate(14 {(top + H - bottom) / 2}) rotate(-90)"'))
+        by = defaultdict(list)
+        for (lib, l), (speed, ratio) in them.items():
+            if ratio >= r0:
+                by[lib].append((ratio, speed, l))
+        # The other libraries together: all of their levels, and a line through the best ones
+        best = [(r, s) for s, r, _, _ in frontier(them, lambda lib: lib != US) if r >= r0]
+        g.append(f'<polyline fill="none" stroke="{theme["second"]}" stroke-width="2" points="{" ".join(f"{px(r):.1f},{py(s):.1f}" for r, s in best)}"/>')
+        on = set(best)
+        for lib, points in by.items():
+            for r, s, l in points:
+                if lib != US:
+                    g.append(f'<circle cx="{px(r):.1f}" cy="{py(s):.1f}" r="4" fill="{theme["second"] if (r, s) in on else theme["other"]}" stroke="{theme["back"]}" stroke-width="1.5"><title>{escape(called(lib, l))}: {r:.3f}, {mbs(s)} MB/s</title></circle>')
+        for key, lines, dx, dy in (
+            (("libdeflate+PRs", 1), ("libdeflate + PRs,", "level 1"), -4, 20), (("libdeflate+PRs", 12), ("level 12",), -10, 5),
+            (("ect", 9), ("ECT",), -10, 5), (("zopfli", 15), ("Zopfli",), -10, 5),
+        ):  # fmt: skip
+            if key in them:
+                g += [text(px(them[key][1]) + dx, py(them[key][0]) + dy + 14 * n, words, "end", "soft") for n, words in enumerate(lines)]
+        own = sorted(by[US])
+        g.append(f'<polyline fill="none" stroke="{theme["us"]}" stroke-width="3" points="{" ".join(f"{px(r):.1f},{py(s):.1f}" for r, s, _ in own)}"/>')
+        for r, s, l in own:
+            g.append(f'<circle cx="{px(r):.1f}" cy="{py(s):.1f}" r="5" fill="{theme["us"]}" stroke="{theme["back"]}" stroke-width="1.5"><title>zmash -{l}: {r:.3f}, {mbs(s)} MB/s</title></circle>')
+            if l in (1, 2, 3, 4, 8, 9, 10):
+                g.append(text(px(r) + 7 + l // 8, py(s) - 9, str(l), kind="bold"))
+        body.append(f'<g transform="translate({i % 2 * W} {40 + i // 2 * H})">{"".join(g)}</g>')
+    x, top = left, max(l for c in which for lib, l in data[c]["c", 0] if lib == US)
+    for color, words in ((theme["us"], f"zmash, levels 1 to {top}"), (theme["second"], "the best levels of all other libraries"), (theme["other"], "their other levels")):
+        body += [f'<circle cx="{x + 6}" cy="22" r="5" fill="{color}"/>', text(x + 18, 27, words)]
+        x += 44 + 7.2 * len(words)
+    return svg(2 * W, 40 + (len(which) + 1) // 2 * H, "Speed and size of the output of every level, zmash beside all other libraries", theme, body)
+
+
+def both(data):
+    """The CPUs of each kind, for pictures and tables that are narrow enough to read"""
+    arm = [c for c in data if CPUS[c][3] == "NEON"]
+    return [("x86", "x86-64", {c: d for c, d in data.items() if c not in arm}), ("arm", "64-bit ARM", {c: data[c] for c in arm})]
+
+
+def picture(name, words, up=""):
+    return f'<picture><source media="(prefers-color-scheme: dark)" srcset="{up}{name}-dark.svg"><img alt="{words}" src="{up}{name}.svg"></picture>'
+
+
+def fill(path, parts):
+    """Puts each part between its marks: <!-- cpus.py NAME --> and <!-- end -->"""
+    page = path.read_text()
+    for name, words in parts.items():
+        page, n = re.subn(rf"(<!-- cpus\.py {name} -->\n).*?(<!-- end -->)", lambda m: f"{m[1]}{words}\n{m[2]}", page, flags=re.S)
+        if n != 1:
+            sys.exit(f"cpus.py: {path.name} has the marks of {name} {n} times")
+    path.write_text(page)
+
+
+def main():
+    if sys.argv[1:3] == ["add", "files"] and len(sys.argv) > 3:
+        return add_files(sys.argv[3:])
+    if sys.argv[1:2] == ["add"] and len(sys.argv) > 3 and sys.argv[2] in CPUS:
+        return add(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:]:
+        sys.exit(__doc__)
+    data = {c: load(c) for c in CPUS if (DATA / f"{c}.tsv").exists()}
+    for kind, theme in THEMES.items():
+        for cpus, _, those in both(data):
+            (ROOT / f"docs/cpus-{cpus}{kind}.svg").write_text(grid(those, theme))
+        (ROOT / f"docs/levels{kind}.svg").write_text(level_lines(data, theme, [c for c in ("zen5", "alderlake", "m4", "n2") if c in data]))
+    some = {("libslz", 1), ("isa-l", 0), ("isa-l", 1), ("isa-l", 3), ("zlib-ng", 1), ("zlib", 6), ("libdeflate+PRs", 1), ("ect", 9), ("zopfli", 15)} | {("libdeflate+PRs", l) for l in (2, 5, 6, 7, 9, 10, 12)}
+    grid_words, lines_words = "How many times as fast zmash is as the best other library, for each task and CPU", "Speed and ratio of every level, with a chart for each of four CPUs"
+    grids = lambda up: "\n\n".join(f"**{name}**\n\n{picture(f'cpus-{cpus}', f'{grid_words}, {name}', up)}" for cpus, name, _ in both(data))
+    few = {c: data[c] for c in SOME if c in data}
+    parts = {
+        "cpus": grids(""), "levels": picture("levels", lines_words), "level table": all_levels(few, some),
+        "decoding table": decoding(few, 0), "machines": machines(data), "small table": small(data),
+    }  # fmt: skip
+    fill(ROOT / "docs/design.md", parts)
+    parts = {
+        "improve": improve(data), "cpus": grids("docs/"), "factors": "\n\n".join(factors(those) for _, _, those in both(data)), "levels": picture("levels", lines_words, "docs/"),
+        "level table": all_levels(data), "smallest": smallest(), "decoding table": decoding(data, 0), "small decoding table": "\n\n".join(f"{SIZES[s]}:\n\n{decoding(data, s)}" for s in (64, 1024, 4096)), "machines": machines(data),
+    }  # fmt: skip
+    fill(ROOT / "RESULTS.md", parts)
+
+
+main()

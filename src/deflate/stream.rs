@@ -215,7 +215,7 @@ impl StreamCompressor {
                 Some(flushed) if rest.is_empty() && flush as u8 <= flushed as u8 => break Status::NeedsInput,
                 _ => {
                     let n = self.advance(&mut rest, flush, room)?;
-                    room = take(&mut room).get_mut(n..).unwrap();
+                    room = part_mut(take(&mut room), n..);
                 }
             }
         };
@@ -289,11 +289,12 @@ impl StreamCompressor {
         let mut buffers = take(&mut *compressor.parts.buffers);
         let Buffers { used, out, data } = &mut **buffers.as_mut().ok_or(NoMemory)?;
         // The finders may look at what is behind the end, so without this, the output would depend on what was there before.
-        data[waiting.end..*used].fill(0);
+        part_mut(&mut data[..], waiting.end..*used).fill(0);
         *used = waiting.end;
         let Waiting { from, end, base } = *waiting;
         let last = flush == Flush::Finish;
-        let segment = Segment { input: &data[..end], padded: data, from, unwritten: 0, base, last, known: false };
+        let closed = matches!(flush, Flush::Full | Flush::Finish);
+        let segment = Segment { padded: data, from, base, last, closed, ..Segment::whole(&data[..end]) };
         let direct = output.len() >= room(end - from);
         let done = place.segment(compressor, segment, flush, if direct { output } else { out });
         compressor.parts.buffers = ManuallyDrop::new(buffers); // There is `None`, which needs no drop.
@@ -359,7 +360,7 @@ impl Place {
         if self.bits.size == 0 {
             self.begin(compressor.level, &mut out);
         }
-        let new = segment.input.get(segment.from..).unwrap();
+        let new = part(segment.input, segment.from..);
         self.size = self.size.wrapping_add(new.len() as u32);
         if self.format != Format::Raw {
             self.sum = if self.format == Format::Zlib { adler32 } else { crc32 }(self.sum, new);

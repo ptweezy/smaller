@@ -13,9 +13,10 @@ use super::super::block::{Matches, Segment};
 use super::super::lanes::*;
 use super::super::tokens::{List, list_len};
 use crate::common::*;
+use crate::cpu::hidden;
 #[cfg(test)]
 use crate::mem::{Junk, spoil};
-use core::hint::{black_box, select_unpredictable as pick};
+use core::hint::select_unpredictable as pick;
 
 /// The largest input, and the most new bytes in a segment of a stream that have to be compressed
 pub(in crate::deflate) const MOST: usize = 4096;
@@ -31,7 +32,7 @@ const FURTHER: usize = 1024;
 const HASH_BITS: u32 = 12;
 /// Room around the text, so that loads don't have to look out for its ends
 const BEFORE: usize = 8;
-const BEHIND: usize = 64;
+const BEHIND: usize = 4096;
 const TEXT: usize = 2 * LIMIT;
 type Text = [u8; TEXT + BEHIND];
 
@@ -53,24 +54,26 @@ zeroable! {
         /// For each hash value the last key that had it, which is hash value << 16 | position since the table was cleared
         table: [u32; 1 << HASH_BITS],
         /// The hash values of even and of odd positions
-        hashes: [[u16; CHUNK / 2]; 2],
+        hashes: [[u16; LIST / 2]; 2],
         /// How far back the last key with the same hash value was, or some number above all distances if there is none.
         /// Each entry has two little-endian numbers, for two positions.
-        back: [[u8; 8]; CHUNK / 2],
+        back: [[u8; 8]; LIST / 2],
         /// The distances of hits, and 0 for everything else
-        hits: [u16; LIST + 32],
-        /// Where rows of hits end
-        last: [u16; LIST + LANES],
+        hits: [u16; 2 * LIST],
         /// The input, or the last part of a stream
         text: Text,
+        /// Where rows of hits end
+        last: [u16; 2 * LIST],
         /// For the tokens of a segment
         list: [[u8; 4]; list_len(MOST)],
     }
 }
 /// More than there can be, with the room that [`Matches`] need
-const WAY: usize = MOST.div_ceil(3) + 1 + 2 * Matches::SLACK;
-/// Rows of the arrays that follow don't lie across the borders of cache lines, at least with 64 bits.
-const _: () = assert!(size_of::<usize>() == 4 || core::mem::offset_of!(Finder, hashes).is_multiple_of(16));
+const WAY: usize = 1703;
+const _: () = assert!(WAY > MOST.div_ceil(3) + 2 * Matches::SLACK);
+/// With 64 bits, the arrays behind them are at multiples of 4096. 64-bit ARM takes one instruction for such an address, and two for most
+/// others. Those that a loop needs at the same time are apart in a cache with 2 ways of 16 KB.
+const _: () = assert!(size_of::<usize>() == 4 || core::mem::offset_of!(Finder, table).is_multiple_of(4096));
 
 /// For each mask of 4 bits, the numbers of those that are set, in 16 bits each, and on top how many there are
 const SET: [u64; 16] = {
@@ -147,7 +150,7 @@ impl Finder {
             let size = CHUNK.min(self.len - next);
             self.look_up(next, size);
             // If the compiler knew that this is always the same, it would write the loop twice.
-            if !black_box(segment.known) {
+            if !hidden(segment.known) {
                 let count = self.measure(next, size, from);
                 at = self.choose(count, at);
             }
@@ -226,7 +229,7 @@ impl Finder {
         let Finder { hits, last, .. } = self;
         // Those that begin 1 to 3 bytes behind the others. If the compiler knew how far that is, it would load them all together, and
         // take the vectors apart.
-        let one = black_box(1) % 4;
+        let one = hidden(1) % 4;
         let (mut count, mut at) = (0, 0);
         for row in 0..size.div_ceil(16) {
             no_unrolling();
@@ -237,9 +240,9 @@ impl Finder {
             let four = |i: usize| bit(i) | bit(i + 1) | bit(i + 2) | bit(i + 3);
             // Compilers know that x86 has an instruction for this, as long as it is one number.
             // The bit behind it ends the loop.
-            let mut mask = black_box(four(0) | four(4) | four(8) | four(12)) as u32 | 1 << 16;
+            let mut mask = hidden((four(0) | four(4) | four(8) | four(12)) as usize) | 1 << 16;
             while mask != 1 {
-                let set = SET[mask as usize % 16];
+                let set = SET[mask % 16];
                 let places = set + at;
                 *last[count % LIST..].first_chunk_mut().unwrap() = [0, 16, 32, 48].map(|by| (places >> by) as u16);
                 count += (set >> 61) as usize;
@@ -267,7 +270,8 @@ impl Finder {
                     self.text[at.wrapping_add(BEFORE - 8) % TEXT..].as_chunks().0.first_chunk().unwrap()
                 };
                 let (now, old) = (around(here), around(here.wrapping_sub(offset as usize)));
-                let [before, after] = [0, 1].map(|i| u64::from_le_bytes(now[i]) ^ u64::from_le_bytes(old[i]));
+                let differs = |i: usize| u64::from_le_bytes(now[i]) ^ u64::from_le_bytes(old[i]);
+                let (before, after) = (differs(0), differs(1));
                 let (before, after) = if unlikely((before == 0) | (after == 0)) {
                     long_match(&self.text, here, offset as usize)
                 } else {

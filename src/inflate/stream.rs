@@ -67,10 +67,9 @@ use crate::mem::keep;
 /// # assert!(unpack(&packed[..50]) == Err(DecompressError::Truncated));
 /// ```
 ///
-/// A new one is small and costs next to nothing. It gets its memory when it first needs it, and keeps it for the next streams: up to 53 KB
-/// for those of up to 1 KB with up to 3 KB of output, if nothing else follows in the same piece, and up to 0.4 MB for others (75 KB and
-/// 0.6 MB on 64-bit ARM). When it is gone, that memory waits for the next one, until
-/// [`free_unused_memory`](crate::free_unused_memory) gives it back.
+/// A new one is small and costs next to nothing. It gets its memory when it first needs it, and keeps it for the next streams: 22 KB for
+/// nearly all of up to 1 KB with up to 3 KB of output, if nothing else follows in the same piece, and up to 0.4 MB for others (0.6 MB on
+/// 64-bit ARM). When it is gone, that memory waits for the next one, until [`free_unused_memory`](crate::free_unused_memory) gives it back.
 pub struct StreamDecompressor {
     memory: Decompressor,
     place: Place,
@@ -103,7 +102,7 @@ fn copy(from: &[u8], to: &mut [u8], n: usize) {
         let [new, now, mask] = [*new, *old, *mask].map(u128::from_ne_bytes);
         *old = (new & mask | now & !mask).to_ne_bytes();
     } else {
-        to[..n].copy_from_slice(&from[..n]);
+        part_mut(to, ..n).copy_from_slice(part(from, ..n));
     }
 }
 

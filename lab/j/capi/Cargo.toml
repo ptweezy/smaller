@@ -1,0 +1,23 @@
+[package]
+name = "zmash-capi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "The C interface of the library zmash: libzmash.a and libzmash.so, with include/zmash.h"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "zmash"
+crate-type = ["staticlib", "cdylib"]
+test = false
+doc = false
+
+[features]
+default = ["precompiled"]
+# For Rust's own crates as they come with the compiler. ci/package.sh builds them from their source, and doesn't need this.
+precompiled = []
+
+[dependencies]
+# Without Rust's standard library, which would make this one several times larger
+zmash_rs = { package = "zmash", path = "..", default-features = false, features = ["libc"] }

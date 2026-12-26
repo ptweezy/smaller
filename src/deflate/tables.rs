@@ -25,6 +25,8 @@ pub(crate) static EXTRA: [u8; PRECODE + NUM_PRECODE - (EOB + 1)] = {
         extra[NUM_LITLEN - (EOB + 1) + i] = offset_extra(i) as u8;
         i += 1;
     }
+    // No block has the last two. Whoever takes these numbers for prices never chooses one.
+    (extra[NUM_LITLEN - (EOB + 1) + 30], extra[NUM_LITLEN - (EOB + 1) + 31]) = (240, 240);
     let precode = PRECODE - (EOB + 1);
     (extra[precode + 16], extra[precode + 17], extra[precode + 18]) = (2, 3, 7);
     extra

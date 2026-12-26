@@ -1,0 +1,15 @@
+[package]
+name = "size"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[features] # what the program can do; and the name of an optional library below is one, too
+c = []
+d = []
+[dependencies]
+zmash = { path = "@ROOT@", optional = true }
+miniz_oxide = { path = "@SRC@/miniz_oxide/miniz_oxide", optional = true }
+zlib-rs = { path = "@SRC@/zlib-rs/zlib-rs", optional = true }
+fdeflate = { path = "@SRC@/fdeflate", optional = true }
+zune-inflate = { path = "@SRC@/zune-image/crates/zune-inflate", optional = true }
+[workspace]

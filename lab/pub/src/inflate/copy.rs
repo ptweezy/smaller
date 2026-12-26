@@ -1,0 +1,96 @@
+//! Copies matches on CPUs that can make 16 bytes with any period at once.
+use super::single::copy_plain;
+use crate::mem::{load128, load256, store128, store256};
+#[cfg(target_arch = "aarch64")]
+use core::arch::aarch64::{
+    uint8x16x2_t, uint8x16x2_t as Part, vaddq_u8 as add, vdupq_n_u8 as splat, vminq_u8 as min, vqtbl1q_u8 as shuffle,
+    vsubq_u8 as sub,
+};
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m256i as Part, _mm_add_epi8 as add, _mm_min_epu8 as min, _mm_set1_epi8 as splat, _mm_shuffle_epi8 as shuffle,
+    _mm_sub_epi8 as sub, _mm256_broadcastsi128_si256, _mm256_set_m128i, _mm256_shuffle_epi8,
+};
+
+/// Row n: where to take bytes from so that the first n of 16 repeat
+static REPEAT: [[u8; 16]; 17] = {
+    let mut t = [[0; 16]; 17];
+    let mut i = 16;
+    while i < 17 * 16 {
+        t[i / 16][i % 16] = (i % 16 % (i / 16)) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// What to add to an offset below 16 so that it is the first multiple that is at least 16, or 0 for others (for 0, it is 15)
+#[inline(always)]
+pub(super) fn up_to_16(offset: usize) -> usize {
+    15usize.wrapping_sub(REPEAT[offset.min(16)][15] as usize)
+}
+
+features! {
+    /// The first `offset` of these bytes again and again
+    #[inline]
+    pub(super) fn repeat(mut bytes: [u8; 16], offset: usize) -> [u8; 16] {
+        let v = shuffle(load128(&bytes), load128(&REPEAT[offset.min(16)]));
+        store128(&mut bytes, v);
+        bytes
+    }
+
+    /// 32 bytes like that
+    #[inline]
+    fn repeat_more(bytes: &[u8; 16], offset: usize) -> Part {
+        let n = offset.min(16);
+        let (v, row) = (load128(bytes), &REPEAT[n]);
+        let low = load128(row);
+        // The next 16 go on where these end. Those that are too large for that are right without n, which makes the others larger.
+        let next = add(low, splat((row[15] + 1) as _));
+        let high = min(next, sub(next, splat(n as _)));
+        #[cfg(target_arch = "x86_64")]
+        return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(v), _mm256_set_m128i(high, low));
+        #[cfg(target_arch = "aarch64")]
+        uint8x16x2_t(shuffle(v, low), shuffle(v, high))
+    }
+
+    /// Writes what a match from less than 32 bytes back has behind its first 16 bytes, which are there already. Up to
+    /// [`MATCH_ROOM`](super::single::MATCH_ROOM) bytes can change. If there isn't so much room, or for other matches, this does the
+    /// same in another way. It can also be several matches of the same offset.
+    #[inline(never)]
+    pub(super) fn near_match(out: &mut [u8], to: usize, offset: usize, len: usize) {
+        if in_parts(out, to, offset, len).is_none() {
+            copy_plain(out, to, offset, len);
+        }
+    }
+
+    #[inline]
+    fn in_parts(out: &mut [u8], to: usize, offset: usize, len: usize) -> Option<()> {
+        // This doesn't read what it has just written, because the CPU would have to wait for that. Only the first `step` bytes of a
+        // part are right. The next one overwrites the others.
+        let (part, step) = if offset <= 16 {
+            let step = offset + up_to_16(offset);
+            (repeat_more(out.get(to..)?.first_chunk()?, offset), if step == 16 { 32 } else { step })
+        } else if offset < 32 {
+            (load256(out.get(to.checked_sub(offset)?..)?.first_chunk::<32>()?), offset)
+        } else {
+            return None;
+        };
+        let len = len as u16 as usize; // So the compiler knows that nothing overflows.
+        let out = out.get_mut(to..)?.get_mut(..len + 31)?;
+        let mut i = 0;
+        while i < len {
+            store256(out[i..].first_chunk_mut::<32>().unwrap(), part);
+            i += step;
+        }
+        Some(())
+    }
+}
+
+lanes_fn! {
+    /// See [`repeat`].
+    pub(super) fn repeat_lanes(bytes: [u8; 16], offset: usize) -> [u8; 16] { repeat(bytes, offset) }
+}
+lanes_fn! {
+    /// See [`near_match`].
+    pub(super) fn near_match_lanes(out: &mut [u8], to: usize, offset: usize, len: usize) { near_match(out, to, offset, len); }
+}
