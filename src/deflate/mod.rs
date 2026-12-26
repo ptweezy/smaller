@@ -358,10 +358,18 @@ impl Compressor {
                 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
                 Finder::FastArm(finder, step) => finder.compress(*step, stream)?,
                 #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
-                Finder::FastPlain(finder, two) => finder.compress(*two, stream)?,
+                Finder::FastPlain(finder, two) => {
+                    if !middle::Cpu::ALWAYS {
+                        finder.compress(*two, stream)?;
+                    }
+                }
                 Finder::Middle(cpu, finder, effort) => finder.compress(*cpu, effort, stream)?,
                 #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
-                Finder::MiddlePlain(finder, effort) => finder.compress(effort, stream)?,
+                Finder::MiddlePlain(finder, effort) => {
+                    if !middle::Cpu::ALWAYS {
+                        finder.compress(effort, stream)?;
+                    }
+                }
             }
         }
         if stream.long {
