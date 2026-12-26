@@ -7,16 +7,25 @@ and so on. Input and output lie right in front of memory that can't be accessed,
 that are checked afterwards. The output contains wrong bytes before, so what isn't written is noticed. zlib and a simple
 decoder (`util/reference.rs`) say what has to come out: exactly how many bytes are read and written, and which error it is.
 (If the output is too small, and the input is also wrong or too short behind that, either error is right.) Both have to
-agree. zlib comes from the system (`libz.so.1`), at run time.
+agree. zlib comes from the system (`libz.so.1`), at run time. Windows has none, so there `ZLIB` has to name one, such as MSYS2's
+`zlib1.dll`. Without it, the simple decoder is the only judge.
 
 Every input that is compressed also goes through in random pieces, down to one byte and with empty ones, on both sides, with
 random flushes between them (`util/flushes.rs`). At a flush, a decoder that has seen nothing more has to return everything so
 far, and it has to be able to start behind a full one.
+Every stream that is decompressed also goes through in random pieces, down to one byte and with empty ones, on both sides
+(`util/pieces.rs`). The bytes, the error and the number of bytes read have to be the same as in one go, and everything that
+the input allows has to come out right away.
+
+Nothing may depend on what earlier inputs have left in memory. So the unit tests in `src` fill all memory of a compressor or a
+decompressor with other bytes first, and then compare what comes out with the output of a new one.
 
 | Files | |
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
 | `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, sets of CPU features |
+| `all/pieces.rs` | decompression in pieces: small streams that are cut everywhere, large ones, preset dictionaries |
+| `all/readers.rs` | the reader on top of that: gzip members, what is behind the end, files that have been cut off |
 | `all/big.rs` | streams and data of more than 4 GB, in little memory; with 32 bits, more than 2^32 bits |
 | `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
 | `all/flushes.rs` | compression in pieces: small inputs that are cut everywhere, large ones, messages, preset dictionaries |
@@ -24,12 +33,15 @@ far, and it has to be able to start behind a full one.
 | `all/interface.rs` | what the documentation promises: no memory left, little stack, several threads, one object for many streams |
 | `all/plain.rs` | a bit of everything for Miri |
 | `all/itself.rs` | whether crashes, hangs and writes to the wrong places are noticed |
+| `all/cpu.rs` | whether the library finds all features of the CPU |
+| `all/limits.rs`, `all/disk.rs` | ignored: gigabytes in one piece, compared byte by byte; everything on a computer's disk |
 | `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams and data that take long, and for features of the CPU that gain nothing |
 | `capi.c`, `capi.sh`, `capi.bat` (Windows) | the C interface, used from C |
+| `header.c` | everything in the header, in C89 and C++98, for `ci/systems/compilers.sh` |
 | `portable.c` | random data and streams with a simple decoder in C, for systems without Rust, or without an operating system |
 | `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
 | `util/harness.rs` | runs the cases in several processes |
-| `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600` |
+| `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600`. In `pieces`, the input also says where the stream is cut |
 
 ## Settings
 
@@ -39,6 +51,7 @@ Environment variables:
 |---|---|
 | `SEED=2` | other random numbers |
 | `WORK=100` | 100 times as many random cases |
+| `SHARE=3/10` | of each test only every tenth case, beginning with number 3, but at least one |
 | `CASE=17` | only this case. A failure prints the command that repeats it, and leaves the stream in a file. |
 | `JOBS=4` | so many processes at a time; `0`: everything in one process, for a debugger |
 | `SMALL=1` | as little work as in Miri |
@@ -58,7 +71,15 @@ conditions that never changed.
 test finds. Many of these make no difference: a loop that is left a bit earlier for one that does the same more slowly, or a
 wrong guess that is noticed. The others are gaps in the tests.
 
+## Every night and before a release
+
+`ci/exhaustive/run.py` lists what runs then, for hours and on several machines: these tests with new random numbers, the
+fuzzers, sanitizers, Miri, mistakes on purpose, real files, and sizes over 4 GB. It runs each of these jobs on your own
+computer, too.
+
 ## Other computers
+
+`ci/systems/` runs all tests on other operating systems, and `ci/emulators/` for other CPUs.
 
 On Apple's CPUs, the compiler may use everything that an M1 has, so there is only one variant of the code.
 `cargo test --release --config "build.rustflags=['-Ctarget-cpu=generic']"` tests those for other ARM CPUs, too. With

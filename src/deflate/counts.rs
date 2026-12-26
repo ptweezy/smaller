@@ -38,6 +38,11 @@ zeroable! {
 }
 
 impl Counter {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.as_flattened().iter().all(|&n| n == 0)
+    }
+
     /// Counts all symbols of a piece, of which so many are `literals` that aren't tokens. Returns a bit for each row of matches in
     /// the table that is needed.
     pub(crate) fn count(&mut self, words: &[[u8; 4]], input: &[u8], literals: usize, symbols: &mut Counts) -> u32 {
@@ -97,8 +102,15 @@ pub(crate) fn extra_size(counts: &Counts) -> u64 {
     bits(&counts[LENGTHS + 8..], &EXTRA[8..])
 }
 
-/// The size of all codewords in a static block, for as many symbols
-pub(crate) fn static_size(counts: &Counts, litlens: u32, offsets: u32) -> u64 {
+/// How many symbols there are of each of the two codes
+#[inline(never)]
+pub(crate) fn sums(counts: &Counts) -> [u32; 2] {
+    [&counts[..OFFSETS], &counts[OFFSETS..SYMBOLS]].map(sum)
+}
+
+/// The size of all codewords in a static block
+pub(crate) fn static_size(counts: &Counts) -> u64 {
+    let [litlens, offsets] = sums(counts);
     // Static codewords of literals and lengths have 8 bits, except for those of 9 and 7. The others have 5.
     let [longer, shorter] = [144..256, 256..280].map(|symbols| sum(&counts[symbols]) as u64);
     8 * litlens as u64 + longer - shorter + 5 * offsets as u64
@@ -133,7 +145,7 @@ pub(crate) fn add_all<S: Copy + AddAssign, T: Copy + Into<S>>(to: &mut [S], coun
 /// The highest bits of a float are its logarithm, with straight lines between the powers of two. Those lines are short here,
 /// because the float is the fourth power of the number.
 #[inline(always)]
-fn log(x: u32) -> u32 {
+pub(crate) fn log(x: u32) -> u32 {
     if VECTORS { log_float(x) } else { log_int(x) }
 }
 #[inline(always)]
@@ -221,8 +233,10 @@ mod tests {
     /// Both ways to calculate logarithms have the same results, and they are right.
     #[test]
     fn logarithms() {
+        // Without SSE2, x86 rounds twice, and then a few are different. There, the one with floats isn't used.
+        let exact = cfg!(any(not(target_arch = "x86"), target_feature = "sse2"));
         for x in (1..1 << 21).step_by(if cfg!(miri) { 12345 } else { 1 }) {
-            assert_eq!(log_float(x), log_int(x), "{x}");
+            assert!(!exact || log_float(x) == log_int(x), "{x}");
             assert!(((x as f64).log2() * 256.0 + 127.0 * 64.0 - log_int(x) as f64).abs() < 6.6, "{x}");
         }
     }

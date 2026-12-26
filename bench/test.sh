@@ -32,6 +32,8 @@ try d -S "$to/streams/shapes-1,$to/streams/shapes-5"
 for f in raw zlib gzip; do for more in "" -n; do try c $more -f $f -s 0,1,64,1000 -B 20000; try cs $more -f $f -k 1000,77; try cs $more -f $f -k 1000,0; done; done
 try c -L zmash=0,99 # one that doesn't exist is left out
 try k -s 0,1,63,1000 -B 100000
+try k -a -s 1000 # The last column has the times of all rounds.
+awk -F '\t' 'split($15, times, ",") != $14 || $14 != 2 { exit 1 }' "$to/out.tsv" || { echo "-a doesn't say what every round took"; exit 1; }
 if [ "$(uname)" = Linux ]; then # its malloc and that of the sanitizers don't get along
 	cc -std=gnu11 -O2 -Wall -Wextra -rdynamic bench/memory.c -ldl -lpthread -o "$to/memory"
 	"$to/memory" "$shapes:3" "$to/data/text" "$lib" "$shapes" | tee "$to/out.tsv"; [ "$(wc -l <"$to/out.tsv")" -gt 6 ]

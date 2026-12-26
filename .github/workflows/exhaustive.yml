@@ -1,9 +1,196 @@
-# This one is still being written. GitHub only starts a workflow by hand if the main branch has a file with its name.
+# Tests that take longer than anybody wants to wait after a push. They run every night and before a release (everything.yml calls
+# this), or by hand. ci/exhaustive/run.py has the list of what runs, and runs it on your own computer, too.
 name: Exhaustive tests
-on: workflow_dispatch
-permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs whose names match this regular expression
+        type: string
+        default: ''
+      work:
+        description: This many times the usual amount of work
+        type: number
+        default: 1
+      seed:
+        description: Seed for the random numbers (a new one if this is empty)
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: ''
+      work:
+        type: number
+        default: 1
+      seed:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # also on Windows
+
 jobs:
-  nothing:
+  plan:
+    name: Plan
     runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      avx512: ${{ steps.plan.outputs.avx512 }}
+      names: ${{ steps.plan.outputs.names }}
+      seed: ${{ steps.plan.outputs.seed }}
     steps:
-      - run: echo "This workflow is still being written."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        run: python3 ci/exhaustive/run.py --plan | tee -a "$GITHUB_OUTPUT"
+        env:
+          ONLY: ${{ inputs.only }}
+          SEED: ${{ inputs.seed }}
+          WORK: ${{ inputs.work }}
+
+  test:
+    name: ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      JOB: ${{ matrix.name }}
+      TOOLS: ${{ matrix.tools }}
+      SEED: ${{ needs.plan.outputs.seed }}
+      WORK: ${{ inputs.work }}
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: CPU
+        id: cpu
+        run: python3 ci/exhaustive/run.py --cpu "$JOB" | tee -a "$GITHUB_OUTPUT"
+      # Two things are kept from one run to the next: other libraries, because it takes minutes to build them, and what the
+      # fuzzers have found, so that they go on from there. Only runs on the main branch keep anything.
+      - name: Other libraries from the cache
+        id: judges
+        if: steps.cpu.outputs.found == 'yes' && contains(env.TOOLS, 'judges')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &judges |
+            ~/bench-data/corpus
+            ~/bench-data/libraries/out/gcc
+          key: &judges-key judges-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/library.h', 'bench/adapters/*', 'bench/libraries-*/**') }}
+      - name: Inputs of the fuzzers from the cache
+        if: steps.cpu.outputs.found == 'yes' && contains(env.TOOLS, 'fuzzer')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &inputs fuzz/build/*/corpus
+          key: &inputs-key inputs-${{ env.JOB }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: inputs-${{ env.JOB }}-
+      - name: Tools
+        if: steps.cpu.outputs.found == 'yes'
+        run: |
+          # shellcheck disable=SC2086 # It is a list.
+          ci/exhaustive/tools.sh $TOOLS
+      - name: Run
+        if: steps.cpu.outputs.found == 'yes'
+        run: python3 ci/exhaustive/run.py "$JOB"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.cpu.outputs.found == 'yes'
+        with:
+          name: exhaustive-${{ env.JOB }}
+          path: target/exhaustive
+          if-no-files-found: ignore
+          overwrite: true # when a failed job is started again
+          retention-days: 30
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.cpu.outputs.found == 'yes' && contains(env.TOOLS, 'fuzzer') && github.ref == 'refs/heads/main'
+        with:
+          path: *inputs
+          key: *inputs-key
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.cpu.outputs.found == 'yes' && contains(env.TOOLS, 'judges') && steps.judges.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        with:
+          path: *judges
+          key: *judges-key
+
+  # Which CPU a machine has is up to chance, and only some have AVX-512. Each of these jobs looks first, and leaves the work to
+  # the next one if it is on the wrong machine. If none finds the right one, the summary says so.
+  avx512-1:
+    name: avx512 (first try)
+    needs: plan
+    if: needs.plan.outputs.avx512 != 'null'
+    runs-on: &machine ${{ fromJSON(needs.plan.outputs.avx512).machine }}
+    timeout-minutes: &time ${{ fromJSON(needs.plan.outputs.avx512).timeout }}
+    outputs: &found
+      found: ${{ steps.cpu.outputs.found }}
+    env: &env
+      JOB: ${{ fromJSON(needs.plan.outputs.avx512).name }}
+      TOOLS: ${{ fromJSON(needs.plan.outputs.avx512).tools }}
+      SEED: ${{ needs.plan.outputs.seed }}
+      WORK: ${{ inputs.work }}
+    steps: *steps
+  avx512-2:
+    name: avx512 (second try)
+    needs: [plan, avx512-1]
+    if: needs.avx512-1.outputs.found == 'no'
+    runs-on: *machine
+    timeout-minutes: *time
+    outputs: *found
+    env: *env
+    steps: *steps
+  avx512-3:
+    name: avx512 (third try)
+    needs: [plan, avx512-2]
+    if: needs.avx512-2.outputs.found == 'no'
+    runs-on: *machine
+    timeout-minutes: *time
+    outputs: *found
+    env: *env
+    steps: *steps
+  avx512-4:
+    name: avx512 (fourth try)
+    needs: [plan, avx512-3]
+    if: needs.avx512-3.outputs.found == 'no'
+    runs-on: *machine
+    timeout-minutes: *time
+    outputs: *found
+    env: *env
+    steps: *steps
+
+  summary:
+    name: Summary
+    needs: [plan, test, avx512-1, avx512-2, avx512-3, avx512-4]
+    if: "!cancelled() && needs.plan.outputs.names != ''"
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: exhaustive-*
+          path: results
+      - run: python3 ci/exhaustive/run.py --summary results
+        env:
+          NAMES: ${{ needs.plan.outputs.names }}
+          NO_MACHINE: ${{ needs.avx512-4.outputs.found == 'no' && 'avx512' || '' }}
+          SEED: ${{ needs.plan.outputs.seed }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tested-exhaustive
+          path: target/tested
+          if-no-files-found: ignore
+          overwrite: true

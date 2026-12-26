@@ -3,17 +3,17 @@
 //! itself. So hardly any branch depends on the data here, apart from the ends of loops: instead, each pass does one small
 //! step for a whole batch of the input, up to 32 places at once, and hands a list to the next one.
 //!
-//! 1. [`find`](plain::find) looks for one of each 1, 2 or 3 positions in a hash table that has the last position with each
+//! 1. [`find`](avx2::find) looks for one of each 1, 2 or 3 positions in a hash table that has the last position with each
 //!    hash value. What it finds goes into a list, the hits. In long matches, one hit follows the other, all with the same
 //!    offset, so only those count that have another offset than the one before. After a batch with long matches, it looks up
 //!    one of 3 positions, whatever the level.
-//! 2. [`compare`](plain::compare) finds out how many of the 7 bytes in front of each hit and of the 24 from there on are the
+//! 2. [`compare`](avx2::compare) finds out how many of the 7 bytes in front of each hit and of the 24 from there on are the
 //!    same.
-//! 3. [`choose`](plain::choose) decides what is worth it, from the first hit to the last one. This is a dynamic program that
+//! 3. [`choose`](avx2::choose) decides what is worth it, from the first hit to the last one. This is a dynamic program that
 //!    remembers only a few ways, for 32 parts of the list at once. Where there are only a few different bytes, literals have
-//!    short codes, so matches have to be longer there. Then [`trace`](plain::trace) follows the best way back from its end to
+//!    short codes, so matches have to be longer there. Then [`trace`](avx2::trace) follows the best way back from its end to
 //!    its start.
-//! 4. [`collect`](plain::collect) finds out where those that were chosen really end, and adds them to the list for the
+//! 4. [`collect`](avx2::collect) finds out where those that were chosen really end, and adds them to the list for the
 //!    encoder. Where two overlap, the first one wins.
 use super::NoSpace;
 use super::batches::{self, Batch, Found, MATCHES, Space, cost};
@@ -50,6 +50,14 @@ const LONG: usize = 3;
 /// behind the bytes that get compared.
 fn are_long(matches: usize, more: usize) -> bool {
     matches < 600 && 4 * more > matches
+}
+/// How many positions a slot has: `step`, or [`LONG`] if the last batch had `long` matches, or 1 in tables of numbers
+fn step_for(b: &Batch, long: bool, step: usize) -> usize {
+    match b.table {
+        true => 1,
+        _ if long => LONG,
+        _ => step,
+    }
 }
 /// Multiplier for the hash of 4 bytes
 const FACTOR: u32 = 0x9e37_79b1;
@@ -158,7 +166,7 @@ impl FastAvx2 {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, &mut move |b, found, _| {
+        batches::compress(step == 1, stream, space, &mut move |b, found, _| {
             avx2::passes(cpu, step, known, b, shift.wrapping_add(b.base as u32), table, lists, found)
         })
     }

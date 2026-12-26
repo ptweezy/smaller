@@ -2,26 +2,26 @@
 
 Everything here runs on GitHub's machines, and most of it also on your own.
 
-**A part of this is still a plan.** What works today: `test.yml`, `benchmark.yml` (compares the speed of two versions, see
-[bench/README.md](../bench/README.md)), and `ci/package.sh` with `ci/test-package.sh`, for packages that only have the static
-library, except for testing those for MSVC.
-
 ## Workflows
 
 | | When | What |
 |---|---|---|
-| `test.yml` | every push to `main`, every pull request | tests that take a few minutes |
-| `performance.yml` | the same | whether this version is slower or larger than the one before |
+| `test.yml` | every push to `main`, every pull request | seven jobs with the tests that take a few minutes: on Linux, macOS and Windows, for other CPUs, in Miri, of the scripts here |
+| `performance.yml` | the same, in two jobs; nightly and for a release with more | whether this version is slower or larger, or needs more memory, than the one before |
 | `packages.yml` | nightly, release | the C library for every platform that isn't Apple's or Windows |
 | `bundles.yml` | nightly, release | the C library for Apple's platforms and Windows; an XCFramework, a package for Android, a WebAssembly module |
 | `emulators.yml` | nightly, release | other CPUs, older x86 CPUs, WebAssembly, and systems without an operating system, on Linux |
 | `systems.yml` | nightly, release | Windows, Apple's systems and simulators, BSDs and other systems in virtual machines |
 | `exhaustive.yml` | nightly, release | tests with new random numbers and a lot more work, fuzzing, sanitizers, Miri, mistakes on purpose, real files |
-| `nightly.yml` | every night in which something is new | all of the above |
-| `release.yml` | a tag `v1.2.3`, or by hand as a rehearsal | all of the above, then a draft of the release |
+| `everything.yml` | nightly, release | calls all of the above, and puts together the files and the text of a release |
+| `nightly.yml` | every night in which something is new, and on Sundays | `everything.yml`, with more work |
+| `release.yml` | a tag `v1.2.3`, or by hand as a rehearsal | `everything.yml`, then a draft of the release |
+| `repeat.yml` | after a run that failed | starts jobs again that never got a machine, and no others |
+| `benchmark.yml`, `run.yml` | by hand | the speed of two versions on several machines, or any command: see [bench/README.md](../bench/README.md) |
 
-Each of them can be started by hand (`gh workflow run NAME.yml --ref BRANCH`), and has the input `only`: a regular expression
-that chooses some of its jobs or platforms.
+A push has to be answered quickly, so its nine jobs take about a quarter of an hour, and everything that takes longer waits for the
+night. All but `everything.yml` can be started by hand (`gh workflow run NAME.yml --ref BRANCH`), and most have the input `only`:
+a regular expression that chooses some of the jobs or platforms. [How to make a release](../docs/releasing.md)
 
 ## Packages
 
@@ -38,6 +38,20 @@ that chooses some of its jobs or platforms.
 
 Beside it, `zmash-VERSION-TARGET.json` says what is in it.
 
+## Bundles
+
+These are for more than one platform, or for programs that aren't in C:
+
+| | Made by | For |
+|---|---|---|
+| `zmash-VERSION-apple.xcframework.zip` | `ci/bundle-xcframework.py` | Swift and Xcode: the static library for all of Apple's systems, their simulators and Mac Catalyst |
+| `zmash-VERSION-android.aar` | `ci/bundle-android.sh` | Android's Gradle, CMake and ndk-build: both libraries for all CPUs, as a Prefab package |
+| `zmash-VERSION-js.tgz` | `ci/bundle-wasm.sh` | browsers, Node.js, Deno and Bun: `zmash.wasm`, and `zmash.js` with types. The source is in `wasm/` |
+
+`ci/bundles/run.py --build` builds them, and all packages for Apple's systems and Windows, on Linux: none of this needs a Mac or a
+computer with Windows. `ci/apple/test.sh`, `ci/windows/test.sh`, `ci/android/test.sh` and `wasm/test/test.sh` test them where they
+belong. With names, such as `ci/apple/test.sh aarch64-apple-ios-sim xcframework`, they test only these.
+
 ## Tests
 
 `ci/test-package.sh PACKAGE` tests a package with two programs in C: `tests/capi.c` has what the header promises, and
@@ -45,4 +59,48 @@ Beside it, `zmash-VERSION-TARGET.json` says what is in it.
 even need an operating system. Where Rust's standard library exists, all tests in `tests/` run, too.
 
 What passed gets written down with `ci/tested.sh`. The list of platforms in a release is made from these notes, so it says for
-each platform whether it was tested on a real CPU, in an emulator, or only built.
+each platform whether it was tested on a real CPU, in an emulator, or only built. If a system isn't at hand, its static library
+can still be tested in a program for another one. Then the place of the test starts with `in a program for`, and the list says
+"only its code". What should have been tested but wasn't gets written down, too, and the notes of the release say so.
+
+## Scripts for releases, and for all workflows
+
+| | |
+|---|---|
+| `release/version.py` | the version: writes a new one everywhere, and checks that all places agree |
+| `release/check.sh` | whether a commit can be released with a tag |
+| `release/files.py` | collects all packages, looks into them, writes checksums, and notices when something changes afterwards |
+| `release/source.sh`, `release/crate.sh` | pack up the source, and the crate as crates.io would get it |
+| `release/notes.py` | writes the text of a release and `PLATFORMS.md` |
+| `release/publish.sh` | makes the draft |
+| `release/night.py` | decides whether there is something to do in this night |
+| `release/repeat.py` | says whether a run only failed because there was no machine for it |
+| `release/test.py` | tests all of these with a made-up release and a made-up GitHub, on your own computer, in half a minute |
+| `lint.sh` | looks for mistakes in all workflows and shell scripts |
+| `apt.sh` | installs packages of Ubuntu on GitHub's machines, also when one of the servers is very slow |
+
+## How the workflows fit together
+
+`everything.yml` calls the others in this order: `packages` and `bundles`, then a job that writes down the checksums of all
+files, then all tests, then a job that writes the notes. If something can't be built, it doesn't start the tests. The workflows
+that it calls keep to this:
+
+- They have the triggers `workflow_dispatch` and `workflow_call`, with the same inputs. `only` chooses jobs or platforms. If it
+  chooses none, nothing runs, and that isn't an error. With `reuse`, the packages are artifacts of the same run.
+- They get no more rights than `contents: read`, and no secrets. A workflow that asks for more can't be called.
+- They have no `concurrency` that depends on `github.workflow`, because that is the name of the caller here. If the runs for a push
+  should cancel each other, the group needs the event in its name, so that they don't cancel the ones of the night or a release.
+- Before the checksums, nothing runs that comes from outside, except for the tools of the machine, of Rust and of Linux
+  distributions. `packages` and `bundles` can't use a cache. The tests of `bundles` need programs from elsewhere, so this
+  workflow is called twice: first with `test: false`, and after the checksums with `reuse: true`.
+- Artifacts have unique names that start with what is in them. They are uploaded with `overwrite: true`, because a job that is
+  started again uploads them again:
+
+| | |
+|---|---|
+| `packages-*`, `bundles-*` | archives, each with its `.json` file, and nothing else |
+| `tested-*` | the files that `ci/tested.sh` writes, `*.jsonl`. The same file name can be in several of them |
+| `performance-*` | raw numbers, and tables in `*.md` files, which get into the notes of the release |
+
+- A job that only sums up what others did is called "Summary" or "Table". If a job had no machine and one of these failed for
+  that reason, `repeat.yml` still starts both again. After any other failure it starts nothing.

@@ -1,9 +1,63 @@
-# This one is still being written. GitHub only starts a workflow by hand if the main branch has a file with its name.
+# Runs everything that release.yml does except for publishing, with more work, if the main branch has changed since the last
+# night that passed, and on Sundays. ci/release/night.py decides, and explains it.
+# If it fails, GitHub writes a mail to the person who has changed the line with "cron" last. docs/releasing.md says what to do.
 name: Nightly
-on: workflow_dispatch
+run-name: ${{ github.event_name == 'schedule' && 'Night' || 'Nightly, by hand' }}
+
+on:
+  schedule:
+    - cron: '23 5 * * *' # not at a full hour, because many others start then
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only the jobs and platforms whose names match this regular expression
+        type: string
+        default: ''
+      work:
+        description: This many times the usual amount of work for the exhaustive tests
+        type: number
+        default: 3
+      seed:
+        description: Seed for their random numbers (a new one if this is empty)
+        type: string
+        default: ''
+
 permissions: {}
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
 jobs:
-  nothing:
+  new:
+    name: Is there something new?
     runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      actions: read # what the last nights have found
+      contents: read
+    cache-mode: none
+    outputs:
+      run: ${{ steps.night.outputs.run }}
+      seed: ${{ steps.night.outputs.seed }}
     steps:
-      - run: echo "This workflow is still being written."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: night
+        run: ci/release/night.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED: ${{ inputs.seed }}
+
+  everything:
+    name: Everything
+    needs: new
+    if: needs.new.outputs.run == 'true'
+    permissions:
+      contents: read
+    uses: $/.github/workflows/everything.yml
+    with:
+      only: ${{ inputs.only }}
+      work: ${{ fromJSON(inputs.work || '3') }} # What somebody types in is text, but the other workflow only takes a number.
+      seed: ${{ needs.new.outputs.seed }}

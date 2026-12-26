@@ -95,7 +95,7 @@ impl<'a> Filler<'a> {
 
     /// Writes about `count` symbols, as long as the output has room.
     pub fn fill(&mut self, r: &mut Rng, s: &mut Stream, count: usize, max_out: usize) {
-        let (mut last, mut done, mut failed) = (None, usize::MAX, 0);
+        let (mut last_sym, mut last_match, mut done, mut failed) = (None, None, usize::MAX, 0);
         for _ in 0..count {
             let room = max_out.saturating_sub(s.out.len());
             failed = if s.out.len() == done { failed + 1 } else { 0 };
@@ -109,8 +109,8 @@ impl<'a> Filler<'a> {
                 continue;
             }
             let (literals, lengths) = (!self.literals.is_empty(), !self.lengths.is_empty() && !self.offsets.is_empty());
-            let sym = match (self.choice, last) {
-                (Choice::Repeat, Some((sym, _))) if !r.one_in(50) => sym,
+            let sym = match (self.choice, last_sym) {
+                (Choice::Repeat, Some(sym)) if !r.one_in(50) => sym,
                 (Choice::Fitting, _) => match self.litlen.as_ref().unwrap().pick(r) {
                     Some(s) => s,
                     None => continue,
@@ -127,13 +127,13 @@ impl<'a> Filler<'a> {
             };
             if sym < EOB {
                 s.literal(self.c, sym as u8);
-                last = Some((sym, None));
+                (last_sym, last_match) = (Some(sym), None);
                 continue;
             }
             if sym == EOB || sym > 285 {
                 continue;
             }
-            let again = last.and_then(|l| l.1).filter(|m: &Match| m.len_sym == sym && !r.one_in(100));
+            let again = last_match.filter(|m: &Match| m.len_sym == sym && !r.one_in(100));
             let Some(mut m) = again.or_else(|| self.any_match(r, sym)) else { continue };
             if done > 0 && r.one_in(self.far) {
                 // The first byte of the output, or of the window
@@ -153,7 +153,7 @@ impl<'a> Filler<'a> {
             }
             if m.len() <= room {
                 s.matched(self.c, m);
-                last = Some((sym, Some(m)));
+                (last_sym, last_match) = (Some(sym), Some(m));
             }
         }
     }
@@ -200,14 +200,19 @@ pub fn valid(r: &mut Rng, max_out: usize) -> Stream {
 
 /// A valid stream that is a single dynamic block with about so many bytes of output
 pub fn large_block(r: &mut Rng, size: usize) -> Stream {
-    let mut s = Stream::new();
-    let c = Codes::random(r);
-    s.begin(true, 2);
-    s.header(r, &c);
-    fill(r, &mut s, &c, size, size);
-    s.end(&c);
-    s.finish();
-    s
+    loop {
+        let mut s = Stream::new();
+        let c = Codes::random(r);
+        s.begin(true, 2);
+        s.header(r, &c);
+        fill(r, &mut s, &c, size, size);
+        // Some codes have nothing but the end, or no literal to start with.
+        if s.out.len() > size / 2 {
+            s.end(&c);
+            s.finish();
+            return s;
+        }
+    }
 }
 
 /// A valid stream with large blocks that have very short codes for a few symbols. In some of their parts there is nothing
@@ -618,6 +623,75 @@ pub fn fake_ends(r: &mut Rng, fakes: usize) -> Stream {
     let mut codes = None;
     block(r, &mut s, &mut codes, true, 10, usize::MAX);
     s.finish();
+    s
+}
+
+/// A valid stream of symbols that need many bits. A decoder loads some input, and then looks up as many symbols as there are in
+/// it at least. If it counts on one bit too few for them, only streams like these show it. That depends on the sizes of its
+/// tables, which can be others for short blocks. So codes of all lengths get their turn, all symbols of a kind have equally
+/// long ones, and there are many bits behind those of lengths and offsets.
+pub fn long_symbols(r: &mut Rng) -> Stream {
+    // A complete code where these symbols have so many bits, if there is one. Others fill it up.
+    let code = |num: usize, some: &[(usize, usize)]| {
+        let (mut len, mut left) = (vec![0u8; num], 1u32 << 15);
+        for &(sym, n) in some {
+            len[sym] = n as u8;
+            left = left.checked_sub(1 << (15 - n))?;
+        }
+        for n in (1..=15).filter(|n| left >> (15 - n) & 1 != 0) {
+            let sym = len.iter().position(|&n| n == 0)?;
+            len[sym] = n;
+        }
+        Some(Code::new(len))
+    };
+    let c = loop {
+        let (literals, end) = (r.range(9, 15), r.range(1, 15));
+        let lengths = if r.one_in(2) { literals } else { r.range(1, 15) };
+        let offsets = if r.one_in(2) { r.range(7, 9) } else { r.range(1, 15) };
+        let litlen = [(100, literals), (200, literals), (283, lengths), (284, lengths), (EOB, end)];
+        if let (Some(litlen), Some(offset)) = (code(286, &litlen), code(30, &[(28, offsets), (29, offsets)])) {
+            break Codes::dynamic(litlen, offset);
+        }
+    };
+    let mut s = Stream::new();
+    let mut data = vec![0; 32768];
+    r.fill(&mut data);
+    s.stored(false, 0, &data);
+    s.begin(true, 2);
+    s.header(r, &c);
+    let most = r.range(1, 5);
+    for _ in 0..r.pick(&[100, 1000]) {
+        for _ in 0..r.below(most) {
+            s.literal(&c, r.pick(&[100, 200]));
+        }
+        let (len_sym, len_extra) = (r.range(283, 284), r.below(1 << 5) as u32);
+        let (offset_sym, offset_extra) = (r.range(28, 29), r.below(1 << 13) as u32);
+        s.matched(&c, Match { len_sym, len_extra, offset_sym, offset_extra });
+    }
+    s.end(&c);
+    s.finish();
+    s
+}
+
+/// A gzip header with these flags, whose texts have up to `max` bytes
+pub fn gzip_header(r: &mut Rng, flags: u8, max: usize) -> Vec<u8> {
+    let mut s = vec![0; 10];
+    r.fill(&mut s[4..10]); // time, flags and system: anything goes
+    s[..4].copy_from_slice(&[0x1f, 0x8b, 8, flags]);
+    if flags & 4 != 0 {
+        let n = r.pick(&[0, 1, 5, 255, 256, 300, 700, 65535]).min(max);
+        s.extend([n as u8, (n >> 8) as u8]);
+        s.extend((0..n).map(|_| r.byte()));
+    }
+    for text in [8, 16] {
+        if flags & text != 0 {
+            s.extend((0..r.skewed(max)).map(|_| 1 + r.below(255) as u8));
+            s.push(0);
+        }
+    }
+    if flags & 2 != 0 {
+        s.extend((super::reference::crc32(&s) as u16).to_le_bytes());
+    }
     s
 }
 

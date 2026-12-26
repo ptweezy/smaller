@@ -1,6 +1,6 @@
 //! What must never happen has to be noticed when it does: these tests are about the others.
-#![cfg(all(unix, not(miri)))]
-use crate::util::harness::all_cases;
+#![cfg(all(any(unix, windows), not(miri)))]
+use crate::util::harness::{all_cases, program};
 use crate::util::memory::{Buffer, Place};
 use std::process::Command;
 use std::time::Duration;
@@ -35,9 +35,10 @@ fn accident() {
 #[test]
 fn accidents_are_reported() {
     // Two crashes, and something that hangs
-    let reports = [("20", "signal 1"), ("20", "signal 1"), ("5", "nothing has happened for 5 seconds")];
+    let crash = if cfg!(windows) { "exception 0xc0000005" } else { "signal 1" };
+    let reports = [("20", crash), ("20", crash), ("5", "nothing has happened for 5 seconds")];
     for (case, (patience, report)) in reports.into_iter().enumerate() {
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(program())
             .args(["itself::accident", "--exact", "--ignored", "--nocapture"])
             .env_remove("CASE")
             .env("ZMASH_PART", format!("{case}/3"))

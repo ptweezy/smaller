@@ -12,6 +12,8 @@
 use super::super::block::{Matches, Segment};
 use super::super::lanes::*;
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 use core::hint::{black_box, select_unpredictable as pick};
 
 /// The largest input, and the most new bytes in a segment of a stream that have to be compressed
@@ -85,6 +87,22 @@ const SET: [u64; 16] = {
 
 /// The way through a chunk ends here, instead of with the number of a match.
 const END: usize = LIST - 1;
+
+#[cfg(test)]
+impl Finder {
+    /// Puts junk into all that an earlier stream may have changed. The table has keys of any texts before.
+    pub(in crate::deflate) fn spoil(&mut self, junk: &mut Junk) {
+        spoil(self, junk);
+        self.len %= TEXT - BEFORE + 1;
+        self.base %= 0xffff - self.len;
+        for (slot, key) in self.table.iter_mut().enumerate() {
+            // There can also be something at the position behind the end.
+            let position = *key % (self.base + self.len + 1) as u32;
+            let hash = slot as u32 * 16 + (*key >> 28);
+            *key = if position == 0 { 0 } else { hash << 16 | position };
+        }
+    }
+}
 
 impl Finder {
     /// The matches of the last segment

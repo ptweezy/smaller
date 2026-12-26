@@ -1,0 +1,515 @@
+# Which platforms run.py tests, with which compiler and in which emulator. README.md explains it.
+#
+# "tool NAME ADDRESS SHA-256" is something that apt doesn't have.
+# "job NAME MACHINE NEEDS..." begins the platforms of one job of emulators.yml, and says what apt has to install there, which tools it
+#   gets, and which of the scripts here have to start something: alpine:s390x,ppc64le stands for "alpine.sh start s390x ppc64le".
+# Then come the platforms. A line that begins with a space belongs to the one before. The columns:
+#   platform   Rust's name, or several of them
+#   tests      all      all tests in Rust, and the package with programs in C
+#              package  only the package
+#              foreign  the package, with programs in C for Linux: its own system isn't at hand, but the CPU and the way to call
+#                       functions are the same
+#              bare     the package, with a program that needs no operating system (see bare/)
+#   compiler   for C, and for linking what Rust compiles. $lld is rustc's own linker, which knows all that rustc makes.
+#   emulator   The program's file name is added at the end, or in place of {}. "-": this machine's CPU can run it.
+#              "- or EMULATOR": some of GitHub's machines have a CPU that can run it, and others don't.
+#              "WHERE: COMMAND": this isn't QEMU. The list of platforms gets to know where it was.
+#   features   what the library should find out about this CPU. "without" and names of instructions: it mustn't use these.
+# "cpu MODEL | features | flags" is the platform above once more, on another CPU, but only its tests in Rust. With flags for rustc,
+# they are compiled for such a CPU, so that the library doesn't have to find out what it can do.
+
+tool zig      https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+# Ubuntu's package runsc is from 2024, so this is gVisor's own one.
+tool runsc    https://storage.googleapis.com/gvisor/releases/release/20261221.0/x86_64/gvisor.tar.zstd 185384be9823a7e01ed550149468e0ebdb280be48da710101b4559ff936088d4
+tool wasmtime https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b
+
+
+job x86 ubuntu-26.04 qemu-user zig gcc-multilib alpine:amd64,386
+# Ubuntu's C library needs AVX2. So these programs load the one of Alpine Linux, which works on all of these CPUs.
+x86_64-unknown-linux-musl
+    | all | zig cc -target x86_64-linux-musl -mcpu=x86_64 -dynamic | qemu-x86_64 -cpu qemu64 -L target/emulators/alpine/amd64 |
+# AMD's first 64-bit ones: SSE2, SSE3, and SSE4a with LZCNT and POPCNT
+cpu Opteron_G1 |
+cpu Opteron_G2 |
+cpu Opteron_G3 |
+# Bulldozer and Piledriver: AVX, but no AVX2 and no BMI2
+cpu Opteron_G4 | PCLMUL
+cpu Opteron_G5 | PCLMUL
+# Zen, and the one that Hygon has made of it
+cpu EPYC | BMI2 AVX2 PCLMUL
+cpu Dhyana | BMI2 AVX2
+cpu EPYC-Milan | BMI2 AVX2 PCLMUL
+cpu EPYC-Turin | BMI2 AVX2 PCLMUL
+# Zhaoxin
+cpu YongFeng | BMI2 AVX2 PCLMUL
+# Intel: SSE3, SSSE3, SSE4.1, SSE4.2 with POPCNT, PCLMULQDQ, AVX
+cpu kvm64 |
+cpu Conroe |
+cpu Penryn |
+cpu Nehalem |
+cpu Westmere | PCLMUL
+cpu SandyBridge | PCLMUL
+cpu IvyBridge | PCLMUL
+# AVX2 and BMI2. QEMU has neither AVX-512 nor VPCLMULQDQ, so the newer ones are the same without them.
+cpu Haswell | BMI2 AVX2 PCLMUL
+cpu Skylake-Client | BMI2 AVX2 PCLMUL
+cpu GraniteRapids | BMI2 AVX2 PCLMUL
+# Atoms, old and new
+cpu Denverton | PCLMUL
+cpu Snowridge | PCLMUL
+cpu SierraForest | BMI2 AVX2 PCLMUL
+# A Pentium from 2015: it says that it has BMI2, but that's wrong.
+cpu Skylake-Client,-avx | PCLMUL
+# Combinations that virtual machines can have
+cpu Haswell,-bmi2 | PCLMUL
+cpu Haswell,-avx2 | BMI2 PCLMUL
+cpu Haswell,-abm | PCLMUL
+cpu Haswell,-popcnt | PCLMUL
+cpu Haswell,-pclmulqdq | BMI2 AVX2
+cpu Haswell,-xsave | BMI2 PCLMUL
+# Everything that QEMU can do
+cpu max | BMI2 AVX2 PCLMUL
+# 32-bit
+i586-unknown-linux-musl
+    | all | zig cc -target x86-linux-musl -mcpu=pentium -static | qemu-i386 -cpu pentium
+i686-unknown-linux-musl
+    | all | zig cc -target x86-linux-musl -mcpu=pentium4 -dynamic | qemu-i386 -cpu coreduo -L target/emulators/alpine/386
+cpu n270
+cpu max
+i586-unknown-linux-gnu i686-unknown-linux-gnu
+    | all | gcc -m32 | -
+# These systems have no shared libraries. ci/packages/test.sh tests the packages for those that have, and for Clang's sanitizers.
+x86_64-fortanix-unknown-sgx x86_64-unknown-hermit x86_64-unknown-linux-none x86_64-unknown-motor x86_64-unknown-trusty
+    | foreign | gcc | -
+# The programs of these two only run at one address.
+x86_64-lynx-lynxos178 x86_64-unikraft-linux-musl
+    | foreign | gcc -no-pie | -
+
+job linux ubuntu-26.04 zig runsc bubblewrap gcc-x86-64-linux-gnux32 libc6-dev-x32-cross qemu-system-x86 x32
+# Other places on Linux. The programs are for its C library from 2012, which is the oldest that Rust still works with.
+x86_64-unknown-linux-gnu
+    | all | zig cc -target x86_64-linux-gnu.2.17
+    | CentOS 7: ci/emulators/elsewhere.sh docker.io/library/centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4
+x86_64-unknown-linux-gnu
+    | all | zig cc -target x86_64-linux-gnu.2.17
+    | Debian 8: ci/emulators/elsewhere.sh docker.io/library/debian:8@sha256:32ad5050caffb2c7e969dac873bce2c370015c2256ff984b70c1c08b3a2816a0
+x86_64-unknown-linux-gnu
+    | all | zig cc -target x86_64-linux-gnu.2.17 | gVisor: ci/emulators/elsewhere.sh gvisor
+x86_64-unknown-linux-gnu
+    | all | zig cc -target x86_64-linux-gnu.2.17 | Linux without /lib and /usr: ci/emulators/elsewhere.sh nothing
+# 32-bit addresses in 64-bit mode
+x86_64-unknown-linux-gnux32
+    | all | x86_64-linux-gnux32-gcc | the kernel of Debian 13: ci/emulators/x32.sh
+
+job arm64 ubuntu-26.04 qemu-user zig alpine:arm64,arm/v6,arm/v7 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+aarch64-unknown-linux-gnu
+    | all | aarch64-linux-gnu-gcc | qemu-aarch64 -cpu cortex-a57 -L /usr/aarch64-linux-gnu | CRC32 PMULL
+cpu cortex-a53 | CRC32 PMULL
+cpu cortex-a55 | CRC32 PMULL DOTPROD
+cpu cortex-a72 | CRC32 PMULL
+cpu a64fx | CRC32 PMULL
+cpu neoverse-n1 | CRC32 PMULL DOTPROD
+cpu neoverse-n2 | CRC32 PMULL SHA3 DOTPROD
+cpu neoverse-v1 | CRC32 PMULL SHA3 DOTPROD
+cpu max | CRC32 PMULL SHA3 DOTPROD
+# QEMU has no CPU without these extensions. So the library gets told that it can't use them, and this looks at all instructions.
+aarch64-unknown-linux-gnu
+    | package | aarch64-linux-gnu-gcc ci/emulators/no_features.c | qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu
+    | without crc32 pmull eor3 udot sdot
+aarch64-unknown-linux-musl
+    | all | zig cc -target aarch64-linux-musl -dynamic | qemu-aarch64 -cpu cortex-a35 -L target/emulators/alpine/arm64 | CRC32 PMULL
+aarch64_be-unknown-linux-musl
+    | all | zig cc -target aarch64_be-linux-musl -static | qemu-aarch64_be -cpu cortex-a53
+aarch64_be-unknown-linux-gnu aarch64_be-unknown-hermit aarch64_be-unknown-netbsd
+    | foreign | zig cc -target aarch64_be-linux-musl -static | qemu-aarch64_be -cpu cortex-a53
+# 32-bit ARM, each on one of the oldest CPUs that it is for
+armv5te-unknown-linux-musleabi
+    | all | zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static ci/emulators/sync.c | qemu-arm -cpu arm926
+arm-unknown-linux-musleabi
+    | all | zig cc -target arm-linux-musleabi -mcpu=arm1136j_s -static | qemu-arm -cpu arm1136
+arm-unknown-linux-musleabihf
+    | all | zig cc -target arm-linux-musleabihf -mcpu=arm1176jzf_s -dynamic | qemu-arm -cpu arm1176 -L target/emulators/alpine/arm/v6
+armv7-unknown-linux-musleabi
+    | all | zig cc -target arm-linux-musleabi -mcpu=cortex_a8 -static | qemu-arm -cpu cortex-a8
+armv7-unknown-linux-musleabihf
+    | all | zig cc -target arm-linux-musleabihf -mcpu=cortex_a9 -dynamic | qemu-arm -cpu cortex-a9 -L target/emulators/alpine/arm/v7
+thumbv7neon-unknown-linux-musleabihf
+    | all | zig cc -target arm-linux-musleabihf -mcpu=cortex_a15 -dynamic | qemu-arm -cpu cortex-a15 -L target/emulators/alpine/arm/v7
+armv4t-unknown-linux-gnueabi
+    | foreign | zig cc -target arm-linux-musleabi -mcpu=arm7tdmi -static ci/emulators/sync.c | qemu-arm -cpu ti925t
+armv5te-unknown-linux-uclibceabi
+    | foreign | zig cc -target arm-linux-musleabi -mcpu=arm926ej_s -static ci/emulators/sync.c | qemu-arm -cpu arm926
+armeb-unknown-linux-gnueabi
+    | foreign | zig cc -target armeb-linux-musleabi -mcpu=cortex_a53 -static | qemu-armeb -cpu max
+armv6-unknown-freebsd armv6-unknown-netbsd-eabihf armv6k-nintendo-3ds
+    | foreign | zig cc -target arm-linux-musleabihf -mcpu=arm1176jzf_s -static | qemu-arm -cpu arm1176
+armv7-unknown-linux-ohos armv7-unknown-linux-uclibceabi armv7-unknown-trusty armv7a-kmc-solid_asp3-eabi
+    | foreign | zig cc -target arm-linux-musleabi -mcpu=cortex_a8 -static | qemu-arm -cpu cortex-a8
+armv7-rtems-eabihf armv7-sony-vita-newlibeabihf armv7-unknown-freebsd armv7-unknown-linux-uclibceabihf armv7-unknown-netbsd-eabihf
+    armv7-wrs-vxworks-eabihf armv7a-kmc-solid_asp3-eabihf thumbv7a-vex-v5
+    | foreign | zig cc -target arm-linux-musleabihf -mcpu=cortex_a9 -static | qemu-arm -cpu cortex-a9
+
+job arm ubuntu-26.04-arm qemu-user termux gcc-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-arm-linux-gnueabi libc6-dev-armel-cross
+# Real CPUs. Some of GitHub's can still run 32-bit programs.
+armv7-unknown-linux-gnueabihf thumbv7neon-unknown-linux-gnueabihf
+    | all | arm-linux-gnueabihf-gcc -Wl,-rpath,/usr/arm-linux-gnueabihf/lib,-I,/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 | - or qemu-arm
+armv7-unknown-linux-gnueabi armv5te-unknown-linux-gnueabi armv4t-unknown-linux-gnueabi
+    | all | arm-linux-gnueabi-gcc -Wl,-rpath,/usr/arm-linux-gnueabi/lib,-I,/usr/arm-linux-gnueabi/lib/ld-linux.so.3 | - or qemu-arm
+# ARMv6 has barriers of its own. A 64-bit kernel imitates them, and that breaks the "ldrex, barrier, strex" that rustc makes: it
+# never succeeds, so channels of the standard library wait for ever. (Ubuntu's library for the first one needs ARMv7.)
+arm-unknown-linux-gnueabihf
+    | all | arm-linux-gnueabihf-gcc | qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
+arm-unknown-linux-gnueabi
+    | all | arm-linux-gnueabi-gcc | qemu-arm -cpu arm1136 -L /usr/arm-linux-gnueabi
+armv7-oe-linux-gnueabihf
+    | package | arm-linux-gnueabihf-gcc -Wl,-rpath,/usr/arm-linux-gnueabihf/lib,-I,/usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 | - or qemu-arm
+aarch64-oe-linux-gnu
+    | package | gcc | -
+# Android's own C library and dynamic linker, on this CPU
+aarch64-linux-android
+    | all | ci/emulators/termux.sh cc | Android libraries in Termux: ci/emulators/termux.sh run
+aarch64-kmc-solid_asp3 aarch64-nintendo-switch-freestanding aarch64-unknown-helenos aarch64-unknown-hermit
+    aarch64-unknown-illumos aarch64-unknown-l4re-uclibc aarch64-unknown-linux-ohos aarch64-unknown-managarm-mlibc
+    aarch64-unknown-netbsd aarch64-unknown-nto-qnx700 aarch64-unknown-nto-qnx710 aarch64-unknown-nto-qnx710_iosock
+    aarch64-unknown-qnx aarch64-unknown-redox aarch64-unknown-teeos aarch64-unknown-trusty aarch64-wrs-vxworks
+    | foreign | gcc | -
+# These two ask their system for the features of the CPU with a function that Linux doesn't have.
+aarch64-unknown-freebsd aarch64-unknown-openbsd
+    | foreign | gcc ci/emulators/elf_aux_info.c | -
+
+job riscv ubuntu-26.04 qemu-user zig alpine:riscv64 gcc-riscv64-linux-gnu libc6-dev-riscv64-cross gcc-loongarch64-linux-gnu libc6-dev-loong64-cross
+# One of the first real ones for Linux: it has nothing but the basic instructions.
+riscv64gc-unknown-linux-musl
+    | all | zig cc -target riscv64-linux-musl -mcpu=baseline_rv64 -dynamic | qemu-riscv64 -cpu sifive-u54 -L target/emulators/alpine/riscv64
+# With vectors and bit manipulation: first only in the CPU, then also in the code
+cpu rv64,v=true,zba=true,zbb=true,zbs=true
+cpu rv64,v=true,zba=true,zbb=true,zbs=true | | -Ctarget-feature=+v,+zba,+zbb,+zbs
+# Ubuntu's C library needs the newest kind of these CPUs.
+riscv64gc-unknown-linux-gnu riscv64a23-unknown-linux-gnu
+    | all | riscv64-linux-gnu-gcc | qemu-riscv64 -cpu rva23s64 -L /usr/riscv64-linux-gnu
+riscv64-oe-linux-gnu
+    | package | riscv64-linux-gnu-gcc | qemu-riscv64 -cpu rva23s64 -L /usr/riscv64-linux-gnu
+riscv32gc-unknown-linux-musl
+    | all | zig cc -target riscv32-linux-musl -mcpu=baseline_rv32 -static | qemu-riscv32 -cpu rv32,zba=false,zbb=false,zbc=false,zbs=false
+cpu rv32,v=true,zba=true,zbb=true,zbs=true | | -Ctarget-feature=+v,+zba,+zbb,+zbs
+riscv32gc-unknown-linux-gnu riscv32-wrs-vxworks
+    | foreign | zig cc -target riscv32-linux-musl -mcpu=baseline_rv32 -static | qemu-riscv32 -cpu rv32,zba=false,zbb=false,zbc=false,zbs=false
+riscv64-wrs-vxworks riscv64gc-unknown-freebsd riscv64gc-unknown-hermit riscv64gc-unknown-managarm-mlibc riscv64gc-unknown-netbsd
+    riscv64gc-unknown-openbsd riscv64gc-unknown-redox
+    | foreign | zig cc -target riscv64-linux-musl -mcpu=baseline_rv64 -static | qemu-riscv64 -cpu sifive-u54
+loongarch64-unknown-linux-gnu
+    | all | loongarch64-linux-gnu-gcc | qemu-loongarch64 -cpu la464 -L /usr/loongarch64-linux-gnu
+cpu la464 | | -Ctarget-feature=+lsx,+lasx
+loongarch64-unknown-linux-musl
+    | all | zig cc -target loongarch64-linux-musl -static | qemu-loongarch64 -cpu la464
+loongarch64-unknown-linux-ohos
+    | foreign | zig cc -target loongarch64-linux-musl -static | qemu-loongarch64 -cpu la464
+# Qualcomm's signal processors
+hexagon-unknown-linux-musl
+    | all | zig cc -target hexagon-linux-musl -static | qemu-hexagon
+hexagon-unknown-none-elf hexagon-unknown-qurt
+    | foreign | zig cc -target hexagon-linux-musl -static | qemu-hexagon
+
+job others ubuntu-26.04 qemu-user zig alpine:s390x,ppc64le gcc-s390x-linux-gnu libc6-dev-s390x-cross gcc-powerpc-linux-gnu libc6-dev-powerpc-cross
+    gcc-powerpc64-linux-gnu libc6-dev-ppc64-cross gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
+    gcc-sparc64-linux-gnu libc6-dev-sparc64-cross gcc-multilib-sparc64-linux-gnu
+# IBM Z, big-endian. The packages are for the z10, which has no vectors yet.
+s390x-unknown-linux-gnu
+    | all | s390x-linux-gnu-gcc | qemu-s390x -L /usr/s390x-linux-gnu
+s390x-unknown-linux-musl
+    | all | zig cc -target s390x-linux-musl -mcpu=z10 -dynamic | qemu-s390x -cpu max,vx=off,vxeh=off -L target/emulators/alpine/s390x
+cpu max | | -Ctarget-cpu=z15
+s390x-unknown-none-softfloat
+    | foreign | zig cc -target s390x-linux-musl -mcpu=z10 -static | qemu-s390x -cpu max,vx=off,vxeh=off
+# POWER, big- and little-endian
+powerpc-unknown-linux-gnu
+    | all | powerpc-linux-gnu-gcc | qemu-ppc -cpu 7400 -L /usr/powerpc-linux-gnu
+powerpc-unknown-linux-musl
+    | all | zig cc -target powerpc-linux-musleabihf -mcpu=ppc -static | qemu-ppc -cpu 603
+powerpc-unknown-freebsd powerpc-unknown-helenos powerpc-unknown-netbsd powerpc-unknown-openbsd powerpc-wrs-vxworks
+    | foreign | zig cc -target powerpc-linux-musleabihf -mcpu=ppc -static | qemu-ppc -cpu 603
+powerpc-unknown-linux-gnuspe powerpc-unknown-linux-muslspe powerpc-wrs-vxworks-spe
+    | foreign | zig cc -target powerpc-linux-musleabi -mcpu=e500 -static | qemu-ppc -cpu e500v2
+powerpc64-unknown-linux-gnu
+    | all | powerpc64-linux-gnu-gcc | qemu-ppc64 -cpu power7 -L /usr/powerpc64-linux-gnu
+powerpc64-unknown-linux-musl
+    | all | zig cc -target powerpc64-linux-musl -mcpu=ppc64 -static | qemu-ppc64 -cpu 970
+cpu power10 | | -Ctarget-cpu=pwr10
+powerpc64-unknown-linux-gnuelfv2 powerpc64-unknown-freebsd powerpc64-unknown-openbsd
+    | foreign | zig cc -target powerpc64-linux-musl -mcpu=ppc64 -static | qemu-ppc64 -cpu 970
+powerpc64-sony-ps3 powerpc64-wrs-vxworks
+    | foreign | powerpc64-linux-gnu-gcc | qemu-ppc64 -cpu power7 -L /usr/powerpc64-linux-gnu
+powerpc64le-unknown-linux-gnu
+    | all | powerpc64le-linux-gnu-gcc | qemu-ppc64le -cpu power10 -L /usr/powerpc64le-linux-gnu
+powerpc64le-unknown-linux-musl
+    | all | zig cc -target powerpc64le-linux-musl -mcpu=pwr8 -dynamic | qemu-ppc64le -cpu power8 -L target/emulators/alpine/ppc64le
+cpu power10 | | -Ctarget-cpu=pwr10
+powerpc64le-unknown-freebsd
+    | foreign | zig cc -target powerpc64le-linux-musl -mcpu=pwr8 -static | qemu-ppc64le -cpu power8
+# SPARC, big-endian. The 32-bit C library isn't where programs and QEMU look for it.
+sparc64-unknown-linux-gnu
+    | all | sparc64-linux-gnu-gcc | qemu-sparc64 -L /usr/sparc64-linux-gnu
+sparc64-unknown-helenos sparc64-unknown-netbsd sparc64-unknown-openbsd sparcv9-sun-solaris
+    | foreign | sparc64-linux-gnu-gcc | qemu-sparc64 -L /usr/sparc64-linux-gnu
+sparc-unknown-linux-gnu
+    | all | sparc64-linux-gnu-gcc -m32 -Wl,-rpath,/usr/sparc64-linux-gnu/lib32,--dynamic-linker=/usr/sparc64-linux-gnu/lib32/ld-linux.so.2 | qemu-sparc32plus
+# Rust thinks of the first 32-bit ones here.
+sparc-unknown-none-elf
+    | foreign | sparc64-linux-gnu-gcc -m32 -Wl,-rpath,/usr/sparc64-linux-gnu/lib32,--dynamic-linker=/usr/sparc64-linux-gnu/lib32/ld-linux.so.2
+    | qemu-sparc32plus
+
+job mips ubuntu-24.04 qemu-user zig gcc-mips-linux-gnu libc6-dev-mips-cross gcc-mipsel-linux-gnu libc6-dev-mipsel-cross
+    gcc-mips64-linux-gnuabi64 libc6-dev-mips64-cross gcc-mips64el-linux-gnuabi64 libc6-dev-mips64el-cross
+    gcc-mipsisa32r6-linux-gnu libc6-dev-mipsr6-cross gcc-mipsisa32r6el-linux-gnu libc6-dev-mipsr6el-cross
+    gcc-mipsisa64r6-linux-gnuabi64 libc6-dev-mips64r6-cross gcc-mipsisa64r6el-linux-gnuabi64 libc6-dev-mips64r6el-cross
+    qemu-system-x86 ovmf-ia32 clang lld
+# Newer versions of Ubuntu have no compilers for MIPS any more, and no firmware for 32-bit PCs. The C library wants to be able to
+# run code on the stack. rustc's linker only allows that if it is asked.
+mips-unknown-linux-gnu
+    | all | mips-linux-gnu-gcc -Wl,-z,execstack | qemu-mips -cpu 74Kf -L /usr/mips-linux-gnu
+mipsel-unknown-linux-gnu
+    | all | mipsel-linux-gnu-gcc -Wl,-z,execstack | qemu-mipsel -cpu 74Kf -L /usr/mipsel-linux-gnu
+mips64-unknown-linux-gnuabi64
+    | all | mips64-linux-gnuabi64-gcc -Wl,-z,execstack | qemu-mips64 -cpu MIPS64R2-generic -L /usr/mips64-linux-gnuabi64
+mips64el-unknown-linux-gnuabi64
+    | all | mips64el-linux-gnuabi64-gcc -Wl,-z,execstack | qemu-mips64el -cpu MIPS64R2-generic -L /usr/mips64el-linux-gnuabi64
+# Release 6 has other instructions, and doesn't run programs for the ones before.
+mipsisa32r6-unknown-linux-gnu
+    | all | mipsisa32r6-linux-gnu-gcc -Wl,-z,execstack | qemu-mips -cpu mips32r6-generic -L /usr/mipsisa32r6-linux-gnu
+mipsisa32r6el-unknown-linux-gnu
+    | all | mipsisa32r6el-linux-gnu-gcc -Wl,-z,execstack | qemu-mipsel -cpu mips32r6-generic -L /usr/mipsisa32r6el-linux-gnu
+mipsisa64r6-unknown-linux-gnuabi64
+    | all | mipsisa64r6-linux-gnuabi64-gcc -Wl,-z,execstack | qemu-mips64 -cpu I6400 -L /usr/mipsisa64r6-linux-gnuabi64
+mipsisa64r6el-unknown-linux-gnuabi64
+    | all | mipsisa64r6el-linux-gnuabi64-gcc -Wl,-z,execstack | qemu-mips64el -cpu I6500 -L /usr/mipsisa64r6el-linux-gnuabi64
+mips-unknown-linux-musl
+    | all | zig cc -target mips-linux-musleabi -mcpu=mips32r2+soft_float -static | qemu-mips -cpu 24Kf
+mipsel-unknown-linux-musl
+    | all | zig cc -target mipsel-linux-musleabi -mcpu=mips32r2+soft_float -static | qemu-mipsel -cpu 24Kf
+mips64-unknown-linux-muslabi64
+    | all | zig cc -target mips64-linux-muslabi64 -mcpu=mips64r2 -static | qemu-mips64 -cpu MIPS64R2-generic
+mips64el-unknown-linux-muslabi64
+    | all | zig cc -target mips64el-linux-muslabi64 -mcpu=mips64r2 -static | qemu-mips64el -cpu MIPS64R2-generic
+mips-unknown-linux-uclibc mips-mti-none-elf
+    | foreign | zig cc -target mips-linux-musleabi -mcpu=mips32r2+soft_float -static | qemu-mips -cpu 24Kf
+mipsel-unknown-linux-uclibc mipsel-mti-none-elf mipsel-unknown-none mipsel-unknown-netbsd mipsel-sony-psx
+    | foreign | zig cc -target mipsel-linux-musleabi -mcpu=mips32r2+soft_float -static | qemu-mipsel -cpu 24Kf
+# The first of these only has 32-bit floating-point numbers, the second none. The library doesn't use any. But only GNU's linker
+# puts it into programs that do.
+mipsel-sony-psp
+    | foreign | mipsel-linux-gnu-gcc | qemu-mipsel -cpu 24Kf -L /usr/mipsel-linux-gnu
+mips64-openwrt-linux-musl
+    | foreign | mips64-linux-gnuabi64-gcc | qemu-mips64 -cpu MIPS64R2-generic -L /usr/mips64-linux-gnuabi64
+i686-unknown-uefi
+    | bare | clang --target=i686-unknown-windows -mno-stack-arg-probe
+    | qemu-system-i386 -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF32_CODE_4M.fd -serial stdio -drive format=raw,file=fat:rw:{}
+
+job bare ubuntu-26.04 qemu-user qemu-system-arm qemu-system-misc qemu-system-riscv qemu-system-x86 gcc-arm-none-eabi gcc-riscv64-unknown-elf
+    gcc-aarch64-linux-gnu clang lld ovmf qemu-efi-aarch64
+# Cortex-M: the program is at CODE, and its memory at DATA. No machine of QEMU has a Cortex-M0 and enough memory for the test,
+# so this one only gets the CPU (USER_MODE), as do others below.
+thumbv6m-none-eabi thumbv6m-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m0 -DUSER_MODE -Wl,--defsym=CODE=0x100000
+    | qemu-arm -cpu cortex-m0 {}
+thumbv7m-none-eabi thumbv7m-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m3 -Wl,--defsym=CODE=0,--defsym=DATA=0x21000000
+    | qemu-system-arm -M mps2-an385 -kernel {}
+thumbv7em-none-eabi thumbv7em-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m4 -mfloat-abi=soft -Wl,--defsym=CODE=0,--defsym=DATA=0x21000000
+    | qemu-system-arm -M mps2-an386 -kernel {}
+thumbv7em-none-eabihf thumbv7em-nuttx-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m7 -mfloat-abi=hard -mfpu=fpv5-d16 -Wl,--defsym=CODE=0,--defsym=DATA=0x60000000
+    | qemu-system-arm -M mps2-an500 -kernel {}
+thumbv8m.base-none-eabi thumbv8m.base-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m23 -Wl,--defsym=CODE=0x10000000,--defsym=DATA=0x80000000
+    | qemu-system-arm -M mps2-an505 -kernel {}
+thumbv8m.main-none-eabi thumbv8m.main-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m33 -mfloat-abi=soft -Wl,--defsym=CODE=0x10000000,--defsym=DATA=0x80000000
+    | qemu-system-arm -M mps2-an505 -kernel {}
+thumbv8m.main-none-eabihf thumbv8m.main-nuttx-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-m55 -mfloat-abi=hard -Wl,--defsym=CODE=0,--defsym=DATA=0x70000000
+    | qemu-system-arm -M mps3-an547 -kernel {}
+# Older ARM CPUs
+armv4t-none-eabi
+    | bare | arm-none-eabi-gcc -marm -mcpu=arm7tdmi -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu ti925t {}
+thumbv4t-none-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=arm7tdmi -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu ti925t {}
+armv5te-none-eabi
+    | bare | arm-none-eabi-gcc -marm -mcpu=arm926ej-s -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu arm926 {}
+thumbv5te-none-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=arm926ej-s -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu arm926 {}
+armv6-none-eabi
+    | bare | arm-none-eabi-gcc -marm -mcpu=arm1176jz-s -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu arm1176 {}
+armv6-none-eabihf
+    | bare | arm-none-eabi-gcc -marm -mcpu=arm1176jzf-s -mfloat-abi=hard -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu arm1176 {}
+thumbv6-none-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=arm1176jz-s -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu arm1176 {}
+# Cortex-R, also big-endian
+armv7r-none-eabi
+    | bare | arm-none-eabi-gcc -marm -mcpu=cortex-r5 -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-r5f {}
+armv7r-none-eabihf
+    | bare | arm-none-eabi-gcc -marm -mcpu=cortex-r5 -mfloat-abi=hard -mfpu=vfpv3-d16 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-r5f {}
+thumbv7r-none-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-r5 -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-r5f {}
+thumbv7r-none-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-r5 -mfloat-abi=hard -mfpu=vfpv3-d16 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-r5f {}
+armebv7r-none-eabi
+    | bare | clang --target=armebv7r-none-eabi -mcpu=cortex-r5 -mfloat-abi=soft -Wl,--be8 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-armeb -cpu cortex-r5f {}
+armebv7r-none-eabihf
+    | bare | clang --target=armebv7r-none-eabihf -mcpu=cortex-r5 -mfloat-abi=hard -Wl,--be8 -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-armeb -cpu cortex-r5f {}
+armv8r-none-eabihf
+    | bare | arm-none-eabi-gcc -marm -mcpu=cortex-r52 -mfloat-abi=hard -Wl,--defsym=CODE=0x20000000 | qemu-system-arm -M mps3-an536 -kernel {}
+thumbv8r-none-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-r52 -mfloat-abi=hard -Wl,--defsym=CODE=0x20000000 | qemu-system-arm -M mps3-an536 -kernel {}
+# Cortex-A
+armv7a-none-eabi armv7a-nuttx-eabi
+    | bare | arm-none-eabi-gcc -marm -mcpu=cortex-a7 -mfloat-abi=soft -mno-unaligned-access -Wl,--defsym=CODE=0x40100000
+    | qemu-system-arm -M virt -cpu cortex-a7 -kernel {}
+armv7a-none-eabihf armv7a-nuttx-eabihf
+    | bare | arm-none-eabi-gcc -marm -mcpu=cortex-a7 -mfloat-abi=hard -mno-unaligned-access -Wl,--defsym=CODE=0x40100000
+    | qemu-system-arm -M virt -cpu cortex-a7 -kernel {}
+thumbv7a-none-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-a15 -mfloat-abi=soft -mno-unaligned-access -Wl,--defsym=CODE=0x40100000
+    | qemu-system-arm -M virt -cpu cortex-a15 -kernel {}
+thumbv7a-none-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -mno-unaligned-access -Wl,--defsym=CODE=0x40100000
+    | qemu-system-arm -M virt -cpu cortex-a15 -kernel {}
+# These use addresses that aren't aligned. In a computer, the CPU only allows that after its MMU was turned on.
+thumbv7a-nuttx-eabi
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-a15 -mfloat-abi=soft -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-a15 {}
+thumbv7a-nuttx-eabihf
+    | bare | arm-none-eabi-gcc -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-arm -cpu cortex-a15 {}
+aarch64-unknown-none aarch64-unknown-nuttx
+    | bare | aarch64-linux-gnu-gcc -static -mstrict-align -Wl,--defsym=CODE=0x40100000
+    | qemu-system-aarch64 -M virt -cpu cortex-a53 -kernel {}
+aarch64-unknown-none-softfloat
+    | bare | aarch64-linux-gnu-gcc -static -mstrict-align -mgeneral-regs-only -Wl,--defsym=CODE=0x40100000
+    | qemu-system-aarch64 -M virt -cpu cortex-a72 -kernel {}
+aarch64v8r-unknown-none
+    | bare | clang --target=aarch64-none-elf -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64 -cpu max {}
+aarch64v8r-unknown-none-softfloat
+    | bare | clang --target=aarch64-none-elf -mgeneral-regs-only -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64 -cpu max {}
+aarch64_be-unknown-none-softfloat
+    | bare | clang --target=aarch64_be-none-elf -mgeneral-regs-only -DUSER_MODE -Wl,--defsym=CODE=0x100000 | qemu-aarch64_be -cpu cortex-a53 {}
+# RISC-V, each on a CPU that can do no more than what it was compiled for
+riscv32e-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32e -mabi=ilp32e -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32e,zicsr=true -kernel {}
+riscv32em-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32em -mabi=ilp32e -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32e,zicsr=true,m=true -kernel {}
+riscv32emc-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32emc -mabi=ilp32e -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32e,zicsr=true,m=true,c=true -kernel {}
+riscv32i-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32i -mabi=ilp32 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true -kernel {}
+riscv32im-unknown-none-elf riscv32im-risc0-zkvm-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true -kernel {}
+riscv32ima-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32ima -mabi=ilp32 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true,a=true -kernel {}
+riscv32imc-unknown-none-elf riscv32imc-esp-espidf riscv32imc-unknown-nuttx-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32imc -mabi=ilp32 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true,c=true -kernel {}
+riscv32imac-unknown-none-elf riscv32imac-esp-espidf riscv32imac-unknown-nuttx-elf riscv32imac-unknown-xous-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32imac -mabi=ilp32 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true,a=true,c=true -kernel {}
+riscv32imfc-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32imfc -mabi=ilp32f -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true,f=true,c=true -kernel {}
+riscv32imafc-unknown-none-elf riscv32imafc-esp-espidf riscv32imafc-unknown-nuttx-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv32imafc -mabi=ilp32f -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv32 -M virt -bios none -cpu rv32i,zicsr=true,m=true,a=true,f=true,c=true -kernel {}
+riscv64im-unknown-none-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv64im -mabi=lp64 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv64 -M virt -bios none -cpu rv64i,zicsr=true,m=true -kernel {}
+riscv64imac-unknown-none-elf riscv64imac-unknown-nuttx-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv64imac -mabi=lp64 -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv64 -M virt -bios none -cpu rv64i,zicsr=true,m=true,a=true,c=true -kernel {}
+riscv64gc-unknown-none-elf riscv64gc-unknown-nuttx-elf
+    | bare | riscv64-unknown-elf-gcc -march=rv64gc -mabi=lp64d -mcmodel=medany -Wl,--defsym=CODE=0x80000000
+    | qemu-system-riscv64 -M virt -bios none -cpu sifive-u54 -kernel {}
+# Fuchsia's code keeps the return addresses in a second stack, too, whose address is in a register that has another use on Linux.
+aarch64-unknown-fuchsia
+    | bare | aarch64-linux-gnu-gcc -static -ffixed-x18 -DSHADOW_STACK -DUSER_MODE -Wl,--defsym=CODE=0x100000
+    | qemu-aarch64 -cpu cortex-a53 {}
+riscv64gc-unknown-fuchsia
+    | bare | riscv64-unknown-elf-gcc -march=rv64gc -mabi=lp64d -mcmodel=medany -Wl,--no-relax -DSHADOW_STACK -DUSER_MODE -Wl,--defsym=CODE=0x100000
+    | qemu-riscv64 -cpu rv64,v=true {}
+# This one signs return addresses and pointers to functions. (rustc's LLVM is newer than Ubuntu's, and signs two more kinds.)
+aarch64-unknown-linux-pauthtest
+    | bare | clang --target=aarch64-unknown-linux-pauthtest ci/emulators/no_features.c -fptrauth-init-fini-address-discrimination
+             -fptrauth-type-info-vtable-pointer-discrimination -static --ld-path=$lld -DUSER_MODE -Wl,--defsym=CODE=0x100000
+    | qemu-aarch64 -cpu max {}
+# LoongArch. (For clang, this has to be Linux, or it doesn't find the linker.)
+# QEMU starts programs with some code of its own, which is for 64-bit CPUs. So here the program gets loaded without it.
+loongarch32-unknown-none-softfloat
+    | bare | clang --target=loongarch32-unknown-linux-gnu -static -mabi=ilp32s -msoft-float --ld-path=$lld -Wl,--defsym=CODE=0x200000
+    | qemu-system-loongarch64 -M virt -cpu la132 -serial stdio -device loader,file={},cpu-num=0
+# That CPU has no floating-point registers. But the 64-bit ones know all instructions of the 32-bit ones.
+loongarch32-unknown-none
+    | bare | clang --target=loongarch32-unknown-linux-gnu -static -mabi=ilp32d -mdouble-float --ld-path=$lld -Wl,--defsym=CODE=0x200000
+    | qemu-system-loongarch64 -M virt -cpu la464 -serial stdio -kernel {}
+loongarch64-unknown-none
+    | bare | clang --target=loongarch64-unknown-linux-gnu -static -mabi=lp64d --ld-path=$lld -Wl,--defsym=CODE=0x200000
+    | qemu-system-loongarch64 -M virt -cpu la464 -serial stdio -kernel {}
+loongarch64-unknown-none-softfloat
+    | bare | clang --target=loongarch64-unknown-linux-gnu -static -mabi=lp64s -msoft-float --ld-path=$lld -Wl,--defsym=CODE=0x200000
+    | qemu-system-loongarch64 -M virt -cpu la464 -serial stdio -kernel {}
+# PCs. Ubuntu's compiler makes programs for new CPUs, unless it hears something else.
+x86_64-unknown-none
+    | bare | gcc -march=x86-64 -static -no-pie -fno-pic -mno-red-zone -mgeneral-regs-only -fcf-protection=none -Wl,--defsym=CODE=0x100000
+    | qemu-system-x86_64 -device isa-debug-exit,iobase=0xf4,iosize=4 -debugcon stdio -kernel {}
+x86_64-unknown-uefi
+    | bare | clang --target=x86_64-unknown-windows -mno-red-zone -mno-stack-arg-probe
+    | qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -serial stdio -drive format=raw,file=fat:rw:{}
+aarch64-unknown-uefi
+    | bare | clang --target=aarch64-unknown-windows
+    | qemu-system-aarch64 -M virt -cpu cortex-a57 -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd -serial stdio -drive if=virtio,format=raw,file=fat:rw:{}
+
+job wasm ubuntu-26.04 clang lld wasmtime zig emscripten
+# Without any system: JavaScript only has to print something.
+wasm32v1-none
+    | bare | clang --target=wasm32-unknown-unknown -mcpu=mvp | Node: node ci/emulators/bare/wasm.mjs {}
+wasm32-unknown-unknown
+    | bare | clang --target=wasm32-unknown-unknown | Node: node ci/emulators/bare/wasm.mjs {}
+wasm64-unknown-unknown
+    | bare | clang --target=wasm64-unknown-unknown | Node: node ci/emulators/bare/wasm.mjs {}
+# With WASI. The programs in C are always for its first version.
+wasm32-wasip1
+    | all | zig cc -target wasm32-wasi | Wasmtime: wasmtime run -S inherit-env=y --dir=.
+cpu any | | -Ctarget-feature=+simd128
+wasm32-wasip1
+    | all | zig cc -target wasm32-wasi | Node: node --no-warnings ci/emulators/wasi.mjs
+cpu any | | -Ctarget-feature=+simd128
+# (Wasmtime doesn't have these threads any more.)
+wasm32-wasip1-threads
+    | all | zig cc -target wasm32-wasi -mcpu=generic+atomics+bulk_memory | Node: node --no-warnings ci/emulators/wasi.mjs
+wasm32-wasip2
+    | all | zig cc -target wasm32-wasi | Wasmtime: wasmtime run -S inherit-env=y --dir=.
+wasm32-wasip3
+    | all | zig cc -target wasm32-wasi ci/emulators/stack_pointer.c
+    | Wasmtime: wasmtime run -W component-model-async=y -S p3=y,inherit-env=y --dir=.
+wasm32-wali-linux-musl
+    | foreign | zig cc -target wasm32-wasi | Wasmtime: wasmtime run
+wasm32-unknown-emscripten
+    | package | emcc | Node: node
+
+job android ubuntu-26.04 qemu-user android:35
+# A whole Android system
+x86_64-linux-android
+    | all | x86_64-linux-android24-clang | Android 15: ci/emulators/android.sh
+# Programs that are linked with all of Android's C library run on Linux, too. That library contains parts of Rust's standard
+# library, so the tests have a few functions twice (muldefs).
+x86_64-linux-android
+    | all | x86_64-linux-android24-clang -static -Wl,-z,muldefs | -
+i686-linux-android
+    | all | i686-linux-android24-clang -static -Wl,-z,muldefs | -
+aarch64-linux-android
+    | all | aarch64-linux-android24-clang -static -Wl,-z,muldefs | qemu-aarch64 -cpu cortex-a76 | CRC32 PMULL DOTPROD
+arm-linux-androideabi armv7-linux-androideabi thumbv7neon-linux-androideabi
+    | all | armv7a-linux-androideabi24-clang -static -Wl,-z,muldefs | qemu-arm -cpu cortex-a15
+riscv64-linux-android
+    | all | riscv64-linux-android37-clang -static -Wl,-z,muldefs | qemu-riscv64 -cpu rva22s64,v=true

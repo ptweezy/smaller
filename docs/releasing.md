@@ -1,0 +1,185 @@
+# How to make a release
+
+You choose a version, write down what is new, and push a tag. GitHub's machines then build the packages for all platforms, test
+them, and make a draft of the release. You look at the draft, and publish it. Nobody else sees the draft before that, but the runs
+on GitHub, their logs and the packages in them are public all the time, as for every push.
+
+Everything that a release does also happens in a rehearsal, and in every night in which something is new. So when the last night
+was green, a release is mostly waiting.
+
+## Once, before the first release
+
+These settings make a release safer. Only an owner of the repository can change them, and nothing here needs them to work.
+
+| Where | What | Why |
+|---|---|---|
+| Settings, General, Releases | Enable release immutability | Nobody can change the files of a published release or move its tag, also not somebody who has stolen a password. The text can still be changed. It only counts for releases that are made afterwards. |
+| Settings, Rules, Rulesets, a new one for tags | `v*`: restrict updates and deletions | The same for the time before it is published. You then have to switch it off to delete the tag of a release that went wrong. |
+| Settings, Actions, General | Require actions to be pinned to a full-length commit SHA | They are, and this way it stays so. |
+| Settings, Actions, General | Require approval for all external contributors | Nobody can use our machines with a pull request before you have had a look at it. |
+| your own account, Settings, Notifications, Actions | mails for failed workflows | This is how you hear of a night that failed. |
+
+## Making a release
+
+1. **Is everything fine?** Look at the last run of [Nightly](https://github.com/ptweezy/zmash/actions/workflows/nightly.yml). It has to
+   be green, for the commit that you want to release. If it is older, or you want to be sure, start a rehearsal, which takes as
+   long as a release:
+
+       gh workflow run release.yml --ref main
+
+2. **Choose the version.** As long as it starts with `0`, a change that programs have to be adapted to gives `0.2.0` after
+   `0.1.3`, and everything else gives `0.1.4`. A version to try out before the real one is `0.2.0-rc.1`: it is marked as a
+   pre-release, and GitHub doesn't offer it as the latest version. The very first release can have the version that is there
+   already. Step 3 is the same for it.
+
+3. **Write it everywhere**, with a script. It changes the manifests, the lock files and the C header, and moves what is under
+   "Unreleased" in `CHANGELOG.md` to a section for this version.
+
+       git switch main && git pull
+       ci/release/version.py --set 0.2.0
+
+   Read that section like somebody who uses the library and doesn't know its code. It becomes the first part of the release's
+   text. What is missing? After pre-releases, put what their sections say into this one, too, because most people haven't tried
+   them. Then commit it, push it, and wait until the workflow Test has passed.
+
+       git commit -a -m "Version 0.2.0" && git push
+
+4. **Push the tag**, and nothing else with it. (GitHub doesn't start anything if more than three tags arrive at once.) If you have
+   a key for signing, use `git tag -s`.
+
+       git tag -a v0.2.0 -m "Version 0.2.0" && git push origin v0.2.0
+
+5. **Wait** for the run of [Release](https://github.com/ptweezy/zmash/actions/workflows/release.yml). It checks the version, builds all
+   packages, writes down their checksums, runs all tests, writes the text, and makes the draft. If GitHub has no machine for a job,
+   `repeat.yml` starts it again by itself. If something fails, see below.
+
+6. **Look at the draft**, when the run is green. Its summary has a link to it, and so has the list of
+   [releases](https://github.com/ptweezy/zmash/releases).
+   - Is it the right version, with the right text?
+   - Does the table say what you expect? Most of the common platforms should be tested, on a real CPU or in an emulator. Is there
+     a section "Not tested this time", and is that all right?
+   - Is something missing that the last release had, a platform or a test? The summary of the job "Notes" says it at the top. Nothing
+     fails for this reason, because Rust gives up a platform now and then.
+   - Do the tables of speeds look like those of the last version?
+   - Does it have as many files as the summary of the run says?
+   - Download the package for your own computer, and try it. This builds two test programs with it, and runs them:
+
+         ci/test-package.sh zmash-0.2.0-x86_64-unknown-linux-gnu.tar.gz
+
+7. **Publish it**, with the button "Publish release" at the end of the page for editing the draft. If there is a higher version
+   already, such as `0.2.0` when you repair `0.1.3`, first remove the tick at "Set as the latest release". From then on,
+   everybody can see it, and its files stay as they are.
+
+8. **Check it like a user**: download one file and `SHA256SUMS`, and try the commands in "Checking a download".
+
+Nothing goes to crates.io or another registry. `Cargo.toml` says `publish = false`, and no workflow has a key for one.
+
+## If something is wrong
+
+**The job "Version and commit" fails.** Its log says which file has which version, or that the commit isn't on the main branch. Fix
+that, delete the tag, and go back to step 3. As long as nothing is published, a tag can be deleted and made again:
+
+    git push origin :refs/tags/v0.2.0 && git tag -d v0.2.0
+
+**Another job fails.** Its last lines say why.
+
+- *"The job was not acquired by Runner of type hosted"*: there was no machine. After three tries, `repeat.yml` gives up. Then wait an
+  hour, and press "Re-run failed jobs".
+- *A download that failed, or a machine that disappeared*: "Re-run failed jobs". What has passed isn't done again, and the packages
+  stay the same. They are kept for 7 days. After that, only "Re-run all jobs" helps.
+- *A test that failed* has found a mistake until you know better. The log says how to repeat it on your computer. Fix it on the main
+  branch, with a test, delete the tag, and go back to step 3 with the same version. If it can't be repeated, find out why before you
+  release anything: a mistake that only happens sometimes is still one.
+- *The last job*: "Re-run failed jobs". It continues where it stopped, and in the end it compares the checksum of every file.
+
+**The run fails, but none of its jobs did.** Then one workflow doesn't fit to another that it calls, for example because an input
+has the wrong type. Only the page of the run says so, under "Annotations", and neither `gh` nor a log does.
+
+**Something in the draft isn't right.** You can change the text, but don't exchange files. Delete the draft and the tag, fix it on the
+main branch, and go back to step 3 with the same version.
+
+**A published release has a mistake.** Never exchange its files, and never move its tag: people have them already, and their tools
+have written down the checksums. Instead:
+
+1. Write at the top of its text what is wrong, whom it concerns, and what they can do.
+2. Fix it, with a test that finds the mistake, and release the next version in the same way. `CHANGELOG.md` says what was wrong.
+3. If data can get lost, or if somebody can attack a program with it, also publish an advisory (Security, Advisories, New draft
+   security advisory). Then the tools of the people who use the library tell them.
+
+Only delete a published release if there is something in it that nobody may have, such as a password. With immutable releases, its
+version can't be used again.
+
+## The nightly run
+
+`nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It runs at night if the main branch has changed
+since the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's machines
+change. `ci/release/night.py` decides, and its summary says why.
+
+If it fails, GitHub sends a mail, but only to one person: the one who has last changed the line with `cron` in `nightly.yml`, or has
+switched the workflow on again. This person has to have mails for workflows switched on (see above). Everybody else sees a red cross
+beside the newest commit of the main branch. Nobody hears anything if the run never started. GitHub also switches off the schedule
+if nothing happens in the repository for 60 days. So look at the list of runs now and then.
+
+What to do after a night that failed: the summary of the failed job says what it was, and how to repeat it. As long as there is no
+new commit, the next nights take the same random numbers. So a mistake in the library stays visible, and what was only a problem of
+a machine goes away.
+
+## What protects a release
+
+This library ends up in the programs of other people. This is what somebody could try, what stands in the way, and what doesn't.
+
+**A pull request.** Its tests run with its own version of the workflows, but on fresh machines, with a token that can only read, and
+without secrets. Its caches and artifacts are kept apart from those of the main branch. `repeat.yml` is the only workflow that
+runs with more rights after somebody else's run. It takes nothing from there but the number, and doesn't check out or run anything of
+it. *What isn't covered:* code that somebody merges. The tests find mistakes, but no back door that is hidden well. Only
+people who read the change can.
+
+**A poisoned cache.** A job on the main branch can write files into GitHub's cache that later jobs read. The jobs that build, collect
+and publish have `cache-mode: none`, so GitHub doesn't let them read or write any. *What isn't covered:* tests use caches. With a
+poisoned one, a test could say that all is well when it isn't. It can't change a package.
+
+**Something of somebody else.** Our workflows only use actions of GitHub itself (`actions/...`), each pinned to a commit, so that nobody
+can exchange it afterwards. But many tests run things that come from elsewhere: images of other systems, compilers, engines for
+JavaScript. So they only start after the checksums of all packages are written down. Before that, nothing runs but our own code and
+what comes from Rust, Ubuntu and Alpine Linux.
+
+**A test that changes the packages.** Every job of a run can delete artifacts of the same run and put others in their place. But no
+job can change the output of another one. So the job "Checksums" takes the checksum of all checksums as its output, called the seal,
+and "Notes" and "Draft of the release" compare all files with it. The text gets a seal in the same way. *What isn't covered:* a test can
+say that it has passed when it hasn't. What tests say gets into the text as plain words, without links, pictures or HTML.
+
+**A machine that isn't what it should be.** If it is the one that builds a package, the package can have anything in it. But the same
+commit and compiler make the same bytes, so anybody can build a package again (`ci/package.sh`) and compare its checksum with
+`SHA256SUMS`. Two jobs do this every time, on a machine of another kind: "Same bytes" of `packages.yml` for some platforms, and
+"same" of `bundles.yml` for all of its files. If it is the machine that makes the draft, it could publish something else, because
+this job may write. It is short, only runs for tags, runs nothing but GitHub's own actions, `gh`, and three scripts of ours, and
+doesn't build anything.
+
+**A branch, tag or file with a clever name.** Names never become part of a script: workflows pass them on as environment variables,
+and `ci/lint.sh` finds places where they don't. Only a tag can make a draft, only people who can write to the repository can push
+one, and its name has to be exactly `v` and the version. `files.py` refuses packages with strange names in them.
+
+**A tag that moves.** The last job checks that the tag still points to the commit that was built. After that, the settings above help,
+and nothing else does.
+
+**Somebody who can write to the repository**, or has the password of somebody who can. Nothing stops this person from releasing
+something bad. But the provenance shows which commit and which workflow every file comes from. It is in a public log that nobody can
+delete, and that `gh attestation verify` looks into. So it can't happen without a trace. Use two factors to log in.
+
+**A bad compiler, or GitHub itself.** Rust's compiler comes from rustup, in a fixed version. If something is wrong with it, or with
+GitHub's machines, nothing here notices.
+
+`SHA256SUMS` alone only shows that a download is complete: whoever can change a file in a release can change that list, too.
+`gh attestation verify` is the check that counts.
+
+## Trying things out
+
+    ci/release/test.py                                  # tests these scripts, with a made-up release and a made-up GitHub
+    ci/lint.sh                                          # looks for mistakes in the workflows and scripts
+    ci/release/crate.sh                                 # the crate, as crates.io would get it
+    gh workflow run release.yml --ref BRANCH            # a rehearsal: everything but the last job
+    gh workflow run release.yml --ref BRANCH -f only=x86_64-unknown-linux   # only some platforms, and only some of the tests
+    gh workflow run nightly.yml --ref BRANCH -f work=1  # the same as a night, with less work
+    gh workflow run repeat.yml -f run=NUMBER            # says whether the failed jobs of a run would be started again
+
+The files of a rehearsal are in its artifact `release`, and its text is in the summary of the run.

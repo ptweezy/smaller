@@ -2,13 +2,15 @@
 """Shows the code of the library that no test reaches.
 
 coverage.py [--toolchain T] [--llvm SUFFIX] [--conditions] [ARGUMENT of the test program...]
+coverage.py [--toolchain T] [--llvm SUFFIX] [--conditions] --fuzz FUZZER...
+    the same for the inputs of these fuzzers, which are in fuzz/build/*/corpus (see fuzz/run.sh)
 
 It needs llvm-profdata and llvm-cov. They have to be at least as new as the compiler's LLVM, so another Rust may be needed:
 --toolchain 1.98.1 uses that one, --llvm=-21 the programs whose names end like that. The arguments choose tests, for example
 `compress::`. Code that needs other CPU features than this computer has is never reached. --conditions also shows which
 conditions have never been true, or never false. That is an unstable option of the compiler.
 """
-import argparse, json, os, pathlib, re, shutil, subprocess, sys
+import argparse, glob, json, os, pathlib, platform, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 FOLDER = HERE / "target/coverage"
@@ -50,21 +52,38 @@ def main():
     p.add_argument("--toolchain", default="")
     p.add_argument("--llvm", default="", help="the end of the names of LLVM's programs")
     p.add_argument("--conditions", action="store_true")
+    p.add_argument("--fuzz", metavar="FUZZER", nargs="+", default=[])
     a, arguments = p.parse_known_args()
     tool = lambda name: shutil.which(name + a.llvm) or sys.exit(f"there is no {name}{a.llvm}")
     profdata, cov = tool("llvm-profdata"), tool("llvm-cov")
 
     shutil.rmtree(FOLDER / "profiles", ignore_errors=True)
-    env = {"RUSTFLAGS": "-Cinstrument-coverage", "CARGO_TARGET_DIR": str(FOLDER),
+    flags = ["-Cinstrument-coverage"]  # These are added to the settings in .cargo/config.toml.
+    env = {"CARGO_TARGET_DIR": str(FOLDER),
            # The processes of a test add their numbers to one of a few files.
            "LLVM_PROFILE_FILE": str(FOLDER / "profiles/%8m.profraw")}
     if a.conditions:
-        env |= {"RUSTFLAGS": env["RUSTFLAGS"] + " -Zcoverage-options=branch", "RUSTC_BOOTSTRAP": "1"}
-    cargo = ["cargo", *([f"+{a.toolchain}"] if a.toolchain else []), "test", "-q", "--release", "--ignore-rust-version"]
-    text = run([*cargo, "--lib", "--test", "all", "--no-run", "--message-format=json"], env, stdout=subprocess.PIPE)
-    programs = re.findall(r'"executable":"([^"]+)"', text)  # the unit tests, and those in tests/
-    for program in programs:
-        print(run([program, *arguments], env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).strip().splitlines()[-1])
+        flags.append("-Zcoverage-options=branch")
+        env["RUSTC_BOOTSTRAP"] = "1"
+    cargo = ["cargo", *([f"+{a.toolchain}"] if a.toolchain else [])]
+    build = ["-q", "--release", "--ignore-rust-version"]
+    if a.fuzz:
+        found = sorted(glob.glob("/usr/lib*/clang/*/lib/*/libclang_rt.fuzzer*.a") + glob.glob("/usr/lib/llvm-*/lib/clang/*/lib/*/libclang_rt.fuzzer*.a"))
+        found = [f for f in found if platform.machine() in f and re.search(r"fuzzer(-\w+)?\.a$", f)]
+        library = os.environ.get("FUZZER_LIB") or (found or sys.exit("there is no libFuzzer"))[-1]
+        flags += [f"-Clink-arg={arg}" for arg in (library, "-lstdc++", "-lgcc", "-lm")]
+        programs = [FOLDER / "release" / name for name in a.fuzz]
+        for name, program in zip(a.fuzz, programs):
+            run([*cargo, "build", *build, "--config", f"build.rustflags={flags}", "--manifest-path", "fuzz/Cargo.toml", "--bin", name], env)
+            corpus = HERE / "fuzz/build" / name / "corpus"
+            run([program, "-runs=0", corpus], env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            print(f"{len(list(corpus.iterdir()))} inputs of the fuzzer {name}")
+    else:
+        text = run([*cargo, "test", *build, "--config", f"build.rustflags={flags}", "--lib", "--test", "all", "--no-run", "--message-format=json"],
+                   env, stdout=subprocess.PIPE)
+        programs = re.findall(r'"executable":"([^"]+)"', text)  # the unit tests, and those in tests/
+        for program in programs:
+            print(run([program, *arguments], env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).strip().splitlines()[-1])
     run([profdata, "merge", "-sparse", *(FOLDER / "profiles").glob("*.profraw"), "-o", FOLDER / "all.profdata"])
     objects = [programs[0], *(f"-object={program}" for program in programs[1:])]
     text = run([cov, "export", *objects, f"-instr-profile={FOLDER / 'all.profdata'}"], stdout=subprocess.PIPE)

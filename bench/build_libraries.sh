@@ -7,22 +7,24 @@
 # Libraries that can't be built on this machine are reported and skipped. ISA-L and QPL need nasm on x86. If it isn't in the
 # PATH, NASM_DIR can be its folder or the program itself.
 set -u
-SRC=$(cd "$1" && pwd); mkdir -p "$2"; OUT=$(cd "$2" && pwd); TAG=${3:-gcc}; shift $(( $# < 3 ? $# : 3 ))
+SRC=$(cd "$1" && { pwd -W 2>/dev/null || pwd; }); mkdir -p "$2"; OUT=$(cd "$2" && pwd); TAG=${3:-gcc}; shift $(( $# < 3 ? $# : 3 ))
 HERE=$(cd "$(dirname "$0")" && pwd); AD=$HERE/adapters; B=$OUT/obj-$TAG; O=$OUT/$TAG; mkdir -p "$B" "$O"
 OS=$(uname -s); ARCH=$(uname -m); J=${J:-4}
 NASM=$(PATH="${NASM_DIR:-/nonexistent}:$PATH" command -v nasm) || NASM=${NASM_DIR:-}
 [ -f "$NASM" ] && NASM_DIR=$(dirname "$NASM")
 case $TAG in clang*) CC=clang CXX=clang++;; *) CC=gcc CXX=g++;; esac
 NAT=; case $TAG in gccn | clangn) NAT=-march=native;; esac
-[ "$OS" = Darwin ] && { CC=clang; CXX=clang++; [ -n "$NAT" ] && NAT=-mcpu=native; }
+[ "$OS" = Darwin ] && { CC=clang; CXX=clang++; [ -n "$NAT" ] && [ "$ARCH" != x86_64 ] && NAT=-mcpu=native; }
+# Windows, with Git's bash. gcc doesn't align the stack for AVX there, so nothing may count on that.
+SYS=; case $OS in MINGW*) SYS="-lws2_32 -luserenv -lntdll -lsynchronization -loleaut32 -luuid" NAT=${NAT:+$NAT -Wa,-muse-unaligned-vector-move};; esac
 OPT= RUSTOPT=; case $TAG in *-O?) OPT="-${TAG##*-} -ffunction-sections -fdata-sections -DNDEBUG" RUSTOPT=-Copt-level=${TAG##*-O};; esac
 F="${OPT:--O3} -fPIC $NAT"
 if [ "$OS" = Darwin ]; then SO=dylib; LD="-dynamiclib -Wl,-exported_symbol,_library_get"; else SO=so; LD="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections"; fi
 CMK="cmake -DCMAKE_BUILD_TYPE=$([ -n "$OPT" ] && echo Plain || echo Release) -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 ver() { git -C "$SRC/$1" log -1 --format=%h 2>/dev/null || cat "$SRC/$1/.commit" 2>/dev/null || echo unknown; }
 # Ubuntu's gcc makes functions touch every page of a large structure on the stack, unless it is told not to.
-link() { local n=$1; shift; $CC $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
-linkxx() { local n=$1; shift; $CXX $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@"; }
+link() { local n=$1; shift; $CC $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@" $SYS; }
+linkxx() { local n=$1; shift; $CXX $F -fno-stack-clash-protection -fvisibility=hidden $LD -o "$O/$n.$SO" "$@" $SYS; }
 cm() { local n=$1 s=$2; shift 2; $CMK -S "$s" -B "$B/$n" -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_C_FLAGS="$OPT $NAT ${XF:-}" -DCMAKE_CXX_FLAGS="$OPT $NAT" "$@" >/dev/null && cmake --build "$B/$n" -j"$J" >/dev/null; }
 z() { local n=$1 inc=$2 lib=$3; shift 3; link "$n" -DRNAME="\"$n\"" "$@" -I"$inc" "$AD/ad_zlib.c" "$lib"; }
 whole() { :; }

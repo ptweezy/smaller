@@ -3,10 +3,14 @@
 #   DIR/corpus      the test data (see corpus.py)
 #   DIR/libraries/src  the sources of other libraries, at the versions that the results are from
 #   DIR/libraries/out  what build_libraries.sh makes of them with gcc and clang, and the benchmark itself
-# NAMEs are those of build_libraries.sh. By default, only the fastest ones are built, which takes a minute or two.
-# If something can't be downloaded or built, it does the rest, says at the end what is missing, and fails.
+# NAMEs are those of build_libraries.sh, or "all". By default, only the fastest ones are built, which takes a minute or two.
+# If something can't be downloaded or built, it does the rest, says at the end what is missing, and fails. With "all", it only
+# fails without the test data, because no machine can build every library.
+# With NEWEST=1 in the environment, it takes the newest version of each instead, or the usual one if that can't be built.
+# TAGS are the compilers and flags for build_libraries.sh. By default, all that work on other computers, too. With TAGS=
+# nothing is built.
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
 mkdir -p "$1/corpus" "$1/libraries/src" "$1/libraries/out"; D=$(cd "$1" && pwd); shift; H=$(cd "$(dirname "$0")" && pwd); S=$D/libraries/src O=$D/libraries/out
 names=${*:-zlib libdeflate libdeflate488 libdeflate501 isal zlibng slz}
 
@@ -39,9 +43,15 @@ rust           simd-adler32   https://github.com/mcountryman/simd-adler32       
 rust           crc32fast      https://github.com/srijs/rust-crc32fast            3daff451e52e0375686349a10948ab83cfb35212
 rust           crc-fast       https://github.com/awesomized/crc-fast-rust        3a853cc7daf2cd47cc4466f198680cabdfb0b5fa
 '
+all=
+if [ "$names" = all ]; then
+	all=yes names=$(awk '{ print $1 }' <<<"$sources" | sort -u | paste -s -d ' ' -)
+	[ "$(uname -s)" != Darwin ] || names="$names apple applezlib" # They come with the system.
+fi
+
 get() { # folder, repository, commit. Afterwards, the folder is complete, or it isn't there.
 	local d=${S:?}/${1:?} try
-	[ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$3" ] && return
+	[ "$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null)" = "$3" ] && return
 	for try in 1 2 3; do
 		[ $try = 1 ] || sleep 5
 		rm -rf "$d"; git init -q "$d"
@@ -52,21 +62,35 @@ get() { # folder, repository, commit. Afterwards, the folder is complete, or it 
 	rm -rf "$d"; return 1
 }
 
-python3 "$H/corpus.py" "$D/corpus" & downloads="$!:corpus.py"
-while read -r name folder url commit; do
-	if [[ -n $name && " $names " == *" $name "* ]]; then get "$folder" "$url" "$commit" & downloads="$downloads $!:$folder"; fi
-done <<<"$sources"
+get_all() { # newest or usual, and names
+	local which=$1 name folder url commit d downloads=; shift
+	while read -r name folder url commit; do
+		[[ -n $name && " $* " == *" $name "* ]] || continue
+		# The two others with libdeflate's name are a pull request each, which stays what it is.
+		[ $which = usual ] || [[ $name == libdeflate?* ]] || commit=HEAD
+		get "$folder" "$url" "$commit" & downloads="$downloads $!:$folder"
+	done <<<"$sources"
+	lost=; for d in $downloads; do wait "${d%%:*}" || lost="$lost, ${d#*:}"; done
+}
+
+python3 "$H/corpus.py" "$D/corpus" & corpus=$!
+if [ -n "${NEWEST:-}" ]; then get_all newest $names; else get_all usual $names; fi
 # ISA-L and QPL need an assembler on x86. It can't always be installed on Intel Macs, so ISA-L may be missing there.
 may_fail=
 if [ -n "${CI:-}" ] && ! command -v nasm >/dev/null; then
 	case $(uname -sm) in
-	"Linux x86_64") sudo apt-get install -y -q nasm >/dev/null;;
+	"Linux x86_64") "$H/../ci/apt.sh" nasm;;
 	"Darwin x86_64") brew install -q nasm >/dev/null || { echo "There is no nasm, so ISA-L won't take part."; may_fail=isal:; };;
 	esac
 fi
-missing=
-for d in $downloads; do wait "${d%%:*}" || missing="$missing, ${d#*:}"; done
-[ "$(uname -s)" = Darwin ] && tags=clang || tags="gcc clang"
-for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t $names; done | tee "$O/built"
+[ "$(uname -s)" = Darwin ] && tags=${TAGS-clang} || tags=${TAGS-gcc clang}
+build() { for t in $tags; do "$H/build_libraries.sh" "$S" "$O" $t "$@"; done | tee "$O/built"; }
+build $names
+if [ -n "${NEWEST:-}" ]; then
+	failed=$(sed -n 's/^FAIL [^ ]* \([^:]*\):.*/\1/p' "$O/built" | sort -u)
+	[ -z "$failed" ] || { echo "The usual versions of these:" $failed; get_all usual $failed; build $failed; }
+fi
+missing=$lost; wait $corpus || missing="$missing, corpus.py"
 while read -r what tag name _; do [ "$what" != FAIL ] || [ "$name" = "$may_fail" ] || missing="$missing, $tag/${name%:}"; done <"$O/built"
-[ -z "$missing" ] || { echo "setup.sh: not everything could be downloaded and built: ${missing#, }" >&2; exit 1; }
+[ -z "$missing" ] || echo "setup.sh: not everything could be downloaded and built: ${missing#, }" >&2
+[[ -z $missing || ($all && $missing != *corpus.py*) ]]

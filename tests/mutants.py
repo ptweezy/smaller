@@ -101,7 +101,8 @@ def candidates(path):
     for start, line in lines:
         if re.match(r"\s*(use|mod|pub use|extern|macro_rules|debug_assert|assert|static_assert|_Static_assert|//)\b", line):
             continue
-        if re.search(r"\b(debug_)?assert(_eq|_ne)?!|\b(prof|count)!|COUNT\(|expect\(|must_use", line):
+        # Checks, counters and hints for the compiler
+        if re.search(r"\b(debug_)?assert(_eq|_ne)?!|\b(prof|count)!|COUNT\(|expect\(|must_use|no_unrolling\(|cold_path\(", line):
             continue
         for m in re.finditer(r"(?<= )([-+*/&|^<>=!]+)(?= )", line):
             if SWAPS.get(m[1]):
@@ -145,6 +146,10 @@ def describe(name, text, start, end, new):
     return f"{name}:{text.count(chr(10), 0, start) + 1}  {whole.strip()}  ->  {changed.strip() or '(nothing)'}"
 
 
+# As an option, these are added to the settings in .cargo/config.toml. As a variable, they would replace them.
+FLAGS = ["--config", f"build.rustflags={[*os.environ.pop('RUSTFLAGS', '').split(), '-Awarnings']}"]
+
+
 def run(cmd, cwd, env=None, timeout=600):
     try:
         p = subprocess.run(cmd, cwd=cwd, env={**os.environ, **(env or {})}, timeout=timeout, text=True, errors="replace",
@@ -168,13 +173,12 @@ class Copy:
                 f.write(RUST)
             for name in ("capi.c", "portable.c", "capi.sh"):
                 shutil.copy(HERE / "tests" / name, folder / "tests")
-        flags = os.environ.get("RUSTFLAGS", "") + " -Awarnings"
-        self.env = {"CARGO_TARGET_DIR": str(self.folder / "target"), "RUSTFLAGS": flags.strip()}
+        self.env = {"CARGO_TARGET_DIR": str(self.folder / "target")}
 
     def build(self):
         """Returns the library's path, or None if it doesn't compile"""
         if self.rust:
-            status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi"], self.folder, self.env)
+            status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi", *FLAGS], self.folder, self.env)
             name = "libzmash.dylib" if sys.platform == "darwin" else "libzmash.so"
             library = self.folder / "target/release" / name
         else:
@@ -192,7 +196,7 @@ class Copy:
         """Those inside of the library. They can hang."""
         if not self.rust:
             return 0, ""
-        status, text = run(["cargo", "test", "-q", "--release", "--lib"], self.folder, self.env, 200)
+        status, text = run(["cargo", "test", "-q", "--release", "--lib", *FLAGS], self.folder, self.env, 200)
         return (0, "") if "could not compile" in text else (status, text)
 
 
@@ -244,7 +248,7 @@ def main():
             print(describe(name, (tree / name).read_text(), *mistake))
         return
 
-    status, text = run(["cargo", "test", "-q", "--release", "--test", "all", "--no-run", "--message-format=json"], HERE)
+    status, text = run(["cargo", "test", "-q", "--release", "--test", "all", "--no-run", "--message-format=json", *FLAGS], HERE)
     tests = re.findall(r'"executable":"([^"]*/all-[^"]+)"', text)
     if status or not tests:
         sys.exit(f"the tests don't compile:\n{text}")

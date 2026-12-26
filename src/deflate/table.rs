@@ -30,19 +30,22 @@ impl Constant for Constants {
 #[inline(never)]
 pub(crate) fn write_entries(table: &mut Table, parts: &[Part]) {
     // Codewords of the same length are consecutive numbers. This list first has how many there are of the length before
-    // each one, and then the first codeword of each length, with its lowest bit at the top: the highest one is sent first.
+    // each one, and then the next codeword of each length.
     let (mut codes, mut code) = ([0; 17], 0);
     for &[start, end, len, _] in parts {
         no_unrolling();
-        codes[len as usize % 16 + 1] += (end - start) as u64;
+        codes[len as usize % 16 + 1] += end - start;
     }
     for next in &mut codes {
         no_unrolling();
         code = (code + *next) << 1;
-        *next = ((code as u32).reverse_bits() as u64) << 32;
+        *next = code;
     }
     for &[start, end, len, _] in parts {
-        let mut code = codes[len as usize % 16];
+        let next = &mut codes[len as usize % 16];
+        // Its lowest bit gets to the top, because the highest one is sent first.
+        let mut code = (next.reverse_bits() as u64) << 32;
+        *next += end - start;
         for symbol in start as usize..end as usize {
             let extra = EXTRA.get(symbol.wrapping_sub(LENGTHS)).map_or(0, |&extra| extra as u32);
             table[symbol % ENTRIES] = code >> (extra & 63) | (len + extra) as u64;
@@ -50,7 +53,6 @@ pub(crate) fn write_entries(table: &mut Table, parts: &[Part]) {
             let ones = (!code | 1).leading_zeros();
             code ^= (i64::MIN >> (ones & 63)) as u64;
         }
-        codes[len as usize % 16] = code;
     }
 }
 
