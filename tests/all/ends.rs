@@ -126,6 +126,37 @@ fn sizes(r: &mut Rng) -> [usize; 2] {
     [input, output.max(input)]
 }
 
+/// Decodes a stream whose input ends at each of its last bytes, or the room at each of the last bytes of its output, or both. `input` and
+/// `output` say how many these are. Also in pieces that end there
+fn check_ends(t: &mut Tester, format: Format, s: &Stream, [input, output]: [usize; 2]) {
+    let stream = wrap(format, &s.bytes, &s.out);
+    let (len, total) = (stream.len(), s.out.len());
+    let output = output.min(total);
+    t.check_valid(format, &stream, &s.out);
+    for n in len.saturating_sub(input)..len {
+        let room = total + t.rng.skewed(400);
+        t.check_error(format, &stream[..n], room, Truncated);
+    }
+    for less in 1..=output {
+        t.check_error(format, &stream, total - less, NoSpace);
+    }
+    let longer = [&stream[..], &[0x55; 64]].concat();
+    for _ in 0..60 {
+        let (n, room) = (len + 20 - t.rng.below(len.min(100)), total + 40 - t.rng.below(total.min(340) + 1));
+        t.check(format, &longer[..n], room);
+    }
+    let v = t.judge(format, &stream, total);
+    for n in len.saturating_sub(input)..=len {
+        let less = t.rng.below(output + 1);
+        let out = t.rng.pick(&[Cuts::Whole, Cuts::Every(1 + less), Cuts::Random(300), Cuts::Once(total - less)]);
+        t.check_in_pieces(format, &stream, total, &v, [Cuts::Once(n), out]);
+    }
+    for less in 0..=output {
+        let input = t.rng.pick(&[Cuts::Whole, Cuts::Every(1 + less / 8), Cuts::Once(len - less.min(len))]);
+        t.check_in_pieces(format, &stream, total, &v, [input, Cuts::Once(total - less)]);
+    }
+}
+
 /// The input ends at every byte of what the last symbols need, or the room anywhere in their output, or both.
 #[test]
 fn last_symbols() {
@@ -146,30 +177,63 @@ fn last_symbols() {
         }
         s.end(&c);
         s.finish();
-        let stream = wrap(format, &s.bytes, &s.out);
-        let (len, total) = (stream.len(), s.out.len());
-        t.check_valid(format, &stream, &s.out);
-        for n in len.saturating_sub(70)..len {
-            let room = total + t.rng.skewed(400);
-            t.check_error(format, &stream[..n], room, Truncated);
+        check_ends(t, format, &s, [70, 300]);
+    });
+}
+
+/// Literals of static blocks: many with 8 bits in a row, which decoders may take several of at once, or a few with 9. And matches
+fn static_symbols(r: &mut Rng, s: &mut Stream) {
+    let c = Codes::fixed();
+    match r.below(8) {
+        0..5 => {
+            let run = if r.one_in(2) { r.range(1, 10) } else { 7 * r.range(1, 4) + r.below(3) - 1 };
+            for _ in 0..run {
+                let b = if r.one_in(4) { r.pick(&[0, 0x0f, 0x10, 0x8f]) } else { r.below(0x90) as u8 };
+                s.literal(&c, b);
+            }
         }
-        for less in 1..=300.min(total) {
-            t.check_error(format, &stream, total - less, NoSpace);
+        5 => {
+            for _ in 0..r.range(1, 3) {
+                let b = if r.one_in(4) { r.pick(&[0x90, 0xff]) } else { r.range(0x90, 0xff) as u8 };
+                s.literal(&c, b);
+            }
         }
-        let longer = [&stream[..], &[0x55; 64]].concat();
-        for _ in 0..60 {
-            let (n, room) = (len + 20 - t.rng.below(len.min(100)), total + 40 - t.rng.below(total.min(340) + 1));
-            t.check(format, &longer[..n], room);
+        _ if !s.out.is_empty() => {
+            let (len, most) = (r.range(3, 258), s.out.len().min(32768));
+            let len = r.pick(&[3, 4, 10, 11, 18, 258, len]);
+            let offset = if r.one_in(2) { r.range(1, most.min(20)) } else { r.range(1, most) };
+            s.matched(&c, Match::new(len, offset));
         }
-        let v = t.judge(format, &stream, total);
-        for n in len.saturating_sub(70)..=len {
-            let less = t.rng.below(total.min(300) + 1);
-            let out = t.rng.pick(&[Cuts::Whole, Cuts::Every(1 + less), Cuts::Random(300), Cuts::Once(total - less)]);
-            t.check_in_pieces(format, &stream, total, &v, [Cuts::Once(n), out]);
+        _ => {}
+    }
+}
+
+/// The same with up to three static blocks at the end, and with one wrong bit there, which mostly makes other symbols of it
+#[test]
+fn static_symbols_at_the_end() {
+    random_cases(60, |t| {
+        few_variants(t);
+        let r = &mut t.rng;
+        let format = if r.one_in(4) { r.pick(&FORMATS) } else { Format::Raw };
+        let mut s = Stream::new();
+        let [input, output] = sizes(r);
+        front(r, &mut s, input, output);
+        for more in (0..r.range(1, 3)).rev() {
+            s.begin(more == 0, 1);
+            for _ in 0..r.skewed(10) {
+                static_symbols(r, &mut s);
+            }
+            s.end(&Codes::fixed());
         }
-        for less in 0..=300.min(total) {
-            let input = t.rng.pick(&[Cuts::Whole, Cuts::Every(1 + less / 8), Cuts::Once(len - less.min(len))]);
-            t.check_in_pieces(format, &stream, total, &v, [input, Cuts::Once(total - less)]);
+        s.finish();
+        check_ends(t, format, &s, [45, 60]);
+        let (mut stream, total) = (wrap(format, &s.bytes, &s.out), s.out.len());
+        for _ in 0..30 {
+            let (at, bit) = (stream.len() - 1 - t.rng.below(stream.len().min(40)), 1 << t.rng.below(8));
+            let room = total + t.rng.below(300);
+            stream[at] ^= bit;
+            t.check(format, &stream, room);
+            stream[at] ^= bit;
         }
     });
 }
@@ -343,6 +407,66 @@ fn rows_of_empty_blocks() {
             t.check_in_pieces(format, &stream, s.out.len(), &v, [Cuts::Once(n), Cuts::Whole]);
         }
         t.check_in_pieces(format, &stream, s.out.len(), &v, [Cuts::Every(1), Cuts::Every(1)]);
+    });
+}
+
+/// A stored block at the start of raw data, with a mistake in any bit of its header or without, and with other data behind it: the size of
+/// the input only says how long the block is if there is nothing else.
+#[test]
+fn stored_block_at_the_start() {
+    random_cases(60, |t| {
+        let r = &mut t.rng;
+        let (short, long) = (r.below(300), r.below(1 << 16));
+        let n = r.pick(&[0, 1, 2, 3, 4, short, long]);
+        let more = r.pick(&[0, 0, 1, 4, 1 << 16, (1 << 16) - n, (1 << 17) + 5]);
+        let mut stream = vec![0; 5 + n + more];
+        r.fill(&mut stream);
+        let (len, room) = (n as u16, r.pick(&[n, n + more, n.saturating_sub(1), 70_000]));
+        stream[..3].copy_from_slice(&[1, len as u8, (len >> 8) as u8]);
+        stream[3..5].copy_from_slice(&(!len).to_le_bytes());
+        t.check(Format::Raw, &stream, room);
+        for bit in 0..40 {
+            stream[bit / 8] ^= 1 << (bit % 8);
+            t.check(Format::Raw, &stream, room);
+            stream[bit / 8] ^= 1 << (bit % 8);
+        }
+        // Without the end
+        let end = t.rng.below(5 + n + 1);
+        t.check(Format::Raw, &stream[..end], room);
+    });
+}
+
+/// Blocks whose codes have nothing but the end: some in a row, behind a large block or at the start, and with others behind them. Judging by
+/// its codes, such a block has no symbols, and those take no bits.
+#[test]
+fn blocks_without_symbols() {
+    all_cases(24, |t| {
+        few_variants(t);
+        let r = &mut t.rng;
+        let mut litlen = vec![0; 257];
+        litlen[EOB] = 1;
+        let c = Codes::dynamic(Code::new(litlen), Code::new(vec![0; 30]));
+        let mut s = Stream::new();
+        for _ in 0..r.below(3) {
+            random::block(r, &mut s, &mut None, false, 60_000, 200_000);
+        }
+        for _ in 0..r.pick(&[1, 2, 200]) {
+            s.begin(false, 2);
+            s.header(r, &c);
+            s.end(&c);
+        }
+        for i in 0..4 {
+            random::block(r, &mut s, &mut None, i == 3, 10_000, 300_000);
+        }
+        let format = r.pick(&FORMATS);
+        s.finish();
+        let stream = wrap(format, &s.bytes, &s.out);
+        t.check_valid(format, &stream, &s.out);
+        let v = t.judge(format, &stream, s.out.len());
+        for _ in 0..6 {
+            let (input, output) = (Cuts::random(&mut t.rng, stream.len()), Cuts::random(&mut t.rng, s.out.len()));
+            t.check_in_pieces(format, &stream, s.out.len(), &v, [input, output]);
+        }
     });
 }
 

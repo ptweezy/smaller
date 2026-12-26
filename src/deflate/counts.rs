@@ -6,7 +6,6 @@ use super::tokens::*;
 use crate::common::*;
 use core::cell::Cell;
 use core::hint::black_box;
-use core::ops::AddAssign;
 
 /// Counts are kept in several tables, because each one of the same thing has to wait for the one before it. It's an odd
 /// number, because numbers of 2 or 4 bytes, in which some bytes are nearly always the same, are common.
@@ -50,7 +49,7 @@ impl Counter {
         let tables = if words.len() + literals < MANY { 1 } else { TABLES };
         let entries = Cell::from_mut(&mut self.entries).as_array_of_cells();
         let entries: [&[Cell<Count>; ENTRIES]; TABLES] =
-            core::array::from_fn(|i| entries[i % tables].as_array_of_cells());
+            core::array::from_fn(|i| entries[i.min(tables - 1)].as_array_of_cells());
         for (tokens, literals) in parts(words, input) {
             let add = |counts: &[Cell<Count>; ENTRIES], entry: usize| {
                 counts[entry].set(counts[entry].get().wrapping_add(1));
@@ -80,21 +79,36 @@ impl Counter {
 #[inline(never)]
 fn collect(entries: &mut [Count; ENTRIES], symbols: &mut Counts) -> u32 {
     let (of_symbols, of_matches) = entries.split_at_mut(MATCHES);
-    add_all(&mut symbols[..SYMBOLS], of_symbols);
-    of_symbols.fill(0);
-    let (mut columns, mut rows) = ([0; COLUMNS], 0);
-    for (len, row) in of_matches.as_chunks_mut::<COLUMNS>().0.iter_mut().enumerate().take(ROWS) {
-        let mut sum: Count = 0;
+    let (lens, offsets) = of_symbols.split_at_mut(OFFSETS);
+    let offsets: &mut [Count; COLUMNS] = offsets.first_chunk_mut().unwrap();
+    let of_matches: &mut [[Count; COLUMNS]; ROWS] = of_matches.as_chunks_mut().0.first_chunk_mut().unwrap();
+    let mut rows = 0;
+    // The columns have a loop of their own: with both sums in one, some builds work on one number after the other.
+    for (len, row) in of_matches.iter().enumerate() {
+        let sum: Count = row.iter().sum();
+        rows |= ((sum != 0) as u32) << len;
+        lens[LENGTHS + LENGTH_SLOT[len] as usize] += sum;
+    }
+    // As a variable, the sums of the columns are in registers. In memory, each row would wait for the one before it.
+    let mut columns = *offsets;
+    let mut left = rows;
+    while left != 0 {
+        let row = &mut of_matches[left.trailing_zeros() as usize % ROWS];
+        left &= left - 1;
         for i in 0..COLUMNS {
             columns[i] += row[i];
-            sum += row[i];
         }
-        // Filling all rows at once takes longer on some CPUs.
         *row = [0; COLUMNS];
-        rows |= ((sum != 0) as u32) << len;
-        symbols[LENGTHS + LENGTH_SLOT[len] as usize] += sum as u32;
     }
-    add_all(&mut symbols[OFFSETS..], &columns);
+    *offsets = columns;
+    for (all, counts) in symbols[..SYMBOLS].as_chunks_mut::<4>().0.iter_mut().zip(of_symbols.as_chunks_mut::<4>().0) {
+        no_unrolling();
+        for i in 0..4 {
+            #[allow(clippy::unnecessary_cast)] // They have 16 bits on some CPUs.
+            (all[i] += counts[i] as u32);
+        }
+        *counts = [0; 4];
+    }
     rows
 }
 
@@ -131,12 +145,12 @@ pub(crate) fn sum(counts: &[u32]) -> u32 {
 }
 
 /// Adds some more counts.
-#[inline(never)]
-pub(crate) fn add_all<S: Copy + AddAssign, T: Copy + Into<S>>(to: &mut [S], counts: &[T]) {
+#[inline(always)]
+pub(crate) fn add_all(to: &mut [u32], counts: &[u32]) {
     for (all, counts) in to.as_chunks_mut::<8>().0.iter_mut().zip(counts.as_chunks::<8>().0) {
         no_unrolling();
         for i in 0..8 {
-            all[i] += counts[i].into();
+            all[i] += counts[i];
         }
     }
 }
@@ -170,25 +184,26 @@ fn log_int(x: u32) -> u32 {
 /// and the header, 2 bits for each symbol and the `price`. The extra bits, which don't depend on where a block ends, are missing.
 #[inline(never)]
 pub(crate) fn estimate(a: &Counts, b: &Counts, price: u32) -> u32 {
-    let (mut all, mut sizes, mut used) = ([0; 4], [0u32; 4], [0; 4]);
+    let (mut all, mut less, mut unused) = ([0; 4], [0u32; 4], [0; 4]);
     for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         no_unrolling();
         for i in 0..4 {
             let count = a[i] + b[i];
-            if !VECTORS && count == 0 {
-                continue;
-            }
             all[i] += count;
-            sizes[i] = sizes[i].wrapping_add(count.wrapping_mul(log(count)));
-            used[i] += (count != 0) as u32;
+            less[i] = less[i].wrapping_add(count.wrapping_mul(log(count)));
+            unused[i] += (count == 0) as u32;
         }
     }
+    // An unused symbol takes away the 2 bits that all of them get below.
+    for i in 0..4 {
+        less[i] = less[i].wrapping_add(unused[i] << 9);
+    }
     let offsets = sum(&a[OFFSETS..]) + sum(&b[OFFSETS..]);
-    let mut size = 0u32;
+    let mut size = 256 * (2 * a.len() as u32 + price);
     for all in [offsets, sum(&all) - offsets] {
         size = size.wrapping_add(all.wrapping_mul(log(all)));
     }
-    size.wrapping_sub(sum(&sizes)) + 256 * (2 * sum(&used) + price)
+    size.wrapping_sub(sum(&less))
 }
 
 /// Adds the counts of a piece with so many bytes, and forgets as many of the others that are the oldest.
@@ -205,17 +220,18 @@ pub(crate) fn learn(recent: &mut Counts, counts: &Counts, bytes: usize) {
 }
 
 /// How many bits each symbol of a code would take if codewords could have any length, or 0 if it isn't used. Returns the size of all
-/// symbols together. At most some million bytes are known, so 32 bits are enough.
+/// symbols together, and their number. At most some million bytes are known, so 32 bits are enough.
 #[inline(never)]
-pub(crate) fn lengths(counts: &[u32], lens: &mut [u8]) -> u32 {
-    let (all, mut size) = (log(sum(counts)) + 128, 0);
+pub(crate) fn lengths(counts: &[u32], lens: &mut [u8]) -> (u32, u32) {
+    let (number, mut size) = (sum(counts), 0);
+    let all = log(number) + 128;
     for (&count, to) in counts.iter().zip(lens) {
         no_unrolling();
-        let len = if count == 0 { 0 } else { ((all - log(count)) >> 8).clamp(1, 15) };
+        let len = ((all - log(count)) >> 8).clamp(1, 15) * (count != 0) as u32;
         *to = len as u8;
         size += count * len;
     }
-    size
+    (size, number)
 }
 
 /// The size of all symbols together if each has so many bits

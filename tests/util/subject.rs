@@ -28,15 +28,15 @@ struct Foreign {
     compressor_free: Free,
     compress: Compress,
     compress_bound: extern "C" fn(c_int, usize) -> usize,
-    /// The C version doesn't have this.
+    /// `None` if the library doesn't have this
     compress_streams: Option<ForeignCompressor>,
     crc32: Checksum,
     adler32: Checksum,
-    /// The C version doesn't have this.
+    /// `None` if the library doesn't have this
     streams: Option<ForeignStreams>,
     /// The features of the CPU, and how to pretend that there are fewer
     detect: Option<extern "C" fn() -> u32>,
-    limit: Option<Limit>,
+    limit: Option<extern "C" fn(u32)>,
 }
 struct ForeignCompressor {
     new: extern "C" fn(c_int, c_int) -> *mut c_void,
@@ -53,15 +53,6 @@ struct ForeignStreams {
     decompress: StreamDecompress,
     chunk: StreamChunk,
 }
-#[derive(Clone, Copy)]
-enum Limit {
-    Variable(*mut u32),
-    Function(extern "C" fn(u32)),
-}
-// SAFETY: functions, and a variable that is only written while nothing else runs
-unsafe impl Sync for Foreign {}
-// SAFETY: as above
-unsafe impl Send for Foreign {}
 
 fn foreign() -> Option<&'static Foreign> {
     static LIBRARY: OnceLock<Option<Foreign>> = OnceLock::new();
@@ -69,11 +60,10 @@ fn foreign() -> Option<&'static Foreign> {
 }
 fn load(path: &str) -> Foreign {
     let l = Library::open(path).unwrap_or_else(|e| panic!("{e}"));
-    // SAFETY: the declarations in capi/include/zmash.h and in the C version's src/cpu.h
+    // SAFETY: the declarations in capi/include/zmash.h, and those of what tests/mutants.py adds
     unsafe {
-        let variable: Option<*mut u32> = l.get("zmash_cpu_features");
         let detect: Option<extern "C" fn() -> u32> = l.get("zmash_detect_cpu");
-        let function: Option<extern "C" fn(u32)> = l.get("zmash_limit_cpu_features");
+        let limit: Option<extern "C" fn(u32)> = l.get("zmash_limit_cpu_features");
         Foreign {
             decompressor_new: l.get("zmash_decompressor_new").expect("this library isn't zmash"),
             decompressor_free: l.get("zmash_decompressor_free").unwrap(),
@@ -100,7 +90,7 @@ fn load(path: &str) -> Foreign {
                 chunk: l.get("zmash_stream_decompress_chunk").unwrap(),
             }),
             detect,
-            limit: function.map(Limit::Function).or(variable.map(Limit::Variable)),
+            limit,
         }
     }
 }
@@ -114,9 +104,9 @@ pub fn is_crate() -> bool {
 pub fn shows_features() -> bool {
     foreign().is_none_or(|f| f.detect.is_some())
 }
-/// Whether [`features`] also says what [`limit_features`] has left. The C version doesn't.
+/// Whether [`limit_features`] works, so that [`features`] says what it has left
 pub fn shows_limits() -> bool {
-    foreign().is_none_or(|f| matches!(f.limit, Some(Limit::Function(_))))
+    foreign().is_none_or(|f| f.limit.is_some())
 }
 
 /// The CPU's features. Bit 0 has no meaning.
@@ -137,12 +127,11 @@ pub fn limit_features(mask: u32) {
     let mask = mask & allowed_features();
     match foreign() {
         None => zmash::internals::limit_cpu_features(mask),
-        Some(f) => match f.limit {
-            // SAFETY: nothing else runs meanwhile.
-            Some(Limit::Variable(p)) => unsafe { p.write(features() & mask | 1) },
-            Some(Limit::Function(limit)) => limit(mask),
-            None => (),
-        },
+        Some(f) => {
+            if let Some(limit) = f.limit {
+                limit(mask)
+            }
+        }
     }
 }
 
@@ -248,14 +237,14 @@ fn result(status: c_int) -> Result<(), DecompressError> {
 
 /// Decompression in pieces
 pub enum StreamDecompressor {
-    Crate(zmash::StreamDecompressor),
+    Crate(Box<zmash::StreamDecompressor>),
     Foreign(*mut c_void),
 }
 impl StreamDecompressor {
     /// `None` if the library can't do that
     pub fn new(format: Format) -> Option<StreamDecompressor> {
         match foreign() {
-            None => Some(StreamDecompressor::Crate(zmash::StreamDecompressor::new(format))),
+            None => Some(StreamDecompressor::Crate(Box::new(zmash::StreamDecompressor::new(format)))),
             Some(f) => Some(StreamDecompressor::Foreign((f.streams.as_ref()?.new)(format as c_int))),
         }
     }

@@ -1,6 +1,6 @@
 //! Decompression in pieces: how to cut them, and what has to come out of each
 use super::memory::{Buffer, Place};
-use super::reference::Verdict;
+use super::reference::{Verdict, difference};
 use super::rng::Rng;
 use super::subject::StreamDecompressor;
 use std::ops::Range;
@@ -90,9 +90,9 @@ pub fn check(
     let end = loop {
         from.go_on(r, read, stream.len() - read, |range, bytes| bytes.copy_from_slice(&stream[range]));
         to.go_on(r, written, room - written, |range, bytes| {
-            // Whatever isn't written is wrong for sure.
-            let expected = v.output.get(range.start..).unwrap_or(&[]);
-            bytes.iter_mut().zip(expected).for_each(|(o, e)| *o = !e);
+            let wrong = v.wrong.get(range.start..).unwrap_or(&[]);
+            let n = bytes.len().min(wrong.len());
+            bytes[..n].copy_from_slice(&wrong[..n]);
         });
         let (input, output) = (from.from(read), to.from(written));
         let (n, m) = (input.len(), output.len());
@@ -100,13 +100,13 @@ pub fn check(
             Ok(p) => p,
             Err(e) => break Err(e),
         };
-        let expected = v.output.get(written..).unwrap_or(&[]);
-        let same = output[..p.written].iter().zip(expected).position(|(a, b)| a != b);
-        assert_eq!(same.map(|at| written + at), None, "the first wrong byte of the output in pieces");
+        let wrong = difference(&output[..p.written], v.output.get(written..).unwrap_or(&[]));
+        assert_eq!(wrong.map(|at| written + at), None, "the first wrong byte of the output in pieces");
         // What has changed by mistake is most likely near by. If both looked at all of a large piece each time, that would take minutes.
         let [near, near_in] = [m, n].map(|size| if r.one_in(1 + size / 1000) { size } else { 1000 });
-        let mut behind = output[p.written..].iter().zip(expected.get(p.written..).unwrap_or(&[])).take(near);
-        assert!(behind.all(|(&o, &e)| o == !e), "something behind the written bytes has changed");
+        let behind = &output[p.written..][..near.min(m - p.written)];
+        let changed = difference(behind, v.wrong.get(written + p.written..).unwrap_or(&[]));
+        assert_eq!(changed, None, "something behind the written bytes has changed");
         assert!(to.buffer.intact(), "something was written outside of the output");
         let near = n.min(p.read + near_in);
         assert!(input[..near] == stream[read..][..near] && from.buffer.intact(), "the input has changed");

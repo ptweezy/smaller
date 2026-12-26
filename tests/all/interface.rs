@@ -109,6 +109,14 @@ fn usual() {
     }
     assert!(CompressError::NoSpace.to_string().contains("too small"));
     assert!(CompressError::NoMemory.to_string().contains("memory"));
+    #[cfg(feature = "std")]
+    {
+        use std::io::{Error, ErrorKind::*};
+        let kinds = [BadData, Truncated, NoSpace, NoMemory].map(|e| Error::from(e).kind());
+        assert_eq!(kinds, [InvalidData, UnexpectedEof, WriteZero, OutOfMemory]);
+        let kinds = [CompressError::NoSpace, CompressError::NoMemory].map(|e| Error::from(e).kind());
+        assert_eq!(kinds, [WriteZero, OutOfMemory]);
+    }
 }
 
 /// The bound is the largest size that is possible, and not just a safe guess: level 0 makes exactly that.
@@ -212,6 +220,16 @@ fn no_memory() {
         assert!(needs_later("a decompressor", || Some(Decompressor::new()), &mut decompress) > 0);
         let mut d = Decompressor::new();
         decompress(&mut d);
+        // A large stream is worth larger tables and several lanes, but doesn't need them.
+        let s = random::large_block(&mut t.rng, if small() { 500 } else { 200_000 });
+        let mut out = vec![0; s.out.len()];
+        let n = needs("a large stream", || Decompressor::new().decompress(Format::Raw, &s.bytes, &mut out).ok());
+        for more in 0..3 {
+            out.fill(0);
+            zmash::free_unused_memory();
+            with_allocations(n + more, || Decompressor::new().decompress(Format::Raw, &s.bytes, &mut out)).unwrap();
+            assert!(out == s.out);
+        }
         // If a stream fails, it stays like that until it is reset, even if there is memory again.
         let s = random::large_block(&mut t.rng, if small() { 500 } else { 100_000 });
         let mut buffer = vec![0; s.out.len() / 2];
@@ -247,7 +265,13 @@ fn no_memory() {
         for copies in [false, true] {
             assert!(needs_later("a decompressor for streams", new, |d| decompress(d, copies)) > 0);
         }
+        // Without the dictionary, the output could be wrong. So the next call has to fail, even if there is memory again.
+        zmash::free_unused_memory();
         let mut stream = StreamDecompressor::new(Format::Raw);
+        with_allocations(0, || stream.reset_with_dictionary(Format::Raw, b"a"));
+        assert_eq!(stream.decompress(&TINY, &mut [0; 1]), Err(NoMemory));
+        stream.reset(Format::Raw);
+        assert!(stream.decompress(&TINY, &mut [0; 1]).is_ok());
         decompress(&mut stream, false);
 
         let sizes = if small() { &[300, 0, 1] } else { &SIZES[..] };
@@ -322,6 +346,7 @@ fn no_memory() {
                 })
             });
             // If only the dictionary had no memory, the next call says so.
+            zmash::free_unused_memory();
             let mut c = new().unwrap();
             with_allocations(0, || c.reset_with_dictionary(Format::Raw, &TINY));
             assert_eq!(c.compress(&TINY, &mut packed, Flush::Finish), Err(CompressError::NoMemory));
@@ -483,6 +508,64 @@ fn threads() {
             });
         }
     });
+}
+
+/// New compressors and decompressors get the memory that others have just left in other threads, while somebody gives back what waits. The
+/// output is always the same.
+#[test]
+#[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "there are no threads")]
+fn memory_of_other_threads() {
+    let _alone = alone();
+    let (size, count) = if small() { (300, 5) } else { (20_000, 100) };
+    let r = &mut Rng::for_case(1, "memory_of_other_threads", 0);
+    let pack = |level: u32, plain: &[u8]| {
+        let mut packed = vec![0; subject::compress_bound(Format::Zlib, plain.len())];
+        let n = Compressor::new(level).unwrap().compress(Format::Zlib, plain, &mut packed).unwrap();
+        packed.truncate(n);
+        packed
+    };
+    let cases: Vec<_> = (0..if small() { 6 } else { 40 })
+        .map(|i| {
+            let (level, n) = (i % (MAX_LEVEL + 1), r.skewed(size));
+            let plain = data::any(r, n);
+            let packed = pack(level, &plain);
+            (level, plain, packed)
+        })
+        .collect();
+    let work = |k: u64| {
+        let r = &mut Rng::for_case(1, "memory_of_other_threads", k);
+        for _ in 0..count {
+            let (level, plain, packed) = &cases[r.below(cases.len())];
+            let mut out = vec![0xa5; plain.len()];
+            match r.below(8) {
+                0 => zmash::free_unused_memory(),
+                1..4 => assert!(pack(*level, plain) == *packed, "level {level} in thread {k}"),
+                4 => {
+                    let mut c = StreamCompressor::new(*level, Format::Raw).unwrap();
+                    let mut packed = vec![0; subject::compress_bound(Format::Raw, plain.len())];
+                    let done = c.compress(plain, &mut packed, Flush::Finish).unwrap();
+                    assert_eq!((done.read, done.status), (plain.len(), Status::Done), "level {level} in thread {k}");
+                    drop(c);
+                    let done = Decompressor::new().decompress(Format::Raw, &packed[..done.written], &mut out);
+                    assert!(done.unwrap().written == plain.len() && out == *plain, "level {level} in thread {k}");
+                }
+                5 | 6 => {
+                    let done = Decompressor::new().decompress(Format::Zlib, packed, &mut out);
+                    assert_eq!(done, Ok(Decompressed { read: packed.len(), written: plain.len() }), "thread {k}");
+                    assert!(out == *plain, "thread {k}");
+                }
+                _ => {
+                    let (mut d, mut rest, mut at) = (StreamDecompressor::new(Format::Zlib), &packed[..], 0);
+                    while let Some(chunk) = d.next_chunk(&mut rest).unwrap() {
+                        assert!(plain[at..].starts_with(chunk), "thread {k}, behind {at}");
+                        at += chunk.len();
+                    }
+                    assert_eq!((d.result(), at), (Ok(()), plain.len()), "thread {k}");
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| (1..=if small() { 3 } else { 8 }).for_each(|k| _ = scope.spawn(move || work(k))));
 }
 
 /// A decompressor that is kept for a long time sees streams of all kinds, and fails now and then.

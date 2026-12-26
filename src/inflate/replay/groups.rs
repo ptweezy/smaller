@@ -26,12 +26,6 @@ pub(super) fn room<const N: usize>(w: &mut Window, to: usize) -> Option<&mut [u8
     w.get_mut(to..)?.first_chunk_mut()
 }
 
-/// Whether one of these entries is [`OPEN`]
-#[inline(always)]
-pub(super) fn any_open(entries: &[u32]) -> bool {
-    entries.iter().fold(0, |all, e| all | e) & OPEN != 0
-}
-
 /// What the records of a group do (see [`one_by_one`] for their order)
 #[repr(C, align(64))]
 pub(super) struct List<const G: usize> {

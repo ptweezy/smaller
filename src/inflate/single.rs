@@ -6,6 +6,7 @@ use super::DecompressError::{self, BadData, NoSpace, Truncated};
 ))]
 use super::copy;
 use super::input::{ASKS, Input, position};
+use super::narrow;
 use super::tables::*;
 use crate::common::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -24,9 +25,9 @@ pub(super) struct Output<'a> {
     pub(super) max: usize,
 }
 
-/// A round of the loops writes up to so many bytes, if there is no match of more than 16 bytes: two entries with up to 3
-/// literals, as far as the compiler knows, or 7 literals, and the 16 bytes that are always copied.
-const ROUND: usize = 7 + 16;
+/// A round of the loop writes up to so many bytes, if there is no match of more than 32: an entry with up to 3 literals, as far as the
+/// compiler knows, and the 32 bytes that are always copied. Two entries with literals, or several at once, need less.
+pub(super) const ROUND: usize = 3 + 32;
 /// The fast ways to copy a match can change up to so many bytes from its start on.
 pub(super) const MATCH_ROOM: usize = MAX_MATCH.next_multiple_of(64);
 /// With so much room behind the end of the output, everything goes the fast way.
@@ -77,7 +78,7 @@ pub(super) fn careful(t: &View, s: &mut Input, out: &mut Output) -> Result<bool,
 #[inline(never)]
 fn step(t: &View, b: u64, left: u64, out: &mut [u8], at: usize, max: usize) -> Result<(u32, usize), DecompressError> {
     let x = t.symbol(b);
-    let is_literal = x.entry & SPECIAL != SPECIAL;
+    let is_literal = x.entry >> 6 & 3 == 1;
     let to = at + is_literal as usize;
     let end = to + x.len;
     if x.bits as u64 > left {
@@ -90,18 +91,21 @@ fn step(t: &View, b: u64, left: u64, out: &mut [u8], at: usize, max: usize) -> R
         return Err(NoSpace);
     }
     if is_literal {
-        out[at] = (x.entry >> 16) as u8;
+        *part_mut(out, at) = (x.entry >> 16) as u8;
     }
     copy_plain(out, to, x.offset, x.len);
     Ok((x.bits, end))
 }
 
 /// In a position in the input: the block has ended there.
-const ENDED: u64 = 1 << 63;
+pub(super) const ENDED: u64 = 1 << 63;
 /// Decodes as long as there is so much input and room for output that nothing has to be checked, up to the end of the block or another
 /// entry that is left to [`careful`]. Returns where that is in the input, maybe with [`ENDED`], and in the output. (While it runs,
 /// these aren't worth registers.)
 fn fast(t: &View, s: &mut Input, out: &mut Output) -> (u64, usize) {
+    if NARROW {
+        return narrow::fast(t, s, out);
+    }
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return fast_loop(Neon::get(), t, s, out);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -125,22 +129,26 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
 /// Copies a match, as far as there is room.
 #[inline(never)]
 pub(super) fn copy_plain(out: &mut [u8], to: usize, offset: usize, len: usize) {
+    const N: usize = 32;
     let (mut at, end, mut distance) = (to, to + len, offset);
     while at < end {
         no_unrolling();
-        let Some(part) = out.get_mut(at.wrapping_sub(distance)..at + 16) else {
+        let Some(part) = out.get_mut(at.wrapping_sub(distance)..at + N) else {
             // too near to the end
             for i in at..end.min(out.len()) {
                 no_unrolling();
-                out[i] = out[i.wrapping_sub(offset)];
+                *part_mut(out, i) = *part(out, i.wrapping_sub(offset));
             }
             return;
         };
-        let bytes: [u8; 16] = *part.first_chunk().unwrap();
+        let bytes: [u8; N] = *chunk(part, 0);
         *part.last_chunk_mut().unwrap() = bytes;
-        at += distance.min(16);
-        // The bytes repeat, so that they are also right at twice the distance.
-        distance <<= (distance < 16) as usize;
+        if unlikely(distance < N) {
+            // The bytes repeat, so that they are also right at twice the distance.
+            (at, distance) = (at + distance, 2 * distance);
+        } else {
+            at += N; // The CPU knows this at once.
+        }
     }
 }
 
@@ -148,13 +156,14 @@ pub(super) fn copy_plain(out: &mut [u8], to: usize, offset: usize, len: usize) {
 trait Cpu: Copy {
     /// Whether the loop also has what makes it faster, but larger
     const LARGE: bool;
-    const REGISTERS: usize = 16;
-    /// Only for the larger one: the first `offset` of these bytes again and again
+    /// Whether a wrong branch takes longer than [`repeat`](Cpu::repeat) for every match
+    const REPEATS: bool = false;
+    /// If `offset` is less than 16, the first 16 bytes become the first `offset` of them again and again. Only used if `LARGE`.
     #[inline(always)]
-    fn repeat(self, part: [u8; 16], _offset: usize) -> [u8; 16] {
-        part
+    fn repeat(self, bytes: [u8; 32], _offset: usize) -> [u8; 32] {
+        bytes
     }
-    /// Copies a match as far as there is room, or only what it has behind its first 16 bytes. Up to [`MATCH_ROOM`] bytes can change.
+    /// Copies a match, as far as there is room. Up to [`MATCH_ROOM`] bytes can change.
     #[inline(always)]
     fn copy(self, out: &mut [u8], to: usize, offset: usize, len: usize) {
         copy_plain(out, to, offset, len);
@@ -180,8 +189,8 @@ impl Cpu for () {
 impl Cpu for Avx2 {
     const LARGE: bool = true;
     #[inline(always)]
-    fn repeat(self, part: [u8; 16], offset: usize) -> [u8; 16] {
-        copy::repeat_lanes(self, part, offset)
+    fn repeat(self, bytes: [u8; 32], offset: usize) -> [u8; 32] {
+        copy::repeat_first(self, bytes, offset)
     }
     #[inline(always)]
     fn copy(self, out: &mut [u8], to: usize, offset: usize, len: usize) {
@@ -200,10 +209,10 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 impl Cpu for Neon {
     const LARGE: bool = true;
-    const REGISTERS: usize = 32;
+    const REPEATS: bool = !ARM_SERVER;
     #[inline(always)]
-    fn repeat(self, part: [u8; 16], offset: usize) -> [u8; 16] {
-        copy::repeat_lanes(self, part, offset)
+    fn repeat(self, bytes: [u8; 32], offset: usize) -> [u8; 32] {
+        copy::repeat_first(self, bytes, offset)
     }
     #[inline(always)]
     fn copy(self, out: &mut [u8], to: usize, offset: usize, len: usize) {
@@ -211,24 +220,19 @@ impl Cpu for Neon {
     }
 }
 
-/// Decodes up to 7 literals of a static block at once. Returns how many bits they use and how many there are. `buf` has at least 57 bits.
-#[inline(never)]
-fn at_once(buf: u64, window: &mut [u8; ROUND]) -> (u32, u32) {
+/// Which of the next literals in a static block don't have 8 bits: the lowest bit of their byte is set. `buf` has at least 57 bits.
+#[inline(always)]
+fn not_eight(buf: u64) -> u64 {
     // The codes of 8 bits are 0x30 to 0xbf. So the first two bits aren't both 1, and if they are both 0, the next two are both 1.
     let (second, third, fourth) = (buf >> 1, buf >> 2, buf >> 3);
-    let other = (buf & second | !(buf | second | third & fourth)) & 0x0101_0101_0101_0101;
-    let codes = buf.reverse_bits().swap_bytes();
-    put(window, 0, codes.wrapping_sub(0x3030_3030_3030_3030).to_le_bytes());
-    if likely(other & ((1 << 56) - 1) == 0) {
-        return (56, 7); // If the CPU has guessed this, the next ones don't have to wait.
-    }
-    let bits = other.trailing_zeros();
-    (bits, bits / 8)
+    (buf & second | !(buf | second | third & fourth)) & 0x0101_0101_0101_0101
 }
 
 #[inline(always)]
 fn fast_loop<C: Cpu>(cpu: C, t: &View, s: &mut Input, out: &mut Output) -> (u64, usize) {
-    let (all, litlen, offsets, is_static) = (s.data, t.litlen, &t.small.offset, t.small.is_static);
+    let (all, litlen, offsets) = (s.data, t.litlen, &t.small.offset);
+    // In a static block, which of the next literals have to have 8 bits so that they come at once. In others, this is 0.
+    let mut eights = t.small.is_static as u64;
     let Output { data: out, at, max } = out;
     let (mut at, mut next) = (*at, (s.pos >> 3) as usize);
     let nothing = (s.pos, at);
@@ -236,11 +240,10 @@ fn fast_loop<C: Cpu>(cpu: C, t: &View, s: &mut Input, out: &mut Output) -> (u64,
     let (Some(last), Some(limit)) = (data.len().checked_sub(8), out.len().checked_sub(ROUND)) else {
         return nothing;
     };
-    // The compiler knows what these mean: no index that has been masked can be too large, and neither can one up to `last_from` for
-    // 16 bytes.
+    // The compiler knows what these mean: no index that has been masked can be too large, and neither can one up to `limit` for
+    // `ROUND` bytes.
     let Some(mask) = litlen.len().checked_sub(1) else { return nothing };
     let look_up = |b: u64| litlen[b as usize & mask];
-    let last_from = out.len() - 16;
     let limit = limit.min(*max);
     let Some(first) = all.get(next..).and_then(|d| d.first_chunk()) else { return nothing };
     // The low 6 bits of `left` say how many bits of `buf` are valid at least. `next` is the byte that the bits behind those
@@ -248,8 +251,6 @@ fn fast_loop<C: Cpu>(cpu: C, t: &View, s: &mut Input, out: &mut Output) -> (u64,
     let mut buf = u64::from_le_bytes(*first) >> (s.pos & 7);
     let mut left = 56 - (s.pos & 7) as u32;
     next += 7;
-    // Whether the next symbol is none of several literals at once
-    let mut other = false;
 
     /// Fills `buf`. Then all 64 bits are valid, although `left` only counts whole bytes.
     macro_rules! refill {
@@ -271,136 +272,141 @@ fn fast_loop<C: Cpu>(cpu: C, t: &View, s: &mut Input, out: &mut Output) -> (u64,
     // The usual symbols never leave the inner loop.
     let ended = 'all: loop {
         let mut e = look_up(buf);
-        let mut first;
         'rounds: loop {
             refill!('all);
-            if C::LARGE && unlikely(is_static) && !replace(&mut other, false) {
-                // First, as many literals as possible at once
-                if at > limit {
-                    break 'all false;
+            // In a static block, literals of 8 bits come several at once.
+            if C::LARGE && unlikely(eights != 0) {
+                let others = not_eight(buf);
+                if others & eights == 0 {
+                    if at > limit {
+                        break 'all false;
+                    }
+                    let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
+                    let codes = buf.reverse_bits().swap_bytes();
+                    put(window, 0, codes.wrapping_sub(0x3030_3030_3030_3030).to_le_bytes());
+                    if likely(others << 8 == 0) {
+                        // If the CPU has guessed this, the next ones don't have to wait. `buf` doesn't have enough bits for an index any
+                        // more, so `e` becomes an entry with no literals and no bits. The one behind it is looked up if it is needed.
+                        (buf, left, at, e) = (buf >> 56, left.wrapping_sub(56), at + 7, LITERALS);
+                        continue 'rounds;
+                    }
+                    let bits = others.trailing_zeros();
+                    buf >>= bits & 63;
+                    left = left.wrapping_sub(bits);
+                    at += bits as usize / 8;
+                    e = look_up(buf);
+                    if e & LITERALS != 0 {
+                        // This one has 9 bits, so there are probably more. Fewer than four between them aren't worth a wrong guess of
+                        // the CPU.
+                        eights = 0x0101_0101;
+                    }
+                    continue 'rounds;
                 }
-                let (bits, literals) = at_once(buf, out[at..].first_chunk_mut().unwrap());
-                buf >>= bits & 63;
-                left = left.wrapping_sub(bits);
-                at += literals as usize;
-                // What comes next can take more than what is left in `buf`.
-                if literals == 7 || C::REGISTERS > 16 {
-                    other = literals != 7;
-                    continue 'all;
-                }
-                e = look_up(buf);
-                refill!('all);
-            }
-            if at > limit {
-                break 'all false;
             }
 
             // Two entries without a match use up to 24 bits. One and a match use up to 12 + 12 + 5 + 8 + 13, and the next index needs 12
             // more.
-            let mut literals = (e >> 6 & 3) as usize;
-            let mut c = buf >> (e & 63);
-            first = 0;
-            let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
-            if e & (NO_OFFSET | LONG) != 0 {
-                put(window, 0, ((e >> 16) as u16).to_le_bytes());
-                if unlikely(literals == 3) {
-                    break;
+            if e & LITERALS != 0 {
+                if at > limit {
+                    break 'all false;
                 }
+                let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
+                buf >>= e & 63;
+                let next = look_up(buf);
+                put(window, 0, ((e >> 16) as u16).to_le_bytes());
+                let n = (e >> 6 & 3) as usize;
+                at += n;
                 left = left.wrapping_sub(e);
-                first = literals;
-                buf = c;
-                e = look_up(c);
-                c = buf >> (e & 63);
-                literals = (e >> 6 & 3) as usize;
-                if e & (NO_OFFSET | LONG) != 0 {
-                    put(window, first, ((e >> 16) as u16).to_le_bytes());
-                    if unlikely(literals == 3) {
-                        break;
-                    }
+                e = next;
+                if e & LITERALS != 0 {
+                    buf >>= e & 63;
+                    let next = look_up(buf);
+                    put(window, n, ((e >> 16) as u16).to_le_bytes());
+                    at += (e >> 6 & 3) as usize;
                     left = left.wrapping_sub(e);
-                    at += first + literals;
-                    buf = c;
-                    e = look_up(c);
+                    e = next;
                     continue 'rounds;
                 }
             }
-            // What the next round has to wait for comes first.
-            let o = offsets[c as u8 as usize];
-            let mut d = c >> (o & 63);
-            let after = look_up(d);
-            // Without a literal in front of the match, two bytes go where nobody has to wait for them.
-            let (done, text) = if literals == 3 { (first, first + 16) } else { (first + literals, first) };
-            put(window, text, ((e >> 16) as u16).to_le_bytes());
-            let to = at + done;
-            let mut end = at + first + literals + (e >> 24) as usize + cpu.extra(buf, e);
-            let offset = (o >> 16) as usize + cpu.extra(c, o);
-            let from = to.wrapping_sub(offset); // too large if the offset is
-            if from > last_from {
-                cold_path();
-                break;
+            if at > limit {
+                break 'all false;
             }
-            if o & LONG != 0 {
+            // What the next round has to wait for comes first.
+            let c = buf >> (e & 63);
+            let o = offsets[c as u8 as usize];
+            let d = c >> (o & 63);
+            let after = look_up(d);
+            let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
+            put(window, 0, ((e >> 16) as u16).to_le_bytes());
+            let n = (e >> 6 & 3) as usize;
+            let extra = || cpu.extra(buf, e);
+            let mut len = (e >> 24) as usize + if EXTRA_IN_LOOP { extra() } else { 0 };
+            let offset = (o >> 16) as usize + cpu.extra(c, o);
+            let mut to = at + n;
+            let from = to.wrapping_sub(offset); // too large if the offset is
+            let right = if C::REPEATS { offset.max(16) } else { offset };
+            if likely(n != 3) && likely(len <= right && from <= limit) && (!C::REPEATS || likely(o & LONG == 0)) {
+                let mut part: [u8; 32] = *out[from..].first_chunk().unwrap();
+                if C::REPEATS {
+                    part = cpu.repeat(part, offset);
+                }
+                let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
+                put(window, n, part);
+            } else {
                 cold_path();
-                break;
+                if n == 3 {
+                    if e & (LONG | NO_OFFSET) != 0 {
+                        break;
+                    }
+                    (to, len) = (at, (e >> 24) as usize + MIN_MATCH + extra());
+                }
+                if offset.wrapping_sub(1) >= to {
+                    break; // It isn't in the table, or is invalid.
+                }
+                if !C::LARGE {
+                    cpu.copy(out, to, offset, len);
+                } else if !C::REPEATS && len <= 16 {
+                    let part = cpu.repeat(*chunk(out, to - offset), offset);
+                    *chunk_mut(out, to) = part;
+                } else {
+                    // In data that repeats, the same match often follows again and again, unless there is a literal in front.
+                    let (bits, one, mut rest) = (e.wrapping_add(o) & 63, len, d); // 2 to 40 bits
+                    left = left.wrapping_sub(bits);
+                    while (buf ^ rest) << (bits.wrapping_neg() & 63) == 0
+                        && n != 1
+                        && left & 63 >= bits + LITLEN_BITS as u32 // Behind them, there have to be enough for `e`.
+                        && to + len + one <= limit
+                    {
+                        left = left.wrapping_sub(bits);
+                        rest >>= bits;
+                        len += one;
+                    }
+                    cpu.copy(out, to, offset, len);
+                    (at, buf) = (to + len, rest);
+                    continue 'all;
+                }
             }
             left = left.wrapping_sub(e).wrapping_sub(o);
-            let part = cpu.repeat(*out[from..].first_chunk().unwrap(), offset);
-            let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
-            put(window, done, part);
-            if end <= to + if C::LARGE { 16 } else { offset.min(16) } {
-                (at, buf, e) = (end, d, after);
-                continue 'rounds;
-            }
-            cold_path();
-            // In data that repeats, the same match often follows again and again. If the next 32 bits don't say so, or there is
-            // a literal in front, it isn't worth a look.
-            if C::LARGE && buf as u32 == d as u32 && literals == 3 {
-                let (bits, len) = (e.wrapping_add(o) & 63, end - to); // 2 to 40 bits
-                // Behind them, there have to be enough bits for `e`.
-                while (buf ^ d) << (bits.wrapping_neg() & 63) == 0
-                    && left & 63 >= bits + LITLEN_BITS as u32
-                    && end + len <= limit
-                {
-                    left = left.wrapping_sub(bits);
-                    d >>= bits;
-                    end += len;
-                }
-            }
-            let far = offset as u16 as usize; // So the compiler knows that nothing overflows.
-            if far >= 32
-                && let Some(mut rest) = out.get_mut(from..end + 63)
-            {
-                while rest.len() >= far + 64 {
-                    for i in [0, 32] {
-                        let bytes: [u8; 32] = *rest[i..].first_chunk().unwrap();
-                        *rest[far + i..].first_chunk_mut().unwrap() = bytes;
-                    }
-                    rest = &mut rest[64..];
-                }
-            } else {
-                cpu.copy(out, to, offset, end - to);
-            }
-            (at, buf) = (end, d);
-            continue 'all;
+            (at, buf, e) = (to + len, d, after);
         }
         // The end of the block, or `e` or the offset behind it isn't in the tables.
         cold_path();
-        at += first;
         // Behind the end of the room, nothing counts as done, not even the end of the block. The next round stops in front of it.
         if e & UNKNOWN == END_OF_BLOCK && at <= limit {
             left = left.wrapping_sub(e);
             break true;
         }
-        if first != 0 {
+        if left & 63 < 56 {
             continue; // More bits have to be valid, as many as at the start of a round.
         }
-        let Ok((bits, end)) = step(t, buf, 64, out, at, out.len()) else { break false };
+        // A literal, a match and an index can take 7 + 48 + 12 bits, more than there are. If there may not be enough for the index, the
+        // symbol is left to `careful`.
+        let most = (left & 63) as u64 - LITLEN_BITS as u64;
+        let Ok((bits, end)) = step(t, buf, most, out, at, out.len()) else { break false };
         if end == at {
             break false;
         }
-        left = left.wrapping_sub(bits);
-        buf >>= bits & 63;
-        at = end;
+        (buf, left, at) = (buf >> (bits & 63), left.wrapping_sub(bits), end);
     };
     (position(next, left) | (ended as u64) << 63, at)
 }
@@ -475,14 +481,102 @@ mod tests {
         }
     }
 
+    /// Any order of codes with up to 15 bits. A literal, a match and the literal behind it can take more bits than the loop has at once.
+    #[test]
+    fn long_codes() {
+        /// Symbols, their first lengths and offsets, and the extra bits
+        const LENGTHS: [[usize; 3]; 6] =
+            [[257, 3, 0], [264, 10, 0], [285, 258, 0], [276, 59, 3], [283, 195, 5], [284, 227, 5]];
+        const OFFSETS: [[usize; 3]; 16] = [
+            [0, 1, 0],
+            [1, 2, 0],
+            [2, 3, 0],
+            [3, 4, 0],
+            [5, 7, 1],
+            [7, 13, 2],
+            [9, 25, 3],
+            [11, 49, 4],
+            [13, 97, 5],
+            [15, 193, 6],
+            [17, 385, 7],
+            [20, 1025, 9],
+            [23, 3073, 10],
+            [26, 8193, 12],
+            [28, 16385, 13],
+            [29, 24577, 13],
+        ];
+        const LITERALS: [usize; 9] = [0, 1, 97, 98, 99, 100, 101, 102, 255];
+        let mut rng = Random(1);
+        let mut d = Decompressor::new();
+        for round in 0..if cfg!(miri) { 3 } else { 300 } {
+            let mut lens = [[0u8; 286], [0; 286]];
+            let used = [&LITERALS[..], &[EOB], &LENGTHS.map(|l| l[0])].concat();
+            for (lens, mut symbols) in lens.iter_mut().zip([used, OFFSETS.map(|o| o[0]).to_vec()]) {
+                for n in (1..=16).rev() {
+                    // The longest codes are mostly for the symbols with the most extra bits.
+                    let i = if n > 14 && rng.below(4) != 0 { symbols.len() - 1 } else { rng.below(symbols.len()) };
+                    lens[symbols.remove(i)] = n.min(15) as u8;
+                }
+            }
+            let [litlen, offset] = &lens;
+            // A stored block makes room for the offsets.
+            let mut out: Vec<u8> = (0..32768 + rng.below(100)).map(|i| (i * i >> 7) as u8).collect();
+            let mut s = Bits(Vec::new());
+            s.put(0, 8);
+            s.put(out.len() | (!out.len() & 0xffff) << 16, 32);
+            out.iter().for_each(|&b| s.put(b as usize, 8));
+            s.put(1 | 2 << 1 | 29 << 3 | 29 << 8 | 15 << 13, 17);
+            s.put(0, 9); // no symbols for repeated lengths, but the others have 4 bits
+            (0..16).for_each(|_| s.put(4, 3));
+            for &n in litlen.iter().chain(&offset[..30]) {
+                s.symbol(&[4; 16], n as usize);
+            }
+            for _ in 0..if cfg!(miri) { 300 } else { 1000 } {
+                if rng.below(2) == 0 {
+                    let literal = LITERALS[rng.below(LITERALS.len())];
+                    s.symbol(litlen, literal);
+                    out.push(literal as u8);
+                    continue;
+                }
+                let [symbol, first, more] = LENGTHS[rng.below(LENGTHS.len())];
+                let [offset_symbol, near, further] = OFFSETS[rng.below(OFFSETS.len())];
+                let (a, b) = (rng.below(1 << more), rng.below(1 << further));
+                s.symbol(litlen, symbol);
+                s.put(a, more);
+                s.symbol(offset, offset_symbol);
+                s.put(b, further);
+                (0..first + a).for_each(|_| out.push(out[out.len() - near - b]));
+            }
+            s.symbol(litlen, EOB);
+            let stream = s.bytes();
+            for features in [0, !0].into_iter().skip(cfg!(miri) as usize) {
+                limit_cpu_features(features);
+                let mut found = alloc::vec![1; out.len()];
+                let result = d.decompress(Format::Raw, &stream, &mut found);
+                limit_cpu_features(!0);
+                assert!(result.is_ok(), "round {round}");
+                assert!(found == out, "round {round}: at {:?}", (0..out.len()).find(|&i| found[i] != out[i]));
+            }
+        }
+    }
+
     /// The loop takes several matches at once if one follows itself again and again. Nothing else must be taken for one of them, and
     /// what comes behind them has to be found.
     #[test]
     fn repeated_matches() {
         /// Symbols, their first lengths and offsets, and the extra bits
         const LENGTHS: [[usize; 3]; 5] = [[258, 4, 0], [270, 23, 2], [280, 115, 4], [284, 227, 5], [285, 258, 0]];
-        const OFFSETS: [[usize; 3]; 7] =
-            [[0, 1, 0], [2, 3, 0], [5, 7, 1], [9, 25, 3], [13, 97, 5], [20, 1025, 9], [27, 12289, 12]];
+        const OFFSETS: [[usize; 3]; 9] = [
+            [0, 1, 0],
+            [2, 3, 0],
+            [5, 7, 1],
+            [9, 25, 3],
+            [13, 97, 5],
+            [20, 1025, 9],
+            [27, 12289, 12],
+            [28, 16385, 13],
+            [29, 24577, 13],
+        ];
         let mut rng = Random(1);
         let mut d = Decompressor::new();
         for round in 0..if cfg!(miri) { 3 } else { 300 } {

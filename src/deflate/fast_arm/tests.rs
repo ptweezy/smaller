@@ -1,6 +1,6 @@
 use super::super::ALONE;
+use super::super::Parts;
 use super::super::bits::BitWriter;
-use super::super::block::Memory;
 use super::super::tests::{Random, check, old_positions};
 use super::*;
 use crate::mem::{Junk, spoil, zeroed};
@@ -171,7 +171,7 @@ fn like_plain() {
     let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
     let (mut fast, mut slow) = (zeroed::<FastArm>().unwrap(), zeroed::<FastArm>().unwrap());
     let (mut space, mut other) = (zeroed::<Space>().unwrap(), zeroed::<Found>().unwrap());
-    let mut scratch = Memory::default();
+    let mut scratch = Parts::new();
     for seed in 1..=seeds {
         let input = random_input(seed);
         let step = seed as usize % 3 + 1;
@@ -182,14 +182,15 @@ fn like_plain() {
         let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
             // Some batches are looked up with other strings, whatever they are.
             let strings = [b.strings, b.strings, batches::THREE, batches::EVERY_OTHER][r.below(4)];
-            let (b, step) = (&Batch { strings, ..*b }, if strings != 0 { 1 } else { step });
+            let b = &Batch { strings, step: if strings == 0 { b.step } else { 1 }, ..*b };
+            let step = b.step as usize;
             let what = format!(
                 "seed {seed}, batch at {} of {}, step {step}, strings {strings:x}",
-                b.base + b.from,
+                b.base.wrapping_add(b.from),
                 input.len()
             );
             let to = b.limit.min(b.from + BATCH);
-            let base = (WINDOW_SIZE + b.base) as u32;
+            let base = (WINDOW_SIZE + 1).wrapping_add(b.base) as u32;
             let count = find(step, b, base, to, &mut fast.table, &mut fast.work);
             let all = plain::find(step, b, base, to, &mut slow.table, &mut slow.work.hits);
             assert_eq!(count, all, "{what}");
@@ -203,8 +204,8 @@ fn like_plain() {
             plain::compare(b.window, step, count, &mut slow.work.hits);
             let n = fill(count, &mut fast.work.hits);
             assert_eq!(fast.work.hits.reach[..count], slow.work.hits.reach[..count], "{what}");
-            choose(step, cost(b, BATCH), n, &mut fast.work);
-            plain::choose(&fast.work.hits, step, cost(b, BATCH), n, &mut slow.work.rows);
+            choose(step, b.cost as u8, n, &mut fast.work);
+            plain::choose(&fast.work.hits, step, b.cost as u8, n, &mut slow.work.rows);
             for (row, (a, b)) in fast.work.rows.both[..n].iter().zip(&slow.work.rows.both[..n]).enumerate() {
                 assert_eq!(a[0], b[0], "{what}, row {row}");
                 for lane in (0..LANES).filter(|&lane| a[0][lane] != 0) {
@@ -215,19 +216,17 @@ fn like_plain() {
             plain::trace(n, &mut slow.work.rows);
             assert!(fast.work.rows.taken[..n / 8] == slow.work.rows.taken[..n / 8], "{what}");
             let last = found.count;
-            (other.count, other.end[last]) = (last, found.end[last]);
-            collect(b, to, n, &mut fast.work, found);
+            other.count = last;
+            other.parts::<ROOM>()[1][last] = found.parts::<ROOM>()[1][last];
+            collect(b, to, n, count, &mut fast.work, found);
             plain::collect(b, to, &fast.work.hits, n, &slow.work.rows, &mut other);
-            let all = last + 1..other.count + 1;
-            assert_eq!(found.start[all.clone()], other.start[all.clone()], "{what}");
-            assert_eq!(found.end[all.clone()], other.end[all.clone()], "{what}");
-            assert_eq!(found.offset[all.clone()], other.offset[all], "{what}");
-            assert_eq!(found.count, other.count, "{what}");
+            let matches = |f: &super::super::block::Matches| (last + 1..=f.count).map(|i| f.get(i)).collect::<Vec<_>>();
+            assert_eq!(matches(found), matches(&*other), "{what}");
             to
         };
         let mut out = BitWriter::new(&mut output);
         let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        batches::compress(step == 1, &mut stream, &mut space, &mut passes).unwrap();
+        batches::compress(step, &mut stream, &mut space, &mut passes).unwrap();
         let n = stream.out.bits().bytes();
         check(&output[..n], &input, &format!("seed {seed}"));
     }

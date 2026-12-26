@@ -25,6 +25,12 @@ export async function main({ load, args, log }) {
 		if (!ok && ++failures <= 20) log(`wrong: ${what} (${where})`);
 	};
 	const equal = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+	const join = (...parts) => {
+		const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+		let at = 0;
+		for (const p of parts) all.set(p, at), (at += p.length);
+		return all;
+	};
 	// The code of the error that this throws, or its class if it has no code
 	const error = (f) => {
 		try {
@@ -92,9 +98,11 @@ export async function main({ load, args, log }) {
 		check(equal(decompress(theirs, { format, maxSize: n + rnd(3) }), data), 'maxSize is just enough');
 		if (n) check(error(() => decompress(theirs, { format, maxSize: rnd(n) })) === 'TOO_LARGE', 'maxSize is too small');
 		check(error(() => decompress(theirs.subarray(0, rnd(theirs.length)), { format })) === 'TRUNCATED', 'the end is missing');
-		const longer = new Uint8Array(theirs.length + 1);
-		longer.set(theirs);
-		check(['BAD_DATA', 'TRUNCATED'].includes(error(() => decompress(longer, { format }))), 'there is something behind the stream');
+		for (const tail of [[0], [0, 0, 0], new Uint8Array(9), [97], [0x1f, 0]])
+			check(error(() => decompress(join(theirs, tail), { format })) === 'BAD_DATA', `${tail} behind the stream`);
+		// This is how another member of a gzip file begins.
+		for (const tail of [[0x1f], [0x1f, 0x8b, 8]])
+			check(error(() => decompress(join(theirs, tail), { format })) === (format === 'gzip' ? 'TRUNCATED' : 'BAD_DATA'), `${tail} behind the stream`);
 		if (format !== 'raw') {
 			// Some bits don't matter, but then the data has to be the same.
 			const damaged = Uint8Array.from(theirs), header = format === 'zlib' ? 2 : 10;
@@ -103,9 +111,7 @@ export async function main({ load, args, log }) {
 			const problem = error(() => (out = decompress(damaged, { format })));
 			check(['BAD_DATA', 'TRUNCATED'].includes(problem) || (problem === 'none' && equal(out, data)), `a wrong bit (${problem})`);
 		}
-		const both = new Uint8Array(packed.length + theirs.length);
-		both.set(packed);
-		both.set(theirs, packed.length);
+		const both = join(packed, theirs);
 		if (format === 'gzip') {
 			const out = decompress(both);
 			check(out.length === 2 * n && equal(out.subarray(0, n), data) && equal(out.subarray(n), data), 'two members');
@@ -127,9 +133,45 @@ export async function main({ load, args, log }) {
 		const out = decompress(packed, { format });
 		check(out.length === large.length && crc32(out) === crc32(large), format);
 	}
+	// The most that a buffer can have is 2 GB - 1. These need more than half of that, and nothing says so at the beginning: only the
+	// size of a gzip file's last member is known, and nothing at all for the other formats.
+	if (!failures) {
+		const zeros = new Uint8Array(1_050_000), member = compress(zeros), count = 1030;
+		const part = zlib?.deflateRawSync(zeros, { finishFlush: zlib.constants.Z_SYNC_FLUSH }); // It has no last block.
+		let sum = 0;
+		for (let i = 0; i < count; i++) sum = crc32(zeros, sum);
+		for (const [format, data] of [['gzip', join(...Array(count).fill(member))], ['raw', part && join(...Array(count).fill(part), [3, 0])]]) {
+			if (!data) continue;
+			const out = decompress(data, { format });
+			check(out.length === count * zeros.length && crc32(out) === sum, `1.08 GB, ${format}`);
+			if (format === 'raw') check(error(() => decompress(data, { format, maxSize: out.length - 1 })) === 'TOO_LARGE', '1.08 GB and maxSize');
+		}
+	}
 	// The last bytes of a gzip file say how large the data is. If the end is missing, others are there, such as these: 4 GB.
 	const cut = compress(new Uint8Array(5e6).map(() => rnd(256))).subarray(0, -1000).fill(0xee, -4);
 	check(error(() => decompress(cut)) === 'TRUNCATED', 'the end of a large file is missing');
+
+	// The compressor of each level gets memory that something else has used, and makes the same as with new memory.
+	where = 'memory in use';
+	const used = await load(), some = randomData(50000);
+	used.compress(new Uint8Array(3e6).map(() => rnd(256)), { level: 0 });
+	for (let level = minLevel; level <= maxLevel; level++)
+		check(equal(used.compress(some, { level }), (await load()).compress(some, { level })), `level ${level}`);
+	// Those of all levels fit into the memory that a module may keep, together with the decompressor and 300 KB of data. So such data
+	// never starts another one.
+	const { Instance } = WebAssembly;
+	let started = 0;
+	WebAssembly.Instance = class extends Instance {
+		constructor(...a) {
+			super(...a);
+			started++;
+		}
+	};
+	const kept = await load(), part = new Uint8Array(3e5).map((_, i) => rnd(i < 2e5 ? 256 : 4));
+	for (let i = 0; i < 2; i++)
+		for (let level = minLevel; level <= maxLevel; level++) check(equal(kept.decompress(kept.compress(part, { level })), part), `level ${level}`);
+	WebAssembly.Instance = Instance;
+	check(!started, `${started} new modules for 300 KB`);
 	log(failures ? `${failures} checks failed.` : `All fine: ${rounds} rounds with seed ${seed}, levels ${minLevel} to ${maxLevel}.`);
 	return !failures;
 }

@@ -119,6 +119,101 @@ fn large_streams() {
     });
 }
 
+/// Short messages behind long matches. There is another match finder for those, and it may hand the messages over to the encoder in
+/// several parts, or not be the right one for them. If enough of them are very short, others take over.
+#[test]
+fn short_after_long() {
+    all_cases(FORMATS.len() as u64 * levels(), |t| {
+        let format = FORMATS[(t.case / levels()) as usize];
+        let Some(mut c) = new(t, format) else { return };
+        for round in 0..(20 / subject::less((t.case % levels()) as u32)).max(1) {
+            // Records that hardly differ
+            let mut record = vec![0; t.rng.pick(&[300, 1000, 2000])];
+            t.rng.fill(&mut record);
+            let mut plain = Vec::new();
+            let size = t.rng.range(60_000, 200_000);
+            while plain.len() < size {
+                let at = t.rng.below(record.len());
+                record[at] = t.rng.byte();
+                plain.extend(&record);
+            }
+            let mut ends = vec![plain.len()];
+            let (many, few) =
+                ([1, 40, 100, 200, 256, 257], [1, 100, 600, 1500, 2500, 3000, 3500, 4000, 4096, 4097, 6000]);
+            let (count, sizes) = if t.rng.one_in(3) { (30, &many[..]) } else { (6, &few[..]) };
+            for _ in 0..t.rng.range(1, count) {
+                // And then the same words again and again, or whatever else there is
+                let mut words = vec![vec![0; 10]; t.rng.pick(&[5, 20, 60])];
+                for word in &mut words {
+                    word.truncate(t.rng.range(5, 10));
+                    t.rng.fill(word);
+                }
+                let end = plain.len() + t.rng.pick(sizes);
+                if t.rng.one_in(5) {
+                    let n = end - plain.len();
+                    plain.extend(data::any(&mut t.rng, n));
+                }
+                while plain.len() < end {
+                    plain.extend(&words[t.rng.below(words.len())]);
+                }
+                plain.truncate(end);
+                ends.push(end);
+            }
+            c.reset(format, None);
+            let (mut packed, mut from) = (Packed { bytes: vec![], flushes: vec![] }, 0);
+            for &end in &ends {
+                let last = end == plain.len();
+                // A full flush makes it forget what the data is like.
+                let flush = if t.rng.one_in(8) { Flush::Full } else { Flush::Sync };
+                let flush = if last { Flush::Finish } else { flush };
+                let mut out = vec![0; c.compress_bound(end - from)];
+                let p = c.compress(&plain[from..end], &mut out, flush);
+                assert_eq!((p.read, p.status), (end - from, if last { Status::Done } else { Status::NeedsInput }));
+                packed.bytes.extend(&out[..p.written]);
+                if !last {
+                    packed.flushes.push((flush, end, packed.bytes.len()));
+                }
+                from = end;
+            }
+            let v = t.check(format, &packed.bytes, plain.len());
+            let what = format!("{format:?}, round {round}, segments up to {ends:?}");
+            check_flushes(t, format, &plain, &packed, &v, &what);
+        }
+    });
+}
+
+/// Messages behind a table take as much room as without it, because they don't stay with the match finder for long matches. From level 4
+/// on, that one finds less than the usual one. At the first three levels, its output would be smaller, but it takes several times as long.
+#[test]
+fn messages_behind_a_table() {
+    all_cases(levels(), |t| {
+        let Some(mut c) = new(t, Format::Raw) else { return };
+        let mut record = vec![0; 1000];
+        t.rng.fill(&mut record);
+        let mut table = Vec::new();
+        for _ in 0..60 {
+            let at = t.rng.below(record.len());
+            record[at] = t.rng.byte();
+            table.extend(&record);
+        }
+        // JSON or text, whichever makes more of a difference
+        let kind = if t.case < 4 { 12 } else { 3 };
+        let messages = data::make(&mut t.rng, kind, 1000 * (100 / subject::less(t.case as u32)));
+        let [without, with] = [&[], &table[..]].map(|first| {
+            c.reset(Format::Raw, None);
+            let mut size_of = |plain: &[u8]| {
+                let mut out = vec![0; c.compress_bound(plain.len())];
+                let p = c.compress(plain, &mut out, Flush::Sync);
+                assert_eq!((p.read, p.status), (plain.len(), Status::NeedsInput));
+                p.written
+            };
+            size_of(first);
+            messages.chunks(1000).map(size_of).sum::<usize>()
+        });
+        assert!(with.abs_diff(without) <= without * 3 / 100, "level {}: {with} bytes instead of {without}", t.case);
+    });
+}
+
 #[test]
 fn is_done() {
     // This is only there in Rust.
@@ -362,7 +457,7 @@ mod writers {
     use std::rc::Rc;
     use zmash::CompressWriter;
 
-    /// A writer that takes a few bytes at a time, and sometimes none
+    /// A writer that takes a few bytes at a time, and sometimes none, with or without an error
     struct Slow {
         bytes: Rc<RefCell<Vec<u8>>>,
         most: usize,
@@ -373,6 +468,7 @@ mod writers {
             match self.rng.below(10) {
                 0 => return Err(ErrorKind::Interrupted.into()),
                 1 => return Err(ErrorKind::WouldBlock.into()),
+                2 => return Ok(0),
                 _ => {}
             }
             let n = data.len().min(self.rng.skewed(self.most) + 1);
@@ -393,8 +489,9 @@ mod writers {
                 let most = rng.pick(&[1, 100, 1 << 20]);
                 Slow { bytes: bytes.clone(), most, rng: Rng::new(rng.next64()) }
             };
-            // The only error is that the other writer isn't ready. Then it goes on later, and nothing is lost.
-            let ready = |e: std::io::Error| assert_eq!(e.kind(), ErrorKind::WouldBlock);
+            // The only error is that the other writer takes nothing. Then it goes on later, and nothing is lost.
+            let ready =
+                |e: std::io::Error| assert!([ErrorKind::WouldBlock, ErrorKind::WriteZero].contains(&e.kind()), "{e}");
             let mut w = CompressWriter::new(level, format, slow(&mut t.rng)).unwrap();
             for _ in 0..3 {
                 let most = t.rng.pick(&[3000, 3000, 300_000]);

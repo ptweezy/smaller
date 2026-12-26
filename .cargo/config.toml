@@ -1,7 +1,7 @@
 # In builds from this folder, the compiler makes fewer copies of code: it unrolls only short loops with a known count, makes
 # vectors of loops but no copies of those or for their last rounds, and puts only small functions into others. What has to be fast
 # here works on several bytes or entries at once already. Elsewhere, the copies only take room. There is also no padding in front
-# of loops, which took 2 KB on x86-64 and made nothing faster. Cargo leaves all of this out if RUSTFLAGS is set, even to nothing,
+# of loops, which would take 2 KB on x86-64 and make nothing faster. Cargo leaves all of this out if RUSTFLAGS is set, even to nothing,
 # or if there are rustflags for the target, such as target.*.rustflags in ~/.cargo/config.toml. To add something to it, use
 # --config "build.rustflags=['-C...']".
 [build]

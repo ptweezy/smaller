@@ -11,7 +11,6 @@ pub(crate) const COLUMNS: usize = NUM_OFFSET;
 pub(crate) const SYMBOLS: usize = NUM_LITLEN + COLUMNS;
 /// The symbols of the precode are behind them.
 pub(crate) const PRECODE: usize = SYMBOLS;
-pub(crate) const NUM_LENGTH: usize = NUM_LITLEN_USED - EOB - 1;
 
 /// The number of extra bits of all symbols from the lengths on
 pub(crate) static EXTRA: [u8; PRECODE + NUM_PRECODE - (EOB + 1)] = {
@@ -33,15 +32,12 @@ pub(crate) static EXTRA: [u8; PRECODE + NUM_PRECODE - (EOB + 1)] = {
 
 /// For a length minus 3: its symbol minus 257, and the number of extra bits
 pub(crate) const fn length_slot(x: usize) -> (usize, u32) {
-    match x {
-        0..8 => (x, 0),
-        255 => (NUM_LENGTH - 1, 0), // Length 258 has a symbol of its own.
-        _ => {
-            let extra = x.ilog2() - 2;
-            (4 * extra as usize + (x >> extra), extra)
-        }
-    }
+    // Length 258 has a symbol of its own, the one that 259 would have, but no extra bits.
+    let x = x + (x == 255) as usize;
+    let extra = (x as u32 | 4).ilog2() - 2;
+    (4 * extra as usize + (x >> extra), if x > 255 { 0 } else { extra })
 }
+const _: () = assert!(length_slot(255).0 == NUM_LITLEN_USED - 1 - (EOB + 1));
 
 /// When the length of each precode symbol is sent: 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
 pub(crate) static PRECODE_PLACE: [u8; 32] =

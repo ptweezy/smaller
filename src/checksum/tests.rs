@@ -1,6 +1,6 @@
 //! Tests against the definitions. `tests/` has more of them, against zlib.
 //!
-//! `ZMASH_SEED` sets the seed, `ZMASH_WORK` multiplies the amount of work.
+//! `SEED` sets the seed, and `WORK=x` means x times as many random cases.
 extern crate std;
 use super::{adler32, crc32};
 use crate::cpu::{cpu_features, limit_cpu_features};
@@ -32,12 +32,12 @@ fn judge_adler(adler: u32, data: &[u8]) -> u32 {
 }
 
 fn seed() -> u64 {
-    std::env::var("ZMASH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
+    std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
 }
 
 fn work(n: usize) -> usize {
-    let w: usize = std::env::var("ZMASH_WORK").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
-    n * w
+    let w: f64 = std::env::var("WORK").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    (n as f64 * w).ceil() as usize
 }
 
 /// SplitMix64
@@ -107,6 +107,12 @@ fn known_values() {
         assert_eq!(adler32(1, b"Wikipedia"), 0x11e6_0398, "{cpu:#x}");
         assert_eq!(adler32(1, b""), 1, "{cpu:#x}");
     });
+}
+
+/// The first call of all has to find out what the CPU can do. This is the first one if the test has a process of its own.
+#[test]
+fn first_call() {
+    assert_eq!(adler32(1, b"Wikipedia"), 0x11e6_0398);
 }
 
 /// Every length up to 1000 at every alignment, from random states
@@ -201,6 +207,7 @@ fn splits() {
 /// The plain code, which most targets here only use for short inputs, for all lengths
 #[test]
 fn plain_code() {
+    use super::plain::WORD_BYTES;
     let mut rng = Rng::new(7);
     let short = if cfg!(miri) { 100 } else { 2000 };
     let long = &[5503, 5505, 5504, 11008, 11009, 70000][..if cfg!(miri) { 2 } else { 6 }];
@@ -213,15 +220,21 @@ fn plain_code() {
         // Not all targets use these for every length, or at all.
         assert_eq!(!super::plain::bytes(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
         if n >= 48 {
-            assert_eq!(!super::plain::far(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+            assert_eq!(!super::plain::far::<16>(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+            assert_eq!(!super::plain::far::<WORD_BYTES>(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
         }
-        assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
+        assert_eq!(super::plain::adler_words(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
+        assert_eq!(super::plain::adler_columns(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
         if n < 16 {
             assert_eq!(super::plain::adler_short(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
         }
     }
     let ones = std::vec![0xff; longest];
-    assert_eq!(super::plain::adler(0xfff0_fff0, &ones), judge_adler(0xfff0_fff0, &ones));
+    for n in [longest, 5552, 352, 351, 336, 15] {
+        let (ones, want) = (&ones[..n.min(longest)], judge_adler(0xfff0_fff0, &ones[..n.min(longest)]));
+        assert_eq!(super::plain::adler_words(0xfff0_fff0, ones), want, "{n}");
+        assert_eq!(super::plain::adler_columns(0xfff0_fff0, ones), want, "{n}");
+    }
 }
 
 /// Inputs in memory of their own size, so that Miri finds any read before or after them. The last one is longer than what
@@ -314,7 +327,8 @@ fn any_start() {
     for start in starts {
         for n in lens {
             super::plain::crc(start, &data[..n]);
-            super::plain::adler(start, &data[..n]);
+            super::plain::adler_words(start, &data[..n]);
+            super::plain::adler_columns(start, &data[..n]);
         }
     }
 }

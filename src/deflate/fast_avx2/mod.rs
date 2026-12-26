@@ -16,7 +16,7 @@
 //! 4. [`collect`](avx2::collect) finds out where those that were chosen really end, and adds them to the list for the
 //!    encoder. Where two overlap, the first one wins.
 use super::NoSpace;
-use super::batches::{self, Batch, Found, MATCHES, Space, cost};
+use super::batches::{self, Batch, Found, ROOM, Space};
 use super::block::{Segment, Stream};
 use crate::common::*;
 use crate::cpu::Avx2;
@@ -28,7 +28,7 @@ mod plain;
 mod tests;
 
 /// The first pass always handles so many slots of 1, 2 or 3 positions together,
-const SLOTS: usize = 128;
+const SLOTS: usize = 64;
 /// so this is a multiple of 6 times that,
 const BATCH: usize = (1 << 14) / (6 * SLOTS) * (6 * SLOTS);
 /// and it goes less than this far beyond the end of the input.
@@ -51,12 +51,8 @@ fn are_long(matches: usize, more: usize) -> bool {
 }
 /// How many positions a slot has: `step`, or [`LONG`] if the last batch had `long` matches. But there is one for each position if the
 /// batch needs other strings than most.
-fn step_for(b: &Batch, long: bool, step: usize) -> usize {
-    match b.strings {
-        1.. => 1,
-        _ if long => LONG,
-        _ => step,
-    }
+fn step_for(b: &Batch, long: bool) -> usize {
+    if long && b.strings == 0 { LONG } else { b.step as usize }
 }
 /// Multiplier for the hash of 4 bytes
 const FACTOR: u32 = 0x9e37_79b1;
@@ -76,7 +72,7 @@ type Row = [u8; LANES];
 /// What a hit's `far` is above this counts twice. That's nearly only so if all bytes that got compared are the same, and then its
 /// match is probably longer.
 const LONGER: u8 = 241;
-/// How much less than [`cost`] a match costs, by the number of leading zeros of its offset. These are the lowest 3 bits of `far`.
+/// How much less than [`Batch::cost`] a match costs, by the number of leading zeros of its offset. These are the lowest 3 bits of `far`.
 /// Only 32768 has none, and the fast version takes it for a small one.
 const NEARER: [u8; 16] = [7, 0, 1, 2, 3, 5, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7];
 
@@ -140,14 +136,14 @@ impl FastAvx2 {
             lists.long = false;
             if *used + new > (last as u64) << POSITION_BITS {
                 table.fill(0);
-                *used = WINDOW_SIZE as u64;
+                *used = WINDOW_SIZE as u64 + 1;
             }
         }
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(step == 1, stream, space, &mut move |b, found, _| {
-            avx2::passes(cpu, step, known, b, shift.wrapping_add(b.base as u32), table, lists, found)
+        batches::compress(step, stream, space, &mut move |b, found, _| {
+            avx2::passes(cpu, known, b, shift.wrapping_add(b.base as u32), table, lists, found)
         })
     }
 }

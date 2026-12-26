@@ -139,6 +139,21 @@ fn periods() {
     }
 }
 
+/// Pages that are nearly the same as the one before. The tables only have a few positions of each long match, so behind a change, the
+/// finder has to go on with the same offset.
+#[test]
+fn pages() {
+    let (mut r, mut input) = (Random(9), Vec::new());
+    let mut page = noise(&mut r, 20_000);
+    let changes = times(20, 2) * 20;
+    for _ in 0..changes / 20 {
+        input.extend(&page);
+        (0..20).for_each(|_| page[r.below(20_000)] = r.next() as u8);
+    }
+    let packed = Tester::new().test(&input, "pages");
+    assert!(packed < page.len() + 12 * changes, "{packed} bytes");
+}
+
 /// One match in front of any border and behind it, and with the smallest and largest offsets
 #[test]
 fn borders() {
@@ -203,7 +218,8 @@ fn mixed() {
     }
     let text = words(&mut r, times(1 << 20, 2000));
     let packed = t.test(&text, "words");
-    assert!(packed < text.len() / 2, "{packed}");
+    // In Miri, the text is so short that level 1 writes it with the static codes, which have 8 bits for each letter.
+    assert!(packed < text.len() * times(4, 6) / 8, "{packed}");
     let twice = noise(&mut r, times(30_000, 1000)).repeat(5);
     let packed = t.test(&twice, "noise again and again");
     // DEFLATE needs 2 bytes for each 258 of such a match.

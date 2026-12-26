@@ -3,9 +3,9 @@
 
 mutants.py [--count N] [--seed S] [--jobs J] [--minutes M] [--only REGEX] [--where REGEX] [--skip TEST] [--list] [TREE]
 
-TREE is a checkout of this repository (this one if it isn't given), or the C version with its sources in src/. The
-mistakes go into copies of it, never into TREE. The tests are those of this checkout. They load each copy as a shared
-library through the C interface, and for mistakes in that, capi.sh runs, too. If they all pass, the library's own unit
+TREE is a checkout of this repository (this one if it isn't given). The mistakes go into copies of it, never into TREE.
+The tests are those of this checkout. They load each copy as a shared library through the C interface, and for mistakes
+in that, capi.sh runs, too. If they all pass, the library's own unit
 tests have a try. Tests that fail without a mistake, with as many of them side by side as later, are left out. --only picks
 files, --where picks lines. Mistakes that don't compile, or that give the same machine code, don't count.
 
@@ -99,7 +99,7 @@ def candidates(path):
         found += in_assembly(m[0], m.start())
     lines = [(m.start(), m[0]) for m in re.finditer(r"[^\n]+", code)]
     for start, line in lines:
-        if re.match(r"\s*(use|mod|pub use|extern|macro_rules|debug_assert|assert|static_assert|_Static_assert|//)\b", line):
+        if re.match(r"\s*(use|mod|pub use|extern|macro_rules|debug_assert|assert|//)\b", line):
             continue
         # Checks, counters and hints for the compiler
         if re.search(r"\b(debug_)?assert(_eq|_ne)?!|\b(prof|count)!|COUNT\(|expect\(|must_use|no_unrolling\(|cold_path\(", line):
@@ -126,13 +126,12 @@ def candidates(path):
             first = start + m.end(), end_of(code, start + m.end(), ("&&", "||", "{", ";", ","))
             if code.startswith(("&& ", "|| "), first[1]) and first[1] < start + len(line):
                 found.append((first[0], first[1] + 3, ""))
-        condition = r"\bif (?!let\b)([^{]*?)(?= \{)" if path.suffix == ".rs" else r"\bif \((.*)\)(?=\s*(?:\{|\w|$))"
-        for m in re.finditer(condition, line):
+        for m in re.finditer(r"\bif (?!let\b)([^{]*?)(?= \{)", line):
             whole = text[start + m.start(1) : start + m.end(1)]
-            for fixed in ("false && ", "true || ") if path.suffix == ".rs" else ("0 && ", "1 || "):
+            for fixed in ("false && ", "true || "):
                 found.append((start + m.start(1), start + m.end(1), f"{fixed}({whole})"))
         # A statement that is missing, but not a declaration
-        if re.fullmatch(r"\s*(?!let\b|return\b|const\b|static\b|break|continue|goto|\w+ \w+)[\w*(].*;\s*", line):
+        if re.fullmatch(r"\s*(?!let\b|return\b|const\b|static\b|break|continue|\w+ \w+)[\w*(].*;\s*", line):
             if line.count("(") == line.count(")") and line.count("{") == line.count("}"):
                 found.append((start, start + len(line), ""))
     return found
@@ -165,37 +164,26 @@ class Copy:
     def __init__(self, tree, folder):
         self.folder = folder
         shutil.copytree(tree, folder, ignore=shutil.ignore_patterns("target", ".git", "build", "bench", "lab", "fuzz", "docs"))
-        self.rust = (folder / "Cargo.toml").exists()
-        if self.rust:
-            toml = folder / "Cargo.toml"
-            toml.write_text(re.sub(r"\n\[\[example\]\]\n(.+\n)+", "\n", toml.read_text()))
-            with open(folder / "capi/src/lib.rs", "a") as f:
-                f.write(RUST)
-            for name in ("capi.c", "portable.c", "capi.sh"):
-                shutil.copy(HERE / "tests" / name, folder / "tests")
+        toml = folder / "Cargo.toml"
+        toml.write_text(re.sub(r"\n\[\[example\]\]\n(.+\n)+", "\n", toml.read_text()))
+        with open(folder / "capi/src/lib.rs", "a") as f:
+            f.write(RUST)
+        for name in ("capi.c", "portable.c", "capi.sh"):
+            shutil.copy(HERE / "tests" / name, folder / "tests")
         self.env = {"CARGO_TARGET_DIR": str(self.folder / "target")}
 
     def build(self):
         """Returns the library's path, or None if it doesn't compile"""
-        if self.rust:
-            status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi", *FLAGS], self.folder, self.env)
-            name = "libzmash.dylib" if sys.platform == "darwin" else "libzmash.so"
-            library = self.folder / "target/release" / name
-        else:
-            library = self.folder / "libzmash.so"
-            sources = [str(p.relative_to(self.folder)) for p in (self.folder / "src").glob("*.c")]
-            cc = [os.environ.get("CC", "cc"), "-w", "-std=gnu11", "-O2", "-fPIC", "-shared", "-Iinclude"]
-            status, text = run([*cc, *sources, "-o", str(library)], self.folder)
+        status, text = run(["cargo", "build", "-q", "--release", "-p", "zmash-capi", *FLAGS], self.folder, self.env)
         self.errors = text
-        return None if status else library
+        name = "libzmash.dylib" if sys.platform == "darwin" else "libzmash.so"
+        return None if status else self.folder / "target/release" / name
 
     def test_from_c(self):
-        return run(["bash", "tests/capi.sh"], self.folder, self.env) if self.rust else (0, "")
+        return run(["bash", "tests/capi.sh"], self.folder, self.env)
 
     def unit_tests(self):
         """Those inside of the library. They can hang."""
-        if not self.rust:
-            return 0, ""
         status, text = run(["cargo", "test", "-q", "--release", "--lib", *FLAGS], self.folder, self.env, 200)
         return (0, "") if "could not compile" in text else (status, text)
 
@@ -216,9 +204,9 @@ def main():
 
     tree = a.tree.resolve()
     pool = []
-    for path in sorted(p for f in ("src", "capi/src") for p in tree.glob(f"{f}/**/*") if p.suffix in (".rs", ".c", ".h")):
+    for path in sorted(p for f in ("src", "capi/src") for p in tree.glob(f"{f}/**/*") if p.suffix == ".rs"):
         name = str(path.relative_to(tree))
-        if path.name in ("prof.rs", "tests.rs", "crc32_table.h"):  # not used, or only numbers
+        if path.name in ("prof.rs", "tests.rs"):  # not used
             continue
         text = path.read_text()
         for start, end, new in candidates(path):

@@ -9,7 +9,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::wasm32::{memory_grow, memory_size, unreachable};
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ptr::{null_mut, with_exposed_provenance_mut};
 use core::slice;
 use zmash::{Compressor, DecompressError, Decompressor, Format, MAX_LEVEL, compress_bound};
@@ -17,7 +17,12 @@ use zmash::{Compressor, DecompressError, Decompressor, Format, MAX_LEVEL, compre
 /// Hands out memory. The free pieces are in a list, in the order of their addresses, and none of them touches the next one. The
 /// last one is everything that is left, up to the end of the address space. It gets its memory when that is needed. There are only
 /// ever a few pieces, because the compressors and the decompressor keep what they have.
-struct Memory(UnsafeCell<Piece>);
+struct Memory {
+    /// The list begins with a piece without any bytes.
+    list: UnsafeCell<Piece>,
+    /// Nothing has been written from this address on. A WebAssembly module's memory is 0 at first.
+    clean: Cell<usize>,
+}
 struct Piece {
     size: usize,
     next: *mut Piece,
@@ -33,7 +38,7 @@ impl Memory {
     }
     /// Takes the first `size` bytes of the free piece behind `before`, which has to be large enough. Returns null if there isn't
     /// enough memory.
-    unsafe fn take(before: *mut Piece, size: usize) -> *mut u8 {
+    unsafe fn take(&self, before: *mut Piece, size: usize) -> *mut u8 {
         // SAFETY: both pieces are in the list, so nobody else uses them. What is left of one still belongs to it.
         unsafe {
             let piece = (*before).next;
@@ -48,12 +53,13 @@ impl Memory {
             }
             (*before).next = piece.byte_add(size);
             (*before).next.write(Piece { size: all - size, next });
+            self.clean.set(self.clean.get().max(piece.addr() + size + UNIT));
             piece.cast()
         }
     }
     /// The last free piece in front of this address, which isn't behind the last one of all
     unsafe fn before(&self, address: usize) -> *mut Piece {
-        let mut before = self.0.get();
+        let mut before = self.list.get();
         // SAFETY: this goes through the list, and ends in front of the last piece at the latest.
         unsafe {
             while (*before).next.addr() < address {
@@ -76,7 +82,7 @@ unsafe impl GlobalAlloc for Memory {
             return null_mut();
         }
         let size = l.size().next_multiple_of(UNIT);
-        let mut before = self.0.get();
+        let mut before = self.list.get();
         // SAFETY: this goes through the list. At first, there is nothing in it, and nobody uses what lies behind the static data.
         unsafe {
             if (*before).next.is_null() {
@@ -93,10 +99,22 @@ unsafe impl GlobalAlloc for Memory {
                     return null_mut();
                 }
                 if (*piece).size >= size {
-                    return Self::take(before, size);
+                    return self.take(before, size);
                 }
                 before = piece;
             }
+        }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        let clean = self.clean.get();
+        // SAFETY: this only clears what belongs to the new block. From `clean` on, everything is still 0.
+        unsafe {
+            let p = self.alloc(l);
+            if !p.is_null() {
+                // At least the beginning, where a free piece says how large it is.
+                p.write_bytes(0, clean.saturating_sub(p.addr()).max(UNIT).min(l.size()));
+            }
+            p
         }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -128,7 +146,7 @@ unsafe impl GlobalAlloc for Memory {
             if new >= old
                 && behind.addr() == end
                 && (*behind).size >= new - old
-                && !Self::take(before, new - old).is_null()
+                && !self.take(before, new - old).is_null()
             {
                 return p;
             }
@@ -141,9 +159,8 @@ unsafe impl GlobalAlloc for Memory {
         }
     }
 }
-/// The list begins with a piece without any bytes.
 #[global_allocator]
-static MEMORY: Memory = Memory(UnsafeCell::new(Piece { size: 0, next: null_mut() }));
+static MEMORY: Memory = Memory { list: UnsafeCell::new(Piece { size: 0, next: null_mut() }), clean: Cell::new(0) };
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -236,7 +253,8 @@ extern "C" fn decompress(f: u32, size: usize, guess: usize, max: usize) -> isize
     let s = &mut *STATE.0.borrow_mut();
     let f = format(f);
     let Some(input) = bytes(&mut s.input, size) else { return NO_MEMORY };
-    let mut room = guess.min(max);
+    let most = max.min(isize::MAX as usize); // No buffer can be larger.
+    let mut room = guess.min(most);
     // If the end of a gzip file is missing, the guess can be anything. So it isn't an error yet if there is less memory than that.
     while room > 1 << 20 && bytes(&mut s.output, room).is_none() {
         room /= 2;
@@ -253,13 +271,24 @@ extern "C" fn decompress(f: u32, size: usize, guess: usize, max: usize) -> isize
                 if read == size {
                     return written as isize;
                 }
-                if f != Format::Gzip {
-                    return BAD_DATA; // There is something behind the stream.
+                // Something else is behind the stream if it isn't gzip, or if this isn't how a member begins.
+                if f != Format::Gzip || !input[read..].iter().zip(&[0x1f, 0x8b]).all(|(a, b)| a == b) {
+                    return BAD_DATA;
                 }
             }
-            // This member starts again with more room. Those in front of it are done.
-            Err(DecompressError::NoSpace) if room < max => room = room.saturating_mul(2).max(1 << 16).min(max),
-            Err(DecompressError::NoSpace) => return TOO_LARGE,
+            // This member starts again with more room: twice as much, or if there isn't enough memory for that, something in
+            // between. Those in front of it are done.
+            Err(DecompressError::NoSpace) if room < most => {
+                let mut more = room.saturating_mul(2).max(1 << 16).min(most) - room;
+                while bytes(&mut s.output, room + more).is_none() {
+                    more /= 2;
+                    if more <= room / 16 {
+                        return NO_MEMORY;
+                    }
+                }
+                room += more;
+            }
+            Err(DecompressError::NoSpace) => return if most < max { NO_MEMORY } else { TOO_LARGE },
             Err(DecompressError::BadData) => return BAD_DATA,
             Err(DecompressError::Truncated) => return TRUNCATED,
             Err(DecompressError::NoMemory) => return NO_MEMORY,

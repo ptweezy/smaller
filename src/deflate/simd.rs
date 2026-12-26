@@ -23,7 +23,7 @@ pub(super) const VECTORS: bool = cfg!(any(
 
 /// For each 16 counts, there is one more behind them: a bit for each count that isn't 0, and one for each that differs from the next
 /// one by more than [`NEAR`]
-#[inline(never)]
+#[inline(always)]
 pub(super) fn masks(counts: &[u32], used: &mut [[u16; 2]], far: &mut [[u16; 2]]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     return masks_sse2(Sse2::get(), counts, used, far);

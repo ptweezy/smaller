@@ -1,6 +1,6 @@
 //! The match finder of the fast levels on ARM. It is made for CPUs that can do 8 to 10 things per cycle, but lose 15 to 20
 //! cycles whenever they guess a branch wrong. So hardly any branch depends on the data, apart from the ends of loops:
-//! instead, each pass does the same to all places of the input, many of them at once.
+//! instead, each pass does the same to all places of the input, many of them at once. WebAssembly with SIMD has it, too.
 //!
 //! The input is cut into batches of 16 KB, and there are five passes over each of them:
 //!
@@ -13,7 +13,7 @@
 //! 4. [`trace`](neon::trace): the best way, from its end to its start.
 //! 5. [`collect`](neon::collect): the matches on that way, and where the longer ones really end.
 use super::NoSpace;
-use super::batches::{self, Batch, Found, Space, Window, cost};
+use super::batches::{self, Batch, Found, ROOM, Space, Window};
 use super::block::{Segment, Stream};
 use crate::common::*;
 use crate::cpu::Neon;
@@ -23,6 +23,8 @@ mod neon;
 mod plain;
 #[cfg(test)]
 mod tests;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
 /// The first pass looks at 8 slots of 1, 2 or 3 positions at once, so this is a multiple of 48.
 const BATCH: usize = (1 << 14) / 48 * 48;
@@ -53,6 +55,10 @@ type List<T> = [T; HITS + ROWS * LANES];
 /// Each part of the first pass is so many rounds behind the one before. So what one of them stores is in the cache when the next one
 /// loads it: no CPU has to put it together from several stores that aren't done yet.
 const DELAY: usize = 4;
+/// What there is in the slots of rounds that don't exist, and the entry of the table that they empty
+const NONE: u32 = 0x8080_8080;
+#[cfg(test)]
+const SPARE: usize = (NONE >> (32 - HASH_BITS)) as usize;
 /// 8 slots on their way through that pass
 #[derive(Clone, Copy)]
 struct Slots {
@@ -73,7 +79,7 @@ struct Hits {
     ///
     /// - how many bytes in front of number 16 are in the match, up to 15, plus 16 times the distance from the hit before, in
     ///   slots, or [`FAR`] if that is more
-    /// - the last one in the match, times 8, plus how much less than [`cost`] it costs because it is near
+    /// - the last one in the match, times 8, plus how much less than [`Batch::cost`] it costs because it is near
     ///
     /// So the second byte is what the match is worth, in eighths of a literal, if nothing else covers any of the bytes.
     reach: List<[u8; 2]>,
@@ -91,7 +97,7 @@ const DISTANCES: [[u8; FAR + 1]; 4] = {
     }
     all
 };
-/// How much less than [`cost`] a match costs, by the number of leading zeros in the upper byte of its offset
+/// How much less than [`Batch::cost`] a match costs, by the number of leading zeros in the upper byte of its offset
 const CHEAPER: [u8; 16] = [0, 0, 1, 2, 3, 4, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0];
 
 /// What the third pass finds out. The first row is for the first hit of each lane, and so on.
@@ -116,9 +122,10 @@ struct Chosen {
     /// The numbers of those that go on behind the bytes that were compared
     long: [u16; CHOSEN],
 }
-/// Each one has at least 3 bytes that those before it in its lane don't have, so this is more than enough.
+/// Each one has at least 3 bytes that those before it in its lane don't have. In tables of numbers, it can also be 2, but not twice in a
+/// row. So this is more than enough.
 const CHOSEN: usize = (1 << 13) + 8;
-const _: () = assert!((BATCH + LANES * 32) / 3 + LANES + 16 < CHOSEN);
+const _: () = assert!((BATCH + LANES * 32) * 2 / 5 + LANES + 16 < CHOSEN);
 
 zeroable! { @check Slots { hash: [u64; 2], new: [[u32; 4]; 2], old: [[u32; 4]; 2] } }
 zeroable! { @check Hits { here: List<u16>, there: List<u16>, reach: List<[u8; 2]> } }
@@ -127,7 +134,8 @@ zeroable! { @check Chosen { here: [u16; CHOSEN], there: [u16; CHOSEN], reach: [[
 zeroable! {
     /// What the passes work with, apart from the table
     struct Work {
-        slots: [Slots; 2 * DELAY],
+        /// The last one is for rounds that don't exist.
+        slots: [Slots; 2 * DELAY + 1],
         hits: Hits,
         rows: Rows,
         chosen: Chosen,
@@ -155,15 +163,15 @@ impl FastArm {
             *used += (ROUND + WINDOW_SIZE) as u64;
             if !last || *used + new > 1 << POSITION_BITS {
                 table.fill(0);
-                *used = WINDOW_SIZE as u64;
+                *used = WINDOW_SIZE as u64 + 1;
             }
         }
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(step == 1, stream, space, &mut |b, found, _| {
+        batches::compress(step, stream, space, &mut |b, found, _| {
             let to = b.limit.min(b.from + BATCH);
-            let step = if b.strings != 0 { 1 } else { step };
+            let step = b.step as usize;
             let count = prof!(find, find(step, b, shift.wrapping_add(b.base as u32), to, table, work));
             count!(rounds, (to - b.from).div_ceil(8 * step));
             count!(hits, count);
@@ -171,9 +179,9 @@ impl FastArm {
                 prof!(compare, compare(b.window, step, count, &mut work.hits));
                 let n = fill(count, &mut work.hits);
                 count!(segments, n);
-                prof!(choose, choose(step, cost(b, BATCH), n, work));
+                prof!(choose, choose(step, b.cost as u8, n, work));
                 prof!(trace, trace(n, work));
-                prof!(collect, collect(b, to, n, work, found));
+                prof!(collect, collect(b, to, n, count, work, found));
             }
             to
         })
@@ -197,12 +205,12 @@ fn trace(n: usize, work: &mut Work) {
     neon::trace(Neon::get(), n, &mut work.rows)
 }
 #[inline(never)]
-fn collect(b: &Batch, to: usize, n: usize, work: &mut Work, found: &mut Found) {
-    neon::collect(Neon::get(), b, to, n, work, found)
+fn collect(b: &Batch, to: usize, n: usize, count: usize, work: &mut Work, found: &mut Found) {
+    neon::collect(Neon::get(), b, to, n, count, work, found)
 }
 
 /// Fills the lanes with hits that are never worth it. Returns how many each lane has.
 fn fill(count: usize, hits: &mut Hits) -> usize {
-    hits.reach[count % HITS..][..ROWS * LANES].fill([0; 2]);
+    set_bytes(&mut hits.reach.as_flattened_mut()[2 * (count % HITS)..][..2 * ROWS * LANES], 0);
     count.div_ceil(ROWS * LANES) * ROWS
 }

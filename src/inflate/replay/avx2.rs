@@ -1,6 +1,7 @@
 //! The replay for AVX2, with groups of 16 records
 use super::groups::*;
 use super::*;
+use crate::cpu::hidden;
 use crate::mem::*;
 use core::arch::x86_64::*;
 
@@ -20,6 +21,11 @@ features! {
     #[inline]
     fn set(v: u32) -> __m256i {
         _mm256_set1_epi16(v as i16)
+    }
+    /// The same for numbers for which the compiler would put 32 bytes into the library
+    #[inline]
+    fn make(v: usize) -> __m256i {
+        _mm256_set1_epi16(hidden(v) as i16)
     }
 
     /// The lower halves of all numbers in a and b, taking turns, and the upper ones
@@ -65,7 +71,8 @@ features! {
         };
         let offset = _mm256_add_epi16(low(extra(c0, x0), extra(c1, x1)), high(x0, x1));
         // The number of literals and the length. For a long match, they are 3 and the length - 3,
-        let no_offset = _mm256_and_si256(el, set(NO_OFFSET));
+        let ones = make(1);
+        let no_offset = _mm256_and_si256(el, _mm256_slli_epi16::<{ NO_OFFSET.trailing_zeros() as i32 }>(ones));
         let none = _mm256_cmpgt_epi16(no_offset, _mm256_setzero_si256());
         let num = _mm256_and_si256(_mm256_srli_epi16::<6>(el), set(3));
         let more = _mm256_srli_epi16::<8>(_mm256_and_si256(third, no_offset)); // another literal
@@ -90,17 +97,17 @@ features! {
         let to = _mm256_add_epi16(start, literals);
         // The match comes from the byte below this. 0 if there is no match, or if the offset is too large
         let below = _mm256_andnot_si256(none, _mm256_subs_epu16(_mm256_sub_epi16(to, set(0xffff)), offset));
-        let from = _mm256_subs_epu16(below, set(1));
+        let from = _mm256_subs_epu16(below, ones);
 
         // Matches that are longer than what is copied, or that repeat what they have made themselves. The length is also more than
         // `below` if the offset is too large, and for something that is no match (its size is 3).
         let len = _mm256_sub_epi16(size, literals);
-        let most = _mm256_min_epu16(_mm256_min_epu16(offset, below), set(32));
+        let most = _mm256_min_epu16(_mm256_min_epu16(offset, below), _mm256_slli_epi16::<5>(ones));
         *special = _mm256_movemask_epi8(_mm256_cmpgt_epi16(len, most)) as u32;
 
         // Another literal goes behind the one or two of the entry. If there is one, the entry has 0 in the second one's place. (What
         // is behind the last one doesn't matter.)
-        let one = _mm256_cmpeq_epi16(num, set(1));
+        let one = _mm256_cmpeq_epi16(num, ones);
         let two = _mm256_or_si256(eh, _mm256_and_si256(_mm256_slli_epi16::<8>(third), one));
         store256(&mut l.start, start);
         store256(&mut l.to, to);
@@ -129,8 +136,8 @@ features! {
     #[inline]
     fn ends(w: &mut Window, l: &List<G>) -> Option<()> {
         let (to, len, offset, begin) = (load256(&l.to), load256(&l.len), load256(&l.offset), set(l.start[0] as u32));
-        let twice = _mm256_adds_epu16(offset, _mm256_andnot_si256(set(31), offset));
-        let long = _mm256_cmpgt_epi16(len, _mm256_min_epu16(twice, set(64)));
+        let twice = _mm256_adds_epu16(offset, _mm256_and_si256(offset, make(!31)));
+        let long = _mm256_cmpgt_epi16(len, _mm256_min_epu16(twice, make(64)));
         // Where the bytes to copy end. Something else has the offset 0, so that is behind the group's start.
         let end = _mm256_add_epi16(_mm256_sub_epi16(to, offset), len);
         let is_far = _mm256_cmpeq_epi16(_mm256_max_epu16(end, begin), begin);
@@ -187,12 +194,11 @@ features! {
         let (len, offset, zero) = (load256(&l.len), load256(&l.offset), _mm256_setzero_si256());
         let other = _mm256_and_si256(_mm256_cmpeq_epi16(offset, zero), _mm256_cmpgt_epi16(len, zero));
         let count = each(other).trailing_zeros() as usize / 4;
-        let longer = _mm256_cmpgt_epi16(len, set(16));
+        let longer = _mm256_srli_epi16::<4>(len);
         one_by_one(w, l, place, count, _mm256_testz_si256(longer, longer) != 0)
     }
 
     /// See [`drive`]. A group with a match of more than 32 bytes gets copies of 64.
-    #[inline(never)]
     fn work(t: &Large, w: &mut Window, limit: usize, records: Records, at: &mut usize) -> usize {
         // (Clearing them together takes less code.)
         let lists = &mut [const { (List::NEW, 0) }; 2];
@@ -206,7 +212,7 @@ features! {
             let group = groups.next();
             let is_last = group.is_none();
             let size = group.map_or(0, |(e, c)| {
-                if any_open(e) {
+                if e.iter().fold(0, |all, e| all | e) & OPEN != 0 {
                     complete(t, [e, c]);
                 }
                 prepare(&t.offset_x, e, c, end as u32, next) as usize

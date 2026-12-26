@@ -8,9 +8,9 @@ use super::lanes::{LANES, PerLane, State};
 use super::step_bits::STEP_MAX;
 use super::store::{BATCH, GROUP, PARTS, STRIDE, Store};
 use super::tables::*;
-use crate::common::no_unrolling;
+use crate::common::{no_unrolling, part, part_mut};
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-use crate::cpu::{DOTPROD, has};
+use crate::cpu::{SHA3, has};
 use core::hint::black_box;
 
 /// Any 16-bit number is a valid place to load 8 bytes from, without a check.
@@ -40,15 +40,16 @@ pub(super) struct Loop<'a> {
 }
 
 impl<'a> Loop<'a> {
-    /// Elsewhere, nobody has measured it yet.
+    /// Whether they pay off on some CPUs of this kind. In WebAssembly, they would be up to a quarter faster in Safari on Apple's CPUs, but
+    /// a quarter slower in V8, the engine of Chrome and Node.js, on x86-64 and ARM servers. Elsewhere, nobody has measured it yet.
     pub(super) const WORKS: bool =
         cfg!(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"));
 
-    /// Something that only exists if lanes pay off on this CPU. Except for Apple's, the cores without dot product instructions have
-    /// about 32 KB of first-level cache, and the tables and records of ten lanes are many times as large.
+    /// Something that only exists if lanes pay off on this CPU. Except for Apple's, the cores without SHA-3 instructions (those before
+    /// Neoverse V1 and Cortex-X2) decode at most four instructions per cycle, and are faster at one symbol after the other.
     pub(super) fn cpu() -> Option<Cpu> {
         #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-        if !cfg!(target_vendor = "apple") && !has(DOTPROD) {
+        if !cfg!(target_vendor = "apple") && !has(SHA3) {
             return None;
         }
         Some(Cpu::get())
@@ -58,7 +59,7 @@ impl<'a> Loop<'a> {
     pub(super) fn new(cpu: Cpu, input: &'a [u8], last: u32, copy: &'a mut Window) -> Option<Loop<'a>> {
         let input = input.first_chunk().unwrap_or_else(|| {
             let reach = last as usize / 8 + 8;
-            copy[..reach].copy_from_slice(&input[..reach]);
+            part_mut(copy, ..reach).copy_from_slice(part(input, ..reach));
             copy
         });
         Some(Loop { cpu, input, last })
@@ -80,8 +81,12 @@ fn run(t: &Tables, window: &Window, lanes: &mut State, store: &mut Store, n: u32
     let mut b = p.map(load);
     // `min` doesn't change anything here. It is shorter than a check for each lane.
     let mut parts = store.lanes.iter_mut();
-    let out: [&mut [u32; (PARTS - 1) * STRIDE + BATCH]; LANES] =
-        first.map(|step| parts.next().unwrap()[(step as usize).min(STRIDE - BATCH)..].first_chunk_mut().unwrap());
+    macro_rules! out {
+        ($($k:literal)*) => {
+            [$(parts.next().unwrap()[(first[$k] as usize).min(STRIDE - BATCH)..].first_chunk_mut().unwrap()),*]
+        };
+    }
+    let out: [&mut [u32; (PARTS - 1) * STRIDE + BATCH]; LANES] = out!(0 1 2 3 4 5 6 7 8 9);
     // Without copies of the code for each lane, everything would have to go through memory.
     macro_rules! step {
         ($i:ident: $($k:literal)*) => {
@@ -134,7 +139,7 @@ lanes_fn! {
         let last = store.lanes.iter().zip(&lanes.step).rev();
         let stuck = last.fold(0, |stuck, (lane, step)| {
             no_unrolling();
-            let x = lane.as_chunks::<STRIDE>().0[PARTS - 1][step.wrapping_sub(1) as usize];
+            let x = part(&lane.as_chunks::<STRIDE>().0[PARTS - 1], step.wrapping_sub(1) as usize);
             stuck << 1 | (x & 0xff == 0) as u32
         });
         (n, stuck)

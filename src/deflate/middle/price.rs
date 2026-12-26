@@ -12,12 +12,15 @@ pub(super) const NOTHING: u8 = 16;
 
 zeroable! {
     pub(super) struct Prices {
-        /// The price of each literal, which is less than 16
-        literal: [u8; 256],
+        /// The price of each literal, which is less than 16: the upper half of a byte is for one that is 128 more
+        literal: [u8; 128],
         /// The loss of a literal without its price, compared to the best step
         no_literal: u8,
-        /// The loss of each length from 3 to [`LONG`], which stands for all that are longer, without its offset
-        pub(super) length: [u8; LONG + 1],
+        /// What a match loses with only its first 3 to 8 bytes, without its offset. For each of these, there are 8 numbers for how
+        /// many it has - 2: if there aren't enough, it loses everything.
+        pub(super) loss: [[u8; 8]; 6],
+        /// What a match of [`LONG`] bytes or more costs without its offset, compared to the best step
+        pub(super) long: u8,
         /// What one byte more in front of a match is worth, for each length - 1 with it, plus [`NOTHING`]
         pub(super) more: [u8; 16],
         /// The price of each offset symbol with its extra bits
@@ -28,66 +31,62 @@ zeroable! {
         pub(super) average: u8,
         /// How much more it is
         pub(super) above: u8,
-        /// What a literal costs on average, in 16ths of a bit
-        pub(super) literals: u32,
+        /// Which look-ups are the best ones: a number for [`Effort`]
+        pub(super) effort: usize,
     }
 }
 
 impl Prices {
-    /// What everything has cost lately
+    /// What everything has cost lately. If the data isn't known yet, that says little about the look-ups that it needs.
     #[inline(never)]
-    pub(super) fn update(&mut self, stream: &mut Stream) {
+    pub(super) fn update(&mut self, stream: &mut Stream, unsure: bool) {
         let (lens, average, literals) = stream.lengths();
-        self.set(lens, average.min(100) as i32);
-        self.literals = literals;
+        self.set(lens, average);
+        self.effort = if literals > CHEAP { 0 } else { 1 + unsure as usize };
     }
 
     #[inline(never)]
-    pub(super) fn set(&mut self, lens: &Lengths, average: i32) {
+    pub(super) fn set(&mut self, lens: &Lengths, average: u32) {
         // Symbols that weren't used get typical prices, and lengths that were rare, too. If they were expensive, they would never be
         // used again.
         let bits = |len: u8, typical| if len == 0 { typical } else { len as i32 };
         // From 11 bytes on, two lengths share a symbol and need one more bit.
         let price = |len: usize| {
-            let (slot, extra) = if len > 10 { (len / 2 + len % 2 + 2, 1) } else { (len - MIN_MATCH, 0) };
-            bits(lens.litlen[EOB + 1 + slot % 16], 7).min(7) + extra
+            let slot = (len - MIN_MATCH).min((len + 5) / 2);
+            bits(lens.litlen[EOB + 1 + slot % 16], 7).min(7) + (len > 10) as i32
         };
-        let each = average.min(4);
+        let each = average.min(4) as i32;
         // Nothing is better than the longest one, unless a byte costs next to nothing. Then this is good enough.
-        let best = (LONG as i32 * each - price(LONG)).max(each);
-        let loss = |gain: i32| (best - gain).max(0) as u8;
+        let gain = LONG as i32 * each - price(LONG);
+        let best = gain.max(each);
+        let mut longer = (best - gain) as u8;
+        self.long = longer + LONG as u8 * each as u8;
         for len in (MIN_MATCH..=LONG).rev() {
             no_unrolling();
-            self.length[len] = loss(len as i32 * each - price(len));
-            // The next one is known already.
-            self.more[len % 16] = self.length[len] + NOTHING - self.length[(len + 1).min(LONG)];
+            let this = (best - (len as i32 * each - price(len))).max(0) as u8;
+            self.more[len % 16] = this + NOTHING - longer;
+            longer = this;
+            if let Some(loss) = self.loss.get_mut(len - MIN_MATCH) {
+                *loss = (this as u64 * (!0 / 255) | ((1 << (8 * (len - 2))) - 1)).to_le_bytes();
+            }
         }
-        for (to, &len) in self.literal.iter_mut().zip(&lens.litlen) {
+        for (i, &len) in lens.litlen[..256].iter().enumerate() {
             no_unrolling();
-            // Gains must not fall too fast for their type.
-            *to = bits(len, 7).min(each + 10) as u8;
+            // The second one for a byte moves the first one to the lower half. Gains must not fall too fast for their type.
+            let (price, to) = (bits(len, 7).min(each + 10) as u8, &mut self.literal[i % 128]);
+            *to = *to >> 4 | price << 4;
         }
         for (i, (to, &len)) in self.offset.iter_mut().zip(&lens.offset).enumerate() {
             no_unrolling();
             *to = (bits(len, 5) + offset_extra(i) as i32) as u8;
         }
-        (self.no_literal, self.best, self.average) = (loss(each), best as u8, each as u8);
-        self.above = (average - each).min(4) as u8;
-    }
-
-    /// The price of an offset, which is given minus 1
-    #[inline(always)]
-    pub(super) fn offset(&self, offset: u16) -> u8 {
-        self.offset[offset_symbol(offset as u32 % WINDOW_SIZE as u32) % 32]
+        (self.no_literal, self.best, self.average) = ((best - each) as u8, best as u8, each as u8);
+        self.above = average.saturating_sub(4).min(4) as u8;
     }
 }
 
-/// What there is to know about a match in a byte: the price of its offset in the lowest 5 bits, and its length in the others.
-/// This is what matches of so many bytes have at least, as a number with a sign.
-pub(super) const fn with_len(len: u8) -> u8 {
-    ((len - 2) << 5).wrapping_sub(128)
-}
-/// The bits for the price
+/// What there is to know about a match in a byte: the price of its offset in the lowest 5 bits, and how many bytes it has - 2 in
+/// the others. These are the bits for the price.
 pub(super) const PRICE: u8 = 31;
 const _: () = assert!(15 + 13 <= PRICE);
 
@@ -96,23 +95,35 @@ zeroable! {
     pub(super) struct Priced {
         /// The loss of the literal, compared to the best step
         pub(super) literal: List<u8>,
-        /// The match: see [`with_len`]
+        /// The match: see [`PRICE`]
         pub(super) matches: List<u8>,
     }
 }
 
 simd! {
-    pub(super) fn price(cpu, priced: &mut Priced, found: &Found, prices: &Prices, chunk: &Chunk) {
-        let end = chunk.end();
-        let bytes = &found.window[FRONT + chunk.position % WINDOW..][..end];
-        cpu.look_up(&prices.literal, bytes, prices.no_literal, &mut priced.literal[..end]);
+    pub(super) fn price(cpu, work: &mut Middle) {
+        let Middle { priced, found, prices, .. } = work;
+        let chunk = &found.chunk;
+        let no_literal = cpu.all(prices.no_literal);
+        let parts: &[[u8; 16]; 8] = prices.literal.as_chunks().0.first_chunk().unwrap();
+        let mut literals = [no_literal; 8];
+        for (to, part) in literals.iter_mut().zip(parts) {
+            *to = cpu.table(part);
+        }
+        for at in (0..chunk.end()).step_by(S::N) {
+            let bytes = cpu.row(bytes_at(&found.window, (chunk.position + FRONT + at) as u16), 0);
+            cpu.store(&mut priced.literal, at, cpu.add(cpu.look_up(literals, bytes), no_literal));
+        }
         // What is behind the end is neither good nor bad.
-        priced.literal[chunk.size..end].fill(prices.best);
-        let (two, sign) = (cpu.all(2), cpu.all(128));
-        for at in (0..end).step_by(S::N) {
+        for at in chunk.size..chunk.end() {
+            no_unrolling();
+            priced.literal[at % CHUNK] = prices.best;
+        }
+        let two = cpu.all(2);
+        for at in (0..chunk.end()).step_by(S::N) {
             let len = cpu.times_32(cpu.minus(cpu.load(&found.len, at), two));
             let price = cpu.look_up_32(&prices.offset, cpu.symbols(cpu.load_16(&found.offset, at)));
-            cpu.store(&mut priced.matches, at, cpu.add(cpu.or(price, len), sign));
+            cpu.store(&mut priced.matches, at, cpu.or(price, len));
         }
     }
 }

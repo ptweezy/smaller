@@ -39,9 +39,11 @@ fn times(t: &Tester, stream: &[u8], output: &mut [u8]) -> [f64; 2] {
     best
 }
 
-/// Blocks of one kind and one size, up to about 500 KB on one side
+/// Blocks of one kind and one size, up to about 500 KB on one side. Between them, there can be some without any data: whoever counts blocks
+/// takes those for a long time.
 fn uniform(r: &mut Rng) -> Stream {
     let size = 1 + r.skewed(50_000);
+    let empty = if r.one_in(2) { r.below(40) } else { 0 };
     let (codes, literals) = (Codes::random(r), r.one_in(4));
     let mut s = Stream::new();
     while s.out.len().max(s.bytes.len()) < 500_000 {
@@ -54,6 +56,11 @@ fn uniform(r: &mut Rng) -> Stream {
             random::Filler::new(r, &codes).fill(r, &mut s, size, 500_000);
         }
         s.end(&codes);
+        for _ in 0..empty {
+            s.begin(false, 2);
+            s.header(r, &codes);
+            s.end(&codes);
+        }
     }
     s.stored(true, 0, &[]);
     s

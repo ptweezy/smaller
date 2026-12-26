@@ -1,5 +1,4 @@
-//! What SIMD instructions are good for between the batches: looking through the records of a lane. These are parts of functions
-//! that `lanes_fn!` makes.
+//! Looks through the records of a lane between the batches. This is a part of a function that `lanes_fn!` makes.
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod kind {
@@ -23,30 +22,23 @@ mod kind {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 mod kind {
-    use crate::mem::load128_32;
-    use core::arch::aarch64::*;
+    use super::super::store::BATCH;
+    use crate::common::part;
+    use core::hint::black_box;
 
-    #[target_feature(enable = "neon")]
-    #[inline]
     pub(in super::super) fn count_same(entries: &[u32], rests: &[u32], entry: u32, rest: u32) -> u32 {
-        let (entry, rest) = (vdupq_n_u32(entry), vdupq_n_u32(rest));
-        let fours = entries.as_chunks::<4>().0.iter().zip(rests.as_chunks::<4>().0);
-        vaddvq_u32(fours.fold(vdupq_n_u32(0), |num, (e, r)| {
-            // The same is all bits, so -1.
-            vsubq_u32(num, vandq_u32(vceqq_u32(load128_32(e), entry), vceqq_u32(load128_32(r), rest)))
-        }))
-    }
-}
-
-#[cfg(not(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
-)))]
-mod kind {
-    pub(in super::super) fn count_same(entries: &[u32], rests: &[u32], entry: u32, rest: u32) -> u32 {
-        entries.iter().zip(rests).map(|(&e, &r)| ((e == entry) & (r == rest)) as u32).sum()
+        // There is none like that in front of one that is different, so halving finds the first one. (The compiler would unroll the loop if
+        // it knew how often it runs, and the CPU couldn't guess a branch.)
+        let (mut first, mut half) = (0, black_box(BATCH / 2));
+        while half != 0 {
+            let i = (first + half).min(entries.len()) - 1;
+            let is_other = (part(entries, i) ^ entry | part(rests, i) ^ rest) != 0;
+            first += half * is_other as usize;
+            half /= 2;
+        }
+        (entries.len() - first) as u32
     }
 }
 

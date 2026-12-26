@@ -108,9 +108,9 @@ pub(crate) fn write_entries(table: &mut Table, reversed: &Reversed, code: &Code,
 const ROOM: usize = 512;
 
 /// Fills in the entries for a block's symbols.
-pub(crate) fn fill(table: &mut Table, reversed: &Reversed, litlen: &Code, offset: &Code, rows: u32) {
-    write_entries(table, reversed, litlen, LENGTHS + 8);
-    let end = write_entries(table, reversed, offset, OFFSETS + 4);
+pub(crate) fn fill(table: &mut Table, reversed: &Reversed, codes: &[Code; 2], rows: u32) {
+    write_entries(table, reversed, &codes[0], LENGTHS + 8);
+    let end = write_entries(table, reversed, &codes[1], OFFSETS + 4);
     fill_rows(table, rows, end);
 }
 

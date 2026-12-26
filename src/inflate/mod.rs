@@ -7,15 +7,15 @@
 //! the output is an error instead of a reason to wait.
 use crate::checksum::{adler32, crc32};
 use crate::common::*;
-use crate::mem::{Own, get, grow, own};
+pub(crate) use crate::deflate::{Buffers, EngineParts};
+use crate::mem::{Own, Reused, own};
 use crate::{Format, Progress, Status};
 use DecompressError::{BadData, NoMemory, NoSpace, Truncated};
-use alloc::boxed::Box;
-use core::mem::replace;
+use core::mem::{offset_of, replace};
 use input::{ASKS, Input, PAD, padded};
-use lanes::{Lanes, Parallel};
+use lanes::Parallel;
 use single::Output;
-use tables::{Large, STATIC, Small};
+use tables::STATIC;
 
 /// `lanes_fn! { fn name(...) { ... } }` defines a function for the CPUs that the lanes work on. In front of its parameters, it
 /// has another one: `cpu` of the loop.
@@ -64,6 +64,7 @@ mod lanes_plain;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)] // the loop in assembly
 mod lanes_x86;
+mod narrow;
 #[cfg(feature = "std")]
 mod reader;
 mod replay;
@@ -79,6 +80,9 @@ mod tests;
 #[cfg(feature = "std")]
 pub use reader::DecompressReader;
 pub use stream::StreamDecompressor;
+
+pub(crate) use lanes::Lanes;
+pub(crate) use tables::{Large, Small};
 
 /// Why decompression failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,25 +135,31 @@ pub struct Decompressed {
 
 /// Decompresses any number of buffers.
 ///
-/// It gets its memory when it first needs it, and keeps it for the next buffers, so a new one costs nothing. That is up to 20 KB,
-/// and for larger blocks up to 260 KB more, or 430 KB on 64-bit ARM. Without those, it works, too, just not as fast.
+/// A new one is small and costs next to nothing. It gets its memory when it first needs it, and keeps it for the next buffers: up to 53 KB
+/// for inputs of up to 1 KB, and up to 0.4 MB for others (75 KB and 0.6 MB on 64-bit ARM). When it is gone, that memory waits for the next
+/// one, until [`free_unused_memory`](crate::free_unused_memory) gives it back.
 #[derive(Default)]
+#[repr(C)]
 pub struct Decompressor {
+    /// For the end of the input, and for small outputs: there, it doesn't matter if a copy goes past the end, and the lanes need an output of
+    /// a certain size.
+    buffers: Buffers,
     engine: Engine,
-    /// First comes the space for the end of the input. Behind it, small outputs are made: there, it doesn't matter if a copy goes past
-    /// the end, and the lanes need an output of a certain size.
-    buffer: Option<Box<[u8]>>,
 }
-/// So much of `buffer` is for the end of the input: a block's header that isn't complete has up to 287 bytes, and nothing else that has to
-/// be there as a whole is longer.
+/// The end of the input that is copied: a block's header that isn't complete has up to 287 bytes, and nothing else that has to be there as
+/// a whole is longer.
 const TAIL: usize = 1024;
-/// So much is for outputs of up to 2048 bytes.
-const SMALL_OUTPUT: usize = 2048 + single::ROOM;
+/// For outputs of up to so many bytes, the smaller buffers are enough.
+const SMALL_OUTPUT: usize = 2048;
 
 impl Decompressor {
+    /// Where the two structs with parts are
+    pub(crate) const PARTS: [usize; 2] =
+        [offset_of!(Decompressor, buffers), offset_of!(Decompressor, engine) + offset_of!(Engine, parts)];
+
     /// This doesn't allocate anything yet.
     pub const fn new() -> Decompressor {
-        Decompressor { engine: Engine::new(), buffer: None }
+        Decompressor { engine: Engine::new(), buffers: Buffers::new() }
     }
 
     /// Decompresses one stream (for gzip: one member) from the start of `input`. What is in `output` behind the bytes that
@@ -160,40 +170,54 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<Decompressed, DecompressError> {
-        let is_first = self.buffer.is_none();
-        let max = output.len();
-        let mut own = size_of::<replay::Window>();
-        if max + single::ROOM <= SMALL_OUTPUT {
-            own = SMALL_OUTPUT;
-        } else if max >= own || is_first && input.len() < lanes::INPUT_MIN_NEW as usize / 8 {
-            own = 0; // New memory for it would take longer than what the lanes save.
-        }
-        let buffer = grow(self.buffer.get_or_insert_default(), TAIL + own).ok_or(NoMemory)?;
-        let (tail, buffer) = buffer.split_first_chunk_mut::<TAIL>().ok_or(NoMemory)?;
-        let (data, to) = if own == 0 { (output, Default::default()) } else { (buffer, output) };
-        let (mut place, mut out) = (Place::new(format, is_first), Output { data, at: 0, max });
-        // All but the last bytes are decoded where they are, and those from a copy with something behind it.
-        let mut pos = 0;
-        loop {
-            no_unrolling();
-            let rest = input.get((pos >> 3) as usize..).unwrap_or_default();
-            let copy = padded(tail, 0, rest);
-            let is_end = copy.is_some();
-            let mut s = Input::new(copy.unwrap_or(rest), pos & 7, false);
-            if is_end && !ASKS {
-                s.near = s.data.len();
+        let (from, to, read, written) = if let Some((head, _)) = input.split_first_chunk::<8>()
+            && let written = input.len() - 5
+            && let len = written as u64 // The header has 40 bits. If this has more than 16, they don't fit.
+            && u64::from_le_bytes(*head) << 24 >> 24 == 1 | (len | (len ^ 0xffff) << 16) << 8
+            && format as u32 == 0
+            && written <= output.len()
+        {
+            // Nothing but one stored block: many short messages can't get any smaller.
+            (input.get(5..).unwrap_or_default(), output, 5 + written, written)
+        } else {
+            let max = output.len();
+            let is_small = max <= SMALL_OUTPUT;
+            // Only the lanes need room for a whole window.
+            let has_room = !is_small && (max >= size_of::<replay::Window>() || !lanes::are_for(input));
+            let Buffers { few, many } = &mut self.buffers;
+            let Few { input: tail, output: small } = Reused::get(few).ok_or(NoMemory)?;
+            let (data, to) = if is_small {
+                (&mut small[..], output)
+            } else if has_room {
+                (output, Default::default())
+            } else {
+                (&mut Reused::find(many).ok_or(NoMemory)?.output[..], output)
+            };
+            let (mut place, mut out) = (Place::new(format), Output { data, at: 0, max });
+            // All but the last bytes are decoded where they are, and those from a copy with something behind it.
+            let mut pos = 0;
+            loop {
+                no_unrolling();
+                let rest = input.get((pos >> 3) as usize..).unwrap_or_default();
+                let copy = padded(tail, 0, rest);
+                let is_end = copy.is_some();
+                let mut s = Input::new(copy.unwrap_or(rest), pos & 7, false);
+                if is_end && !ASKS {
+                    s.near = s.data.len();
+                }
+                let result = self.engine.run(&mut place, &mut s, &mut out);
+                pos = (pos & !7) + s.pos;
+                if is_end || result != Err(Truncated) {
+                    result?;
+                    break;
+                }
             }
-            let result = self.engine.run(&mut place, &mut s, &mut out);
-            pos = (pos & !7) + s.pos;
-            if is_end || result != Err(Truncated) {
-                result?;
-                break;
-            }
-        }
-        if let (Some(to), Some(from)) = (to.get_mut(..out.at), out.data.get(..out.at)) {
+            (&*out.data, to, pos.div_ceil(8) as usize, out.at)
+        };
+        if let (Some(to), Some(from)) = (to.get_mut(..written), from.get(..written)) {
             to.copy_from_slice(from);
         }
-        Ok(Decompressed { read: pos.div_ceil(8) as usize, written: out.at })
+        Ok(Decompressed { read, written })
     }
 }
 
@@ -240,15 +264,15 @@ struct Place {
 }
 
 impl Place {
-    /// In front of a stream, which can be the first one
-    const fn new(format: Format, is_first: bool) -> Place {
+    /// In front of a stream
+    const fn new(format: Format) -> Place {
         Place {
             format,
             stage: Stage::Header,
             is_last: false,
             fields: 0,
             left: 0,
-            parallel: Parallel::new(is_first),
+            parallel: Parallel::new(),
             sum: 0,
             size: 0,
             summed: 0,
@@ -311,29 +335,25 @@ impl Place {
     fn fields(&mut self, s: &mut Input) -> Result<(), DecompressError> {
         while self.fields != 0 {
             let field = self.fields & self.fields.wrapping_neg();
-            if field == 4 && self.left == 0 {
-                self.fields -= field;
-                continue;
-            }
-            if field == 32 {
+            if field >= 32 {
                 if s.take(2)? != self.sum & 0xffff {
                     return Err(BadData);
                 }
-                break;
-            }
-            let byte = s.take(1)? as u8;
-            self.sum = crc32(self.sum, &[byte]);
-            if field < 4 {
-                self.left = self.left >> 8 | (byte as usize) << 8;
-            } else if field == 4 {
-                self.left -= 1;
-                continue;
-            } else if byte != 0 {
-                continue; // The name and the comment end with a zero.
+            } else if field != 4 || self.left != 0 {
+                let byte = s.take(1)? as usize;
+                self.sum = crc32(self.sum, &[byte as u8]);
+                if field < 4 {
+                    self.left = self.left >> 8 | byte << 8;
+                } else if field == 4 {
+                    self.left -= 1;
+                    continue;
+                } else if byte != 0 {
+                    continue; // The name and the comment end with a zero.
+                }
             }
             self.fields -= field;
         }
-        (self.fields, self.sum) = (0, 0);
+        self.sum = 0;
         Ok(())
     }
 
@@ -375,19 +395,16 @@ impl Place {
 
 /// The decoder's own memory, as soon as it needs it
 #[derive(Default)]
+#[repr(C)]
 struct Engine {
-    /// For blocks with codes of their own. While it is inside of one, these are its tables.
-    small: Option<Box<Small>>,
-    /// For blocks of more than about 1 KB
-    large: Option<Box<Large>>,
-    lanes: Option<Box<Lanes>>,
+    parts: EngineParts,
     /// See [`Own`].
     static_tables: Own<Small>,
 }
 
 impl Engine {
     const fn new() -> Engine {
-        Engine { small: None, large: None, lanes: None, static_tables: own() }
+        Engine { parts: EngineParts::new(), static_tables: own() }
     }
 
     /// Goes on from `p` as far as the input and the room for output allow. `Truncated` and `NoSpace` say that one of them is
@@ -419,31 +436,37 @@ impl Engine {
 
     /// Reads a block's header.
     fn block(&mut self, p: &mut Place, s: &mut Input) -> Result<Stage, DecompressError> {
-        let b = s.peek() as u32;
-        if s.pos + 3 > s.end {
-            return Err(Truncated);
-        }
+        let (b, start) = (s.peek(), s.pos);
         s.pos += 3;
         p.is_last = b & 1 != 0;
-        match b >> 1 & 3 {
+        let mut ok = true;
+        let stage = match b as u32 >> 1 & 3 {
             BLOCK_STORED => {
-                let size = s.take(4)?;
+                s.pos = s.pos.next_multiple_of(8);
+                let size = (b >> (s.pos - start & 63)) as u32;
+                s.pos += 32;
                 p.left = size as u16 as usize;
-                if size >> 16 == !size & 0xffff { Ok(Stage::Stored) } else { Err(BadData) }
+                ok = size >> 16 == !size & 0xffff;
+                Stage::Stored
             }
-            BLOCK_STATIC => Ok(Stage::Static),
+            BLOCK_STATIC => Stage::Static,
             BLOCK_DYNAMIC => {
-                let t = get(&mut self.small).ok_or(NoMemory)?;
+                let t = Reused::find(&mut self.parts.tables).ok_or(NoMemory)?;
                 // The table can have this space, because the other one that it belongs to comes later.
                 let space = t.litlen.first_chunk_mut().unwrap();
-                let ok = prof!(header, t.codes.read(space, s.data, &mut s.pos, 286));
-                if s.pos > s.end {
-                    return Err(Truncated);
-                }
-                if ok { Ok(Stage::Codes) } else { Err(BadData) }
+                ok = prof!(header, t.codes.read(space, s.data, &mut s.pos, 286));
+                Stage::Codes
             }
-            _ => Err(BadData),
+            _ => {
+                ok = false;
+                Stage::Block
+            }
+        };
+        // What isn't there as a whole ends behind the end, whatever it seems to be.
+        if s.pos > s.end {
+            return Err(Truncated);
         }
+        if ok { Ok(stage) } else { Err(BadData) }
     }
 
     /// Decodes a block whose header has been read.
@@ -461,13 +484,48 @@ impl Engine {
             if is_short {
                 return result;
             }
-            get(&mut self.small).ok_or(NoMemory)?.set_static();
+            Reused::find(&mut self.parts.tables).ok_or(NoMemory)?.set_static();
             p.stage = Stage::Codes;
         }
         let is_new = replace(&mut p.stage, Stage::Symbols) == Stage::Codes;
-        let Engine { small, large, lanes, .. } = self;
-        let t = small.as_deref_mut().ok_or(NoMemory)?;
-        p.parallel.block(lanes, t, large, is_new, p.is_last, s, out)
+        let EngineParts { tables, pairs, lanes } = &mut self.parts;
+        let t = tables.as_deref_mut().ok_or(NoMemory)?;
+        p.parallel.block(lanes, t, pairs, is_new, p.is_last, s, out)
+    }
+}
+
+zeroable! {
+    /// Memory for a piece of the input and its output, if both are small. If all of the input is there, its end goes here.
+    pub(crate) struct Few { input: [u8; TAIL + PAD], output: [u8; 4096], }
+}
+zeroable! {
+    /// The same for all others
+    pub(crate) struct Many { input: [u8; stream::PIECE + TAIL + PAD], output: [u8; WINDOW_SIZE + stream::NEW], }
+}
+
+impl Buffers {
+    /// Those for the input and for the output of a stream. What was in the smaller ones is at the start of the larger ones.
+    fn get(&mut self, is_large: bool) -> Option<[&mut [u8]; 2]> {
+        let Buffers { few, many } = self;
+        if is_large && many.is_none() {
+            let many = Reused::find(many)?;
+            if let Some(few) = &**few {
+                *many.input.first_chunk_mut()? = few.input;
+                *many.output.first_chunk_mut()? = few.output;
+            }
+        }
+        if let Some(Many { input, output }) = many.as_deref_mut() {
+            return Some([input, output]);
+        }
+        let Few { input, output } = Reused::get(few)?;
+        Some([input, output])
+    }
+    fn output(&self) -> &[u8] {
+        match self {
+            Buffers { many, .. } if let Some(many) = &**many => &many.output,
+            Buffers { few, .. } if let Some(few) = &**few => &few.output,
+            _ => &[],
+        }
     }
 }
 

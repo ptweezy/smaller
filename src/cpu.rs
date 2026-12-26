@@ -14,6 +14,9 @@
 //! big-endian ARM CPUs, whose vectors have their lanes in another order. They count as other CPUs here: they get the plain code.
 //! So code for SIMD instructions needs these conditions: `all(target_arch = "x86_64", target_feature = "sse2")` and
 //! `all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")`.
+//!
+//! WebAssembly has SIMD instructions that are nearly those of NEON, and no way to ask for them: a module that has some doesn't load
+//! without them. So they are only used with `all(target_arch = "wasm32", target_feature = "simd128")`, and `Neon` stands for them, too.
 #![allow(dead_code)]
 /// Detection has run.
 const READY: u32 = 1;
@@ -105,7 +108,6 @@ fn detect() -> u32 {
         // SAFETY: only called if the operating system has turned XGETBV on
         unsafe { _xgetbv(0) }
     }
-    let all = |v: u32, bits: &[u32]| bits.iter().all(|b| v >> b & 1 != 0);
 
     // In a virtual machine, each question can take 5 microseconds, so none is asked twice.
     let l1 = __cpuid(1);
@@ -118,29 +120,34 @@ fn detect() -> u32 {
     };
     let a71 = if more7 > 0 { __cpuid_count(7, 1).eax } else { 0 };
     // All 64-bit CPUs have this one: it also says that they are.
-    let lzcnt = all(__cpuid(0x8000_0001).ecx, &[5]);
+    let c8 = __cpuid(0x8000_0001).ecx;
     // OSXSAVE and AVX; and the operating system has to save the registers.
     // SAFETY: OSXSAVE says that XGETBV can be used
-    let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };
-    let ymm = saved & 0x06 == 0x06;
-    // Apple's systems save the registers of AVX-512, but only say so once a thread has used one of them.
-    let zmm = saved & 0xe6 == 0xe6 || ymm && cfg!(target_vendor = "apple");
+    let saved = if !l1.ecx & (1 << 27 | 1 << 28) == 0 { unsafe { xcr0() as u32 } } else { 0 };
 
-    // Some CPUs without AVX say that they have BMI, but don't (Intel's erratum SKL052).
-    let bmi2 = all(b7, &[3, 8]) && all(l1.ecx, &[23, 28]) && lzcnt;
-    let avx2 = bmi2 && ymm && all(b7, &[5]);
-    let pclmul = all(l1.ecx, &[1, 19]);
-    let vpclmul = avx2 && pclmul && all(c7, &[10]);
+    let mut found = ALL;
+    let mut needs = |features: u32, register: u32, bits: &[u32]| {
+        if bits.iter().any(|bit| register >> bit & 1 == 0) {
+            found &= !features;
+        }
+    };
+    // LZCNT, and then BMI1 and BMI2. Some CPUs without AVX say that they have BMI, but don't (Intel's erratum SKL052).
+    needs(ALL & !PCLMUL, c8, &[5]);
+    needs(ALL & !PCLMUL, b7, &[3, 8]);
+    needs(ALL & !PCLMUL, l1.ecx, &[23, 28]);
+    needs(ALL & !PCLMUL & !BMI2, b7, &[5]);
+    needs(ALL & !PCLMUL & !BMI2, saved, &[1, 2]);
+    needs(PCLMUL | VPCLMUL | AVX512, l1.ecx, &[1, 19]);
+    needs(VPCLMUL | AVX512, c7, &[10]);
     // F, DQ, CD, BW, VL; VBMI, VBMI2, GFNI, VNNI, VPOPCNTDQ; and FMA and F16C, which AVX-512 implies for the compiler
-    let avx512 =
-        vpclmul && zmm && all(b7, &[16, 17, 28, 30, 31]) && all(c7, &[1, 6, 8, 11, 14]) && all(l1.ecx, &[12, 29]);
-    let vnni = avx2 && all(a71, &[4]);
-    BMI2 * bmi2 as u32
-        | AVX2 * avx2 as u32
-        | PCLMUL * pclmul as u32
-        | VPCLMUL * vpclmul as u32
-        | AVX512 * avx512 as u32
-        | VNNI * vnni as u32
+    needs(AVX512, b7, &[16, 17, 28, 30, 31]);
+    needs(AVX512, c7, &[1, 6, 8, 11, 14]);
+    needs(AVX512, l1.ecx, &[12, 29]);
+    // On Apple's systems, a thread's mask registers can be wrong after a signal has been handled (up to macOS 12.1). Only a few of their
+    // computers have AVX-512, so all of them do without.
+    needs(AVX512, if cfg!(target_vendor = "apple") { 0 } else { saved }, &[5, 6, 7]);
+    needs(VNNI, a71, &[4]);
+    found
 }
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", feature = "std", not(miri)))]
 fn detect() -> u32 {
@@ -359,11 +366,7 @@ pub(crate) struct Features(u32);
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
 impl Features {
-    #[inline(always)]
-    pub(crate) fn now() -> Features {
-        Features(cpu_features())
-    }
-    /// The same, but none of them if nobody has asked before
+    /// None of them if nobody has asked before
     #[inline(always)]
     pub(crate) fn so_far() -> Features {
         Features(known_features())
@@ -441,11 +444,17 @@ impl Sse2 {
     }
 }
 
-/// Proof that the CPU has NEON: all have it that this is built for
-#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+/// Proof that the CPU has NEON, or in WebAssembly SIMD: all have it that this is built for
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[derive(Clone, Copy)]
 pub(crate) struct Neon(());
-#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 impl Neon {
     pub(crate) const FEATURES: &str = "neon";
     #[inline(always)]
@@ -483,8 +492,24 @@ pub(crate) const fn covers(all: &str, some: &str) -> bool {
 }
 const _: () = assert!(covers("a,bc,d", "bc,a,d") && covers("a", "a") && !covers("a,bc", "a,b") && !covers("b", "bc"));
 
+/// The same number, but the compiler doesn't know which one it is, so it can't write down all rounds of a loop with so many.
+/// Unlike with `black_box`, it stays in its register.
+#[inline(always)]
+pub(crate) fn hidden(x: usize) -> usize {
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+    {
+        let mut x = x;
+        // SAFETY: there are no instructions in it.
+        unsafe { core::arch::asm!("/* {0:x} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags)) };
+        x
+    }
+    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))))]
+    core::hint::black_box(x)
+}
+
 /// Defines a function for the CPUs that a type from this module stands for. The features have to be written out, because
 /// Rust wants a literal there, and all of them must be among those of the type.
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_macros)]
 macro_rules! simd_fn {
     ($cpu:ident = $features:literal; $(#[$m:meta])* $v:vis fn $name:ident $(<$(const $c:ident: $ct:ty),*>)? ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
@@ -501,6 +526,51 @@ macro_rules! simd_fn {
             unsafe { inner $(::<$($c),*>)? ($($a),*) }
         }
     };
+}
+
+/// In WebAssembly, all functions have the same features.
+#[cfg(target_arch = "wasm32")]
+#[allow(unused_macros)]
+macro_rules! simd_fn {
+    ($cpu:ident = $features:literal; $(#[$m:meta])* $v:vis fn $name:ident ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block) => {
+        $(#[$m])*
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        $v fn $name(_: crate::cpu::$cpu, $($a: $t),*) $(-> $r)? $body
+    };
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_feature = "sse2", not(any(miri, target_env = "sgx"))))]
+mod tests {
+    use super::*;
+    use std::is_x86_feature_detected as is;
+
+    #[test]
+    fn finds_the_same_as_std() {
+        let bmi2 = is!("bmi1") && is!("bmi2") && is!("lzcnt") && is!("popcnt");
+        let avx2 = bmi2 && is!("avx2");
+        let pclmul = is!("pclmulqdq") && is!("sse4.1");
+        let vpclmul = avx2 && pclmul && is!("vpclmulqdq");
+        let avx512 = vpclmul
+            && !cfg!(target_vendor = "apple")
+            && is!("avx512f")
+            && is!("avx512bw")
+            && is!("avx512cd")
+            && is!("avx512dq")
+            && is!("avx512vl")
+            && is!("avx512vbmi")
+            && is!("avx512vbmi2")
+            && is!("avx512vnni")
+            && is!("avx512vpopcntdq")
+            && is!("gfni");
+        let want = BMI2 * bmi2 as u32
+            | AVX2 * avx2 as u32
+            | PCLMUL * pclmul as u32
+            | VPCLMUL * vpclmul as u32
+            | AVX512 * avx512 as u32
+            | VNNI * (avx2 && is!("avxvnni")) as u32;
+        assert_eq!(detect(), want);
+    }
 }
 
 #[cfg(all(

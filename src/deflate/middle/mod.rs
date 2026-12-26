@@ -11,12 +11,13 @@
 //!    to the end of its segment. A match that also fits the bytes in front of it is handed on to them, which is why one
 //!    candidate for each position is enough. Then it follows the cheapest way and lists its matches.
 //!
-//! All of this needs AVX2 or NEON. Other CPUs use [`middle_plain`](super::middle_plain).
+//! All of this needs AVX2, NEON, or WebAssembly with SIMD. Everything else uses `middle_plain`.
 // Without SIMD, that is all there is.
 #![cfg_attr(
     not(any(
         all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )),
     allow(dead_code, unreachable_code, unused_imports)
 )]
@@ -52,7 +53,9 @@ const REPEAT: usize = 1024;
 const WINDOW: usize = 1 << 16;
 /// So many of the bytes that follow a chunk are in the window, too: enough to compare the longest match.
 const AHEAD: usize = MAX_MATCH + 14;
-const LIST: usize = (PART + MAX_MATCH) / MIN_MATCH + 1 + Matches::SLACK;
+/// Room for the matches of a part. No place below it needs a check.
+const LIST: usize = 8 << 10;
+const _: () = assert!((PART + MAX_MATCH) / MIN_MATCH + 2 + Matches::SLACK <= LIST);
 
 /// The shortest match of 5 bytes and more that isn't tried with every length, but only as long as it can be
 const LONG: usize = 16;
@@ -62,11 +65,9 @@ type Window = [u8; find::FRONT + WINDOW + ROWS + 2 * find::PIECE + 32];
 /// Something about the same position in each segment
 type Row = [u8; LANES];
 
-/// A look-up for every position: it finds the last one with so many equal bytes, which are 3 to 7 or
-/// [`LONG_STRING`](find::LONG_STRING), in a table with so many entries for large inputs, as a power of 2. There is none for 0 bytes,
-/// and none after it.
-type Round = (u8, u8);
-type Rounds = [Round; 4];
+/// The look-ups for every position. Each one finds the last position with so many equal bytes, which are 3 to 7 or
+/// [`LONG_STRING`](find::LONG_STRING). Behind the last look-up are zeros.
+type Rounds = [u8; 4];
 
 /// If a literal costs so many 16ths of a bit or less on average, that's cheap.
 const CHEAP: u32 = 104;
@@ -76,23 +77,16 @@ const CHEAP: u32 = 104;
 /// worth it, so look-ups are for longer strings there.
 pub(crate) type Effort = [Rounds; 3];
 
-/// Level 4 and those after it. Each one makes the output smaller, and takes longer.
+/// Level 4 and those after it. Each one makes the output smaller, and takes longer. With level 5, only texts get a second look-up,
+/// because it does more for most of them than for programs. Level 8 has one more short string for programs, and a long one for texts.
 pub(crate) static LEVELS: [Effort; 5] = [
-    [rounds([(3, 15)]), rounds([(5, 15)]), rounds([(5, 15), (3, 14)])],
-    [rounds([(3, 14), (5, 14)]), rounds([(4, 14), (6, 14)]), rounds([(4, 14), (6, 14), (3, 14)])],
-    [rounds([(3, 15), (5, 15)]), rounds([(4, 15), (6, 15)]), rounds([(4, 15), (6, 15), (3, 14)])],
-    [rounds([(3, 15), (5, 15), (7, 15)]); 3],
-    [[(3, 16), (5, 16), (7, 16), (find::LONG_STRING, 16)]; 3],
+    [[3, 0, 0, 0], [5, 0, 0, 0], [5, 3, 0, 0]],
+    [[3, 0, 0, 0], [4, 6, 0, 0], [4, 6, 3, 0]],
+    [[3, 5, 0, 0], [4, 6, 0, 0], [4, 6, 3, 0]],
+    [[3, 5, 7, 0]; 3],
+    [[3, 4, 5, 7], TEXT, TEXT],
 ];
-
-const fn rounds<const N: usize>(some: [Round; N]) -> Rounds {
-    let (mut all, mut i) = ([(0, 0); 4], 0);
-    while i < N {
-        all[i] = some[i];
-        i += 1;
-    }
-    all
-}
+const TEXT: Rounds = [3, 5, 7, find::LONG_STRING];
 
 zeroable! {
     pub(crate) struct Middle {
@@ -107,56 +101,56 @@ zeroable! {
     }
 }
 
-zeroable! {
-    /// The matches of a part of the input
-    struct Lists {
-        start: [u32; LIST],
-        end: [u32; LIST],
-        offset: [u32; LIST],
-        count: usize,
-    }
-}
+/// The matches of a part of the input
+type Lists = Matches<[u32; 3 * LIST]>;
 
 impl Lists {
     /// The offset of the last match if it ends here, or 0
-    fn offset_at(&self, end: usize) -> usize {
-        let last = self.count.wrapping_sub(1);
-        if self.count > 0 && self.end[last] as usize == end { self.offset[last] as usize } else { 0 }
+    fn offset_at(&mut self, end: usize) -> usize {
+        let last = self.count % LIST;
+        let [_, ends, offsets] = self.parts::<LIST>();
+        if last > 0 && ends[last] as usize == end { offsets[last] as usize } else { 0 }
     }
 
     /// The last match, which ends at `start`, goes on to `end`. If it was in another part, this makes a new one.
     fn go_on(&mut self, start: usize, end: usize, offset: usize) {
-        if self.count == 0 {
-            (self.start[0], self.offset[0], self.count) = (start as u32, offset as u32, 1);
+        let last = self.count.max(1) % LIST;
+        let new = self.count == 0;
+        self.count = last;
+        let [starts, ends, offsets] = self.parts::<LIST>();
+        if new {
+            (starts[1], offsets[1]) = (start as u32, offset as u32);
         }
-        self.end[self.count - 1] = end as u32;
+        ends[last] = end as u32;
     }
 
     /// The last matches may go on behind the end of the input, or even begin there.
     #[inline(always)]
     fn cut(&mut self, end: u32) {
-        for i in (0..self.count.min(LIST)).rev() {
+        let mut i = self.count % LIST;
+        let [starts, ends, _] = self.parts::<LIST>();
+        while i > 0 {
             no_unrolling();
-            self.end[i] = self.end[i].min(end);
-            if self.start[i] + MIN_MATCH as u32 <= self.end[i] {
+            ends[i] = ends[i].min(end);
+            if starts[i] + MIN_MATCH as u32 <= ends[i] {
                 break;
             }
-            self.count = i;
+            i -= 1;
         }
-    }
-
-    fn matches(&self, base: usize) -> Matches<'_> {
-        Matches { base, count: self.count, start: &self.start, end: &self.end, offset: &self.offset }
+        self.count = i;
     }
 }
 
-/// A chunk of the input
-struct Chunk {
-    /// Where it is in the input
-    from: usize,
-    /// Where it is in the stream. A chunk never goes on behind the window's end.
-    position: usize,
-    size: usize,
+zeroable! {
+    /// A chunk of the input
+    #[derive(Clone, Copy)]
+    struct Chunk {
+        /// Where it is in the input
+        from: usize,
+        /// Where it is in the stream. A chunk never goes on behind the window's end.
+        position: usize,
+        size: usize,
+    }
 }
 
 impl Chunk {
@@ -170,6 +164,12 @@ impl Chunk {
     fn end(&self) -> usize {
         self.size.next_multiple_of(ROWS)
     }
+
+    /// How many registers a row takes if each has so many `lanes`. A short chunk has all of its segments in the first one.
+    #[inline(always)]
+    fn parts(&self, lanes: usize) -> usize {
+        if lanes == LANES || self.size <= lanes * ROWS { 1 } else { LANES / lanes }
+    }
 }
 
 impl Middle {
@@ -179,7 +179,13 @@ impl Middle {
         if from == 0 {
             self.found.start(&effort[2], if last { input.len() } else { usize::MAX });
             stream.forget();
-            self.prices.update(stream);
+            // Tables of numbers have cheap literals like texts, but many matches of 3 bytes. Once these have been found, literals
+            // aren't cheap any more. So where the data begins or changes, the look-ups are for both kinds, unless it begins with bytes
+            // from 9 to 127 like a text: there, they would take up to 30% longer. Behind a dictionary, short matches are worth it in
+            // short texts, too.
+            let first = u64::from_ne_bytes(*input.first_chunk().unwrap_or(&[0; 8]));
+            let number = (first | first.wrapping_sub(0x0909_0909_0909_0909)) & 0x8080_8080_8080_8080 != 0;
+            self.prices.update(stream, number | known);
             self.goes_on = 0;
         }
         if known {
@@ -187,11 +193,6 @@ impl Middle {
         }
         (stream.learns, stream.price) = (true, 500); // The time for a block matters less here.
         self.lists.count = 0;
-        // Tables of numbers have cheap literals like texts, but many matches of 3 bytes. Once these have been found, literals
-        // aren't cheap any more. So where the data begins or changes, the look-ups are for both kinds, unless it begins with bytes
-        // from 9 to 127 like a text: there, they would take up to 30% longer.
-        let first = u64::from_ne_bytes(*input.first_chunk().unwrap_or(&[0; 8]));
-        let mut unsure = from == 0 && (first | first.wrapping_sub(0x0909_0909_0909_0909)) & 0x8080_8080_8080_8080 != 0;
         // There's nothing in front of the first bytes of a stream to compare. So they aren't part of any chunk.
         let mut next = from.max(find::FRONT).min(input.len());
         // How far the matches go, which can be behind the last chunk's end. What is known needs none. Positions in front of
@@ -206,24 +207,24 @@ impl Middle {
                 useful = at - self.goes_on;
             }
             if next < input.len() {
-                let Middle { found, longs, priced, path, lists, prices, .. } = self;
-                let rounds = &effort[if prices.literals > CHEAP { 0 } else { 1 + unsure as usize }];
-                let chunk = found.chunk(cpu, rounds, &stream.segment, next, useful);
-                next += chunk.size;
+                let rounds = &effort[self.prices.effort % 3];
+                self.found.chunk(cpu, rounds, &stream.segment, next, useful);
+                let left = input.len() - next;
+                next += self.found.chunk.size;
                 if at < next {
-                    let left = input.len() - chunk.from;
-                    prof!(ends, long::find(cpu, longs, found, &chunk, left));
-                    prof!(price, price::price(cpu, priced, found, prices, &chunk));
-                    prof!(path, path::find(cpu, path, found, longs, priced, prices));
-                    at = prof!(walk, path::walk(cpu, path, found, longs, &chunk, at, from, input.len(), lists));
-                    self.goes_on = lists.offset_at(input.len().min(next + MAX_MATCH) - from);
+                    prof!(ends, long::find(cpu, self, left));
+                    prof!(price, price::price(cpu, self));
+                    prof!(path, path::find(cpu, self));
+                    at = prof!(walk, path::walk(cpu, self, at, from, input.len()));
+                    self.goes_on = self.lists.offset_at(input.len().min(next + MAX_MATCH) - from);
                 }
             }
             let done = next == input.len();
             if done && !known || next + CHUNK > from + PART && at < input.len() {
-                prof!(encode, stream.add(at, &self.lists.matches(from)))?;
-                prof!(prices, self.prices.update(stream));
-                (from, self.lists.count, unsure) = (at, 0, stream.changed);
+                self.lists.base = from;
+                prof!(encode, stream.add(at, &self.lists))?;
+                prof!(prices, self.prices.update(stream, stream.changed));
+                (from, self.lists.count) = (at, 0);
             }
             if done || stream.long {
                 return Ok(());

@@ -24,6 +24,8 @@ std = []
 libc = []
 # Counters for examples/profile.rs, not for use
 prof = []
+# Every check that fails says where, for ci/exhaustive/panics.py, not for use
+places = []
 
 [lints.clippy]
 precedence = "allow" # `a << 6 | b` is how all code for bits is written here

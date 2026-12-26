@@ -20,6 +20,8 @@ pub struct Verdict {
     /// Everything that comes out in front of the end or the first error. If that is the end of the input in a stored block,
     /// what is there of the block counts, too, even if there is no room for it.
     pub output: Vec<u8>,
+    /// As many bytes, but each one is wrong. They are what is in a buffer before the output, so what isn't written gets noticed.
+    pub wrong: Vec<u8>,
     /// Only the error is known, and not the output in front of it.
     pub only_error: bool,
     /// The number of input bits behind that
@@ -37,7 +39,15 @@ pub fn decompress(format: Format, input: &[u8], room: usize) -> Verdict {
         Err(Truncated) if d.output.len() > room => Some(NoSpace), // in a stored block
         _ => None,
     };
-    Verdict { result, or, left: d.end().saturating_sub(d.pos), output: d.output, only_error: false }
+    let wrong = d.output.iter().map(|byte| !byte).collect();
+    Verdict { result, or, left: d.end().saturating_sub(d.pos), output: d.output, wrong, only_error: false }
+}
+
+/// Where the first byte is that isn't the same, if one of them is longer, only as far as the other one goes. Without optimizations,
+/// and above all in Miri, comparing all of it at once is much faster than a loop.
+pub fn difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    if a[..n] == b[..n] { None } else { a.iter().zip(b).position(|(a, b)| a != b) }
 }
 
 /// The tables in RFC 1951, section 3.2.5: the first length or offset, and the number of extra bits

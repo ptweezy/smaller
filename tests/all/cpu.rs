@@ -17,11 +17,9 @@ fn expected() -> Vec<(&'static str, bool)> {
     let pclmul = is!("pclmulqdq") && is!("sse4.1");
     let vpclmul = avx2 && pclmul && is!("vpclmulqdq");
     let avx512 = is!("avx512f") && is!("avx512bw") && is!("avx512dq") && is!("avx512vl");
-    let mut avx512 = vpclmul && avx512 && is!("avx512vbmi") && is!("avx512vbmi2") && is!("avx512vnni");
-    if cfg!(target_vendor = "apple") {
-        // It doesn't know that these systems only save the registers of AVX-512 once a thread has used them.
-        avx512 = vpclmul && seen(5);
-    }
+    let avx512 = vpclmul && avx512 && is!("avx512vbmi") && is!("avx512vbmi2") && is!("avx512vnni");
+    // Apple's systems can lose the mask registers, so nothing uses them there.
+    let avx512 = avx512 && cfg!(not(target_vendor = "apple"));
     let vnni = avx2 && is!("avxvnni");
     vec![("BMI2", bmi2), ("AVX2", avx2), ("PCLMUL", pclmul), ("VPCLMUL", vpclmul), ("AVX512", avx512), ("VNNI", vnni)]
 }

@@ -9,7 +9,7 @@
 //! last vector goes onto its own last eight bytes in the same way, which leaves 96 bits for Barrett's reduction.
 use super::keys::{self, MU, P};
 use crate::common::{load32, load64, no_unrolling};
-use crate::mem::{COUNTDOWN, last512, load128, load256, load512, table};
+use crate::mem::{COUNTDOWN, fetch_ahead, last512, load128, load256, load512, table};
 use core::arch::x86_64::*;
 
 /// The last 64 bytes of these, which each input needs, are one cache line.
@@ -125,9 +125,12 @@ pub(super) fn crc_sse(crc: u32, data: &[u8]) -> u32 {
         // Six sums move on by six chunks at a time. This is enough for a multiplier that begins one product per cycle and
         // takes seven for it.
         let mut sums = [x, load128(a), load128(b), load128(c), load128(d), load128(e)];
-        let (groups, rest) = after.as_chunks::<6>();
+        let (mut groups, rest) = after.as_chunks::<6>();
         let k = load128(by::<16>(6));
-        for group in groups {
+        while let Some((group, next)) = groups.split_first() {
+            groups = next;
+            // On a Coffee Lake, inputs that aren't in a cache take 13 to 17% longer if this goes into the first one.
+            fetch_ahead::<_MM_HINT_T1, _>(group, next);
             for (x, c) in sums.iter_mut().zip(group) {
                 *x = fold(*x, k, load128(c));
             }
@@ -198,8 +201,12 @@ pub(super) fn crc_avx2(crc: u32, data: &[u8]) -> u32 {
             && let Some((next, more)) = blocks.split_first()
         {
             let (mut z, mut w) = (half(next, 0), half(next, 1));
-            let (pairs, rest) = more.as_chunks::<2>();
-            for [a, b] in pairs {
+            let (mut pairs, rest) = more.as_chunks::<2>();
+            while let Some((pair, next)) = pairs.split_first() {
+                pairs = next;
+                // On an Alder Lake, only the first cache is near enough: with the second, 2 to 8 MB would be slower than without this.
+                fetch_ahead::<_MM_HINT_T0, _>(pair, next);
+                let [a, b] = pair;
                 let k = by(4);
                 x = fold256(x, k, half(a, 0));
                 y = fold256(y, k, half(a, 1));

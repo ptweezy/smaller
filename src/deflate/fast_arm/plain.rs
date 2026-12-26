@@ -10,9 +10,12 @@ use alloc::vec::Vec;
 /// is in the match, as always.
 ///
 /// `base` is the position of the window. This goes on behind `to` until the last 8 slots are done.
+///
+/// It empties one entry of the table before it begins, and again at the end: the fast version has nothing better to do then.
 pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, hits: &mut Hits) -> usize {
     let bytes = |p: usize| b.string(p);
     let (mut n, mut last) = (0, 0);
+    table[SPARE] = 0;
     for slot in 0..(to - b.from).div_ceil(8 * step) * 8 {
         let p = b.from + step * slot;
         let at = (p + 1..p + step).fold(p, |best, p| if bytes(p) >> 16 > bytes(best) >> 16 { p } else { best });
@@ -29,6 +32,7 @@ pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Tab
         }
         last = offset;
     }
+    table[SPARE] = 0;
     n
 }
 
@@ -133,13 +137,12 @@ pub(super) fn collect(b: &Batch, to: usize, hits: &Hits, n: usize, rows: &Rows, 
     }
     let mut done = b.from;
     for (start, end, offset, _) in chosen {
-        let (start, end) = (start.max(done), end.min(b.limit));
+        let (start, end) = (start.max(done).max(offset + b.floor), end.min(b.limit));
         done = done.max(end);
         if end >= start + 3 {
             found.count += 1;
-            found.start[found.count] = start as u32;
-            found.end[found.count] = end as u32;
-            found.offset[found.count] = offset as u32;
+            let (i, [starts, ends, offsets]) = (found.count, found.parts::<ROOM>());
+            (starts[i], ends[i], offsets[i]) = ((start - b.floor) as u32, (end - b.floor) as u32, offset as u32);
         }
     }
 }

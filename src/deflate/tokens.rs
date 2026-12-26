@@ -54,10 +54,10 @@ pub(crate) type List = [[u8; 4]];
 /// them, except for long ones.
 type View = [[u8; 4]; BATCH * LONG_RUN + AT_ONCE];
 /// How long the list has to be at least for so many bytes. No token has less than one byte, and only the ends of parts have more
-/// words.
+/// words. Behind the tokens, there is a [`Batch`], which doesn't have to be cleared there.
 pub(crate) const fn list_len(bytes: usize) -> usize {
     let most = bytes + 128;
-    (if most < CAPACITY { most } else { CAPACITY }) + size_of::<View>() / 4
+    (if most < CAPACITY { most } else { CAPACITY }) + (size_of::<View>() + size_of::<Batch>()) / 4
 }
 
 /// Matches are looked at in batches of this size.
@@ -65,15 +65,9 @@ pub(super) const BATCH: usize = 64;
 /// This and the number of literals after it are the same for a match that is too long for a row of the table.
 const LONG: u32 = 1 << 31;
 
-zeroable! {
-    /// What the next step needs to know about a batch of matches
-    pub(crate) struct Batch {
-        /// The token that a match has if it isn't too long. There is some room behind them, because 8 are read at once.
-        tokens: [u32; BATCH + 8],
-        /// The number of literals before the next match, plus [`LONG`] if this one is too long
-        literals: [u32; BATCH],
-    }
-}
+/// What the next step needs to know about a batch of matches: for each one, the number of literals before the next match, plus
+/// [`LONG`] if it is too long, and behind all of these the token that it has if it isn't.
+type Batch = [[u8; 4]; 2 * BATCH];
 
 /// The next matches, up to 64. If there are fewer, then anything can follow.
 struct Next<'a> {
@@ -83,8 +77,8 @@ struct Next<'a> {
     /// The number of the last one, and how many literals follow it
     last: usize,
     literals: usize,
-    /// The input from where all positions are counted
-    bytes: &'a [u8],
+    /// From where in the input all positions are counted
+    base: usize,
 }
 
 /// The compiler makes vectors out of `N` steps.
@@ -92,15 +86,16 @@ struct Next<'a> {
 fn prepare<const N: usize>(batch: &mut Batch, next: &Next) {
     let after = next.start[1..].as_chunks::<N>().0;
     let [start, end, offset] = [next.start, next.end, next.offset].map(|list| list.as_chunks::<N>().0);
-    let (tokens, literals) = (batch.tokens.as_chunks_mut::<N>().0, batch.literals.as_chunks_mut::<N>().0);
+    let (literals, tokens) = batch.split_at_mut(BATCH);
+    let (literals, tokens) = (literals.as_chunks_mut::<N>().0, tokens.as_chunks_mut::<N>().0);
     for i in 0..=next.last % BATCH / N {
         no_unrolling();
         let (start, after, end, offset) = (&start[i], &after[i], &end[i], &offset[i]);
         let (tokens, literals) = (&mut tokens[i], &mut literals[i]);
         for i in 0..N {
-            tokens[i] = token(start[i], end[i], offset[i]);
+            tokens[i] = token(start[i], end[i], offset[i]).to_le_bytes();
             let long = (end[i].wrapping_sub(start[i]) as i32 >= (MIN_MATCH + ROWS) as i32) as u32;
-            literals[i] = after[i].wrapping_sub(end[i]) | long << 31;
+            literals[i] = (after[i].wrapping_sub(end[i]) | long << 31).to_le_bytes();
         }
     }
 }
@@ -121,12 +116,6 @@ fn float(x: u32) -> u32 {
     }
     let zeros = x.leading_zeros();
     if x < 2 { (254 + x) << 22 } else { ((158 - zeros) << 23) + (x << zeros << 1 >> 9) }
-}
-
-/// The part of the list from the word `at` on
-#[inline(never)]
-fn view(list: &mut List, at: usize) -> &mut View {
-    list.get_mut(at..).and_then(|rest| rest.first_chunk_mut()).unwrap()
 }
 
 /// The tokens in each part of a list, behind the words of its head, and the literals after them.
@@ -150,18 +139,14 @@ pub(crate) struct Maker<'a> {
     end: usize,
     /// How far the tokens go
     pub(crate) at: usize,
-    pub(crate) matches: &'a Matches<'a>,
+    pub(crate) matches: &'a Matches,
     /// The next match to look at
     next: usize,
-    /// Where the current part of the list starts
-    part: usize,
-    /// How many of the literals in the list's parts aren't tokens
-    pub(crate) direct: usize,
 }
 
 impl<'a> Maker<'a> {
-    pub(crate) fn new(input: &'a [u8], [at, end]: [usize; 2], matches: &'a Matches<'a>) -> Maker<'a> {
-        Maker { input, end, at, matches, next: 0, part: 0, direct: 0 }
+    pub(crate) fn new(input: &'a [u8], [at, end]: [usize; 2], matches: &'a Matches) -> Maker<'a> {
+        Maker { input, end, at, matches, next: 1 }
     }
 
     /// Whether there is nothing left to make tokens of
@@ -172,149 +157,199 @@ impl<'a> Maker<'a> {
     /// Where the next match starts, or the end if there is none
     #[inline(never)]
     fn next_match(&self) -> usize {
-        match self.matches.start.get(self.next) {
-            Some(start) if self.next < self.matches.count => self.matches.base + *start as usize,
+        match self.matches.lists.get(self.next) {
+            Some(start) if self.next <= self.matches.count => self.matches.base + *start as usize,
             _ => self.end,
         }
     }
 
     /// Makes tokens until all are done or the list is full. They begin at the word `start` of the list, behind which there has
-    /// to be some room. Returns where they end, and whether that was all.
+    /// to be some room. Returns where they end, and how many of the literals in the list's parts aren't tokens.
+    /// [`is_done`](Self::is_done) tells whether that was all.
     #[inline(never)]
-    pub(crate) fn fill(&mut self, list: &mut List, start: usize) -> (usize, bool) {
-        (self.part, self.direct) = (start, 0);
-        let mut at = self.literals(list, start + HEAD, self.at, self.next_match() - self.at);
+    pub(crate) fn fill(&mut self, list: &mut List, start: usize) -> (usize, usize) {
+        let (list, batch) = list.split_last_chunk_mut().unwrap();
+        let mut words = Words { list, input: self.input, at: start + HEAD, part: start, direct: 0 };
+        words.literals(self.at, self.next_match() - self.at);
         let m = self.matches;
         let room = most_words(self.end - self.at);
-        let batch = &mut Batch { tokens: [0; _], literals: [0; _] };
-        while self.next < m.count && at + room <= CAPACITY + MOST_WORDS {
-            let [start, end, offset] = [m.start, m.end, m.offset].map(|list| batch_of(list, self.next));
-            let last = (m.count - self.next - 1).min(BATCH - 1);
+        while self.next <= m.count && words.at + room <= CAPACITY + MOST_WORDS {
+            let [start, end, offset] = [0, 1, 2].map(|list| batch_of(m, list, self.next));
+            let last = (m.count - self.next).min(BATCH - 1);
             self.next += last + 1;
             let literals = self.next_match() - (m.base + end[last] as usize);
-            let next = Next { start, end, offset, last, literals, bytes: self.input.get(m.base..).unwrap_or_default() };
-            at = next_matches(self, list, at, batch, &next);
-            debug_assert!(at + MOST_WORDS <= CAPACITY);
+            next_matches(&mut words, batch, &Next { start, end, offset, last, literals, base: m.base });
+            debug_assert!(words.at + MOST_WORDS <= CAPACITY);
         }
-        self.close(list, at, 0, 0);
+        words.close(0, 0);
         self.at = self.next_match();
-        (self.part, self.next == m.count)
+        (words.part, words.direct)
+    }
+}
+
+/// The list while it gets filled
+struct Words<'a> {
+    list: &'a mut List,
+    input: &'a [u8],
+    /// Where the next word goes
+    at: usize,
+    /// Where the current part starts
+    part: usize,
+    /// How many of the literals in the parts aren't tokens
+    direct: usize,
+}
+
+impl Words<'_> {
+    /// What the next words overwrite
+    #[inline(always)]
+    fn next<const N: usize>(&mut self) -> &mut [[u8; 4]; N] {
+        self.list.get_mut(self.at..).and_then(|rest| rest.first_chunk_mut()).unwrap()
+    }
+    #[inline(never)]
+    fn view(&mut self) -> &mut View {
+        self.next()
     }
 
     /// The tokens for any number of literals
     #[inline(never)]
-    fn literals(&mut self, list: &mut List, mut at: usize, mut from: usize, mut count: usize) -> usize {
+    fn literals(&mut self, mut from: usize, mut count: usize) {
         if count >= LONG_RUN {
             // The first ones fill up the last group of tokens. What is left behind the groups of literals belongs to the next part.
-            let fill = 2 * (at - self.part - HEAD) % TRIPLE;
+            let fill = 2 * (self.at - self.part - HEAD) % TRIPLE;
             let direct = (count - fill) / (GROUP * TRIPLE) * (GROUP * TRIPLE);
-            at = self.few_literals(list, at, from, fill);
-            at = self.close(list, at, from + fill, direct);
+            self.few_literals(from, fill);
+            self.close(from + fill, direct);
             (from, count) = (from + fill + direct, count - fill - direct);
         }
-        self.few_literals(list, at, from, count)
+        self.few_literals(from, count);
     }
     #[inline(never)]
-    fn few_literals(&self, list: &mut List, at: usize, from: usize, count: usize) -> usize {
-        for (to, &byte) in list[at..].iter_mut().zip(&self.input[from..from + count]) {
+    fn few_literals(&mut self, from: usize, count: usize) {
+        let (to, from) = (self.list.get_mut(self.at..).unwrap(), self.input.get(from..from + count).unwrap());
+        for (to, &byte) in to.iter_mut().zip(from) {
             no_unrolling();
             *to = ((byte as u32) << ENTRY).to_le_bytes();
         }
-        at + count
+        self.at += count;
     }
 
-    /// Ends the part, and returns where the tokens of the next one start.
+    /// Ends the part, and starts the next one.
     #[inline(never)]
-    fn close(&mut self, list: &mut List, at: usize, from: usize, literals: usize) -> usize {
+    fn close(&mut self, from: usize, literals: usize) {
         let high = (from as u64 >> 32 << 16) as usize;
-        let head = [at - self.part - HEAD | high, from, literals].map(|n| (n as u32).to_le_bytes());
-        view(list, self.part)[..HEAD].copy_from_slice(&head);
-        (self.part, self.direct) = (at, self.direct + literals);
-        at + HEAD
+        let head = [self.at - self.part - HEAD | high, from, literals].map(|n| (n as u32).to_le_bytes());
+        *self.list.get_mut(self.part..).and_then(|rest| rest.first_chunk_mut()).unwrap() = head;
+        (self.part, self.direct) = (self.at, self.direct + literals);
+        self.at += HEAD;
+    }
+
+    /// Puts the tokens of a match with more than 34 bytes into the list, two for up to 258 bytes, instead of the last one that is there.
+    // 64-bit ARM has enough registers for it within its caller, where it takes fewer bytes.
+    #[cfg_attr(not(target_arch = "aarch64"), inline(never))]
+    fn long_match(&mut self, mut left: u32) {
+        self.at -= 1;
+        // A row has as many entries as there are columns.
+        let token = u32::from_le_bytes(self.view()[0]);
+        let offset = token % ((COLUMNS as u32) << ENTRY) | (OFFSETS as u32) << ENTRY;
+        while left != 0 {
+            // What is left then has at least 3 bytes again.
+            let all = left as usize;
+            let len = if all > MAX_MATCH { MAX_MATCH.min(all - MIN_MATCH) } else { all };
+            left -= len as u32;
+            // As in `length_slot`, where length 258 counts as 259. Its extra bits are too high for the token.
+            let x = (len - MIN_MATCH) as u32 + (len == MAX_MATCH) as u32;
+            let extra = (x | 4).ilog2() - 2;
+            let slot = 4 * extra + (x >> extra);
+            let length = (LENGTHS as u32 + slot) << ENTRY | x << (ENTRY - extra) & 0xffff;
+            self.view()[..2].copy_from_slice(&[length, offset].map(u32::to_le_bytes));
+            self.at += 2;
+        }
     }
 }
 
 /// The next matches in one of the three lists
-#[inline(never)]
-fn batch_of(list: &[u32], from: usize) -> &[u32; BATCH + 1] {
+// 64-bit ARM has enough registers for it within its caller, where it takes fewer bytes.
+#[cfg_attr(not(target_arch = "aarch64"), inline(never))]
+fn batch_of(matches: &Matches, list: usize, from: usize) -> &[u32; BATCH + 1] {
+    let lists = &matches.lists;
     // This fails if there is no room behind the matches.
-    list.get(from..).and_then(|rest| rest.first_chunk()).unwrap()
+    lists.get(list * (lists.len() / 3) + from..).and_then(|rest| rest.first_chunk()).unwrap()
 }
 
-/// Makes the tokens of the next matches and of the literals after each of them, from the word `at` of the list on. Returns
-/// where they end.
+/// Makes the tokens of the next matches and of the literals after each of them.
 #[inline(always)]
-fn next_matches(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
+fn next_matches(words: &mut Words, batch: &mut Batch, next: &Next) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let Some(cpu) = crate::cpu::Avx2::get() {
-        return next_avx2(cpu, maker, list, at, batch, next);
+    if let Some(cpu) = crate::cpu::Avx2::of(crate::cpu::Features::so_far()) {
+        return next_avx2(cpu, words, batch, next);
     }
-    next_plain(maker, list, at, batch, next)
+    next_plain(words, batch, next)
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
-fn next_avx2(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
-    next_in::<8>(maker, list, at, batch, next, |bytes, to| spread_avx2(bytes, to))
+fn next_avx2(words: &mut Words, batch: &mut Batch, next: &Next) {
+    next_in::<8>(words, batch, next, |bytes, to| spread_avx2(bytes, to))
 }}
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline(never)]
-fn next_plain(maker: &mut Maker, list: &mut List, at: usize, batch: &mut Batch, next: &Next) -> usize {
-    next_in::<4>(maker, list, at, batch, next, spread)
+fn next_plain(words: &mut Words, batch: &mut Batch, next: &Next) {
+    next_in::<4>(words, batch, next, spread)
 }
 /// The same tokens. On x86-64, only old CPUs need this, so it's short.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(never)]
-fn next_plain(maker: &mut Maker, list: &mut List, mut at: usize, _: &mut Batch, next: &Next) -> usize {
-    let last = next.last % BATCH;
+fn next_plain(words: &mut Words, _: &mut Batch, next: &Next) {
+    let (last, input) = (next.last % BATCH, words.input);
     for i in 0..=last {
         no_unrolling();
         let (start, end) = (next.start[i], next.end[i]);
         let literals = if i == last { next.literals } else { next.start[i + 1].wrapping_sub(end) as usize };
-        list[at] = token(start, end, next.offset[i]).to_le_bytes();
-        at += 1;
-        let len = end.wrapping_sub(start);
-        if unlikely(len >= (MIN_MATCH + ROWS) as u32) {
-            at = long_match(list, at - 1, len);
+        let (len, from) = (end.wrapping_sub(start), next.base + end as usize);
+        // Nearly always, the token and up to 16 literals behind it are all there is.
+        let [match_, to @ ..]: &mut [_; 1 + AT_ONCE] = words.next();
+        *match_ = token(start, end, next.offset[i]).to_le_bytes();
+        if let Some(bytes) = input.get(from..).and_then(|rest| rest.first_chunk())
+            && likely(literals <= AT_ONCE && len < (MIN_MATCH + ROWS) as u32)
+        {
+            spread(bytes, to);
+            words.at += 1 + literals;
+            continue;
         }
-        let from = maker.matches.base + end as usize;
-        match maker.input.get(from..).and_then(|rest| rest.first_chunk()) {
-            Some(bytes) if likely(literals <= AT_ONCE) => {
-                spread(bytes, list[at..].first_chunk_mut().unwrap());
-                at += literals;
-            }
-            _ => at = maker.literals(list, at, from, literals),
+        words.at += 1;
+        if len >= (MIN_MATCH + ROWS) as u32 {
+            words.long_match(len);
         }
+        words.literals(from, literals);
     }
-    at
 }
 
 /// `spread` makes tokens of some literals.
 #[inline(always)]
 fn next_in<const N: usize>(
-    maker: &mut Maker,
-    list: &mut List,
-    mut at: usize,
+    words: &mut Words,
     batch: &mut Batch,
     next: &Next,
     spread: impl Fn(&[u8; AT_ONCE], &mut [[u8; 4]; AT_ONCE]),
-) -> usize {
+) {
     prepare::<N>(batch, next);
     // There may be no match after the last one, so both the number of its literals and whether it is too long still have to be
     // found out.
     let last = next.last % BATCH;
     let len = next.end[last].wrapping_sub(next.start[last]);
-    batch.literals[last] = next.literals as u32 | if len < (MIN_MATCH + ROWS) as u32 { 0 } else { LONG };
+    let literals = next.literals as u32 | if len < (MIN_MATCH + ROWS) as u32 { 0 } else { LONG };
+    batch[last] = literals.to_le_bytes();
+    let input = words.input.get(next.base..).unwrap_or_default();
     // `here` is how far the tokens go in the part of the list that is in view.
-    let (mut to, mut here) = (view(list, at), 0usize);
+    let (mut to, mut here) = (words.view(), 0usize);
     'matches: for i in 0..=last {
         no_unrolling();
-        let (mut count, mut p) = (batch.literals[i] as usize, next.end[i] as usize);
-        to[here % (BATCH * LONG_RUN)] = batch.tokens[i].to_le_bytes();
+        let (mut count, mut p) = (u32::from_le_bytes(batch[i]) as usize, next.end[i] as usize);
+        to[here % (BATCH * LONG_RUN)] = batch[BATCH + i];
         here += 1;
         // Up to 16 literals get copied without a look at their number, because CPUs often guess it wrong. The next match overwrites
         // those that are too many.
-        while let Some(bytes) = next.bytes.get(p..p + AT_ONCE) {
+        while let Some(bytes) = input.get(p..p + AT_ONCE) {
             no_unrolling();
             let to = to[here % (BATCH * LONG_RUN)..].first_chunk_mut().unwrap();
             spread(bytes.first_chunk().unwrap(), to);
@@ -328,35 +363,15 @@ fn next_in<const N: usize>(
             (here, p, count) = (here + AT_ONCE, p + AT_ONCE, count - AT_ONCE);
         }
         // The others can have any number of tokens, so the view moves on behind them.
-        at += here;
+        words.at += here;
         if count >= LONG as usize {
-            at = long_match(list, at - 1, p as u32 - next.start[i]);
+            words.long_match(p as u32 - next.start[i]);
             count -= LONG as usize;
         }
-        at = maker.literals(list, at, maker.matches.base + p, count);
-        (to, here) = (view(list, at), 0);
+        words.literals(next.base + p, count);
+        (to, here) = (words.view(), 0);
     }
-    at + here
-}
-
-/// Puts the tokens of a match with more than 34 bytes into the list, two for up to 258 bytes, instead of the one that is there.
-/// Returns where they end.
-#[inline(never)]
-fn long_match(list: &mut List, mut at: usize, mut left: u32) -> usize {
-    // A row has as many entries as there are columns.
-    let token = u32::from_le_bytes(view(list, at)[0]);
-    let offset = token % ((COLUMNS as u32) << ENTRY) | (OFFSETS as u32) << ENTRY;
-    while left != 0 {
-        // What is left then has at least 3 bytes again.
-        let all = left as usize;
-        let len = if all > MAX_MATCH { MAX_MATCH.min(all - MIN_MATCH) } else { all };
-        left -= len as u32;
-        let (slot, extra) = length_slot(len - MIN_MATCH);
-        let length = ((LENGTHS + slot) as u32) << ENTRY | ((len - MIN_MATCH) << (ENTRY - extra)) as u32 & 0xffff;
-        view(list, at)[..2].copy_from_slice(&[length, offset].map(u32::to_le_bytes));
-        at += 2;
-    }
-    at
+    words.at += here;
 }
 
 /// The number of a token's entry

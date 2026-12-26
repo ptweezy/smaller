@@ -1,5 +1,6 @@
 //! Copies matches on CPUs that can make 16 bytes with any period at once.
 use super::single::copy_plain;
+use crate::common::{chunk, chunk_mut};
 use crate::mem::{load128, load256, store128, store256};
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::{
@@ -53,9 +54,8 @@ features! {
         uint8x16x2_t(shuffle(v, low), shuffle(v, high))
     }
 
-    /// Writes what a match from less than 32 bytes back has behind its first 16 bytes, which are there already. Up to
-    /// [`MATCH_ROOM`](super::single::MATCH_ROOM) bytes can change. If there isn't so much room, or for other matches, this does the
-    /// same in another way. It can also be several matches of the same offset.
+    /// Copies a match, or several of the same offset. Up to [`MATCH_ROOM`](super::single::MATCH_ROOM) bytes can change. If there isn't so much
+    /// room, this does the same in another way.
     #[inline(never)]
     pub(super) fn near_match(out: &mut [u8], to: usize, offset: usize, len: usize) {
         if in_parts(out, to, offset, len).is_none() {
@@ -65,21 +65,29 @@ features! {
 
     #[inline]
     fn in_parts(out: &mut [u8], to: usize, offset: usize, len: usize) -> Option<()> {
+        let mut rest = out.get_mut(to.checked_sub(offset)?..to + len + 63)?;
+        let (offset, len) = (offset as u16 as usize, len as u16 as usize); // So the compiler knows that nothing overflows.
+        if offset >= 32 {
+            while rest.len() >= offset + 64 {
+                for i in [0, 32] {
+                    let bytes: [u8; 32] = *chunk(rest, i);
+                    *chunk_mut(rest, offset + i) = bytes;
+                }
+                rest = &mut rest[64..];
+            }
+            return Some(());
+        }
         // This doesn't read what it has just written, because the CPU would have to wait for that. Only the first `step` bytes of a
         // part are right. The next one overwrites the others.
-        let (part, step) = if offset <= 16 {
-            let step = offset + up_to_16(offset);
-            (repeat_more(out.get(to..)?.first_chunk()?, offset), if step == 16 { 32 } else { step })
-        } else if offset < 32 {
-            (load256(out.get(to.checked_sub(offset)?..)?.first_chunk::<32>()?), offset)
+        let (part, step) = if offset > 16 {
+            (load256(rest.first_chunk::<32>()?), offset)
         } else {
-            return None;
+            let step = offset + up_to_16(offset);
+            (repeat_more(rest.first_chunk()?, offset), if step == 16 { 32 } else { step })
         };
-        let len = len as u16 as usize; // So the compiler knows that nothing overflows.
-        let out = out.get_mut(to..)?.get_mut(..len + 31)?;
-        let mut i = 0;
+        let (rest, mut i) = (rest.get_mut(offset..offset + len + 31)?, 0);
         while i < len {
-            store256(out[i..].first_chunk_mut::<32>().unwrap(), part);
+            store256(chunk_mut::<32, u8>(rest, i), part);
             i += step;
         }
         Some(())
@@ -87,8 +95,13 @@ features! {
 }
 
 lanes_fn! {
-    /// See [`repeat`].
-    pub(super) fn repeat_lanes(bytes: [u8; 16], offset: usize) -> [u8; 16] { repeat(bytes, offset) }
+    /// If `offset` is less than 16, the first 16 bytes become the first `offset` of them again and again.
+    pub(super) fn repeat_first(bytes: [u8; 32], offset: usize) -> [u8; 32] {
+        let mut bytes = bytes;
+        let low = repeat(*bytes.first_chunk().unwrap(), offset);
+        *bytes.first_chunk_mut().unwrap() = low;
+        bytes
+    }
 }
 lanes_fn! {
     /// See [`near_match`].

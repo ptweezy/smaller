@@ -30,29 +30,45 @@ use std::vec;
 impl Engine {
     /// Gets all memory that there can be, and puts junk into what earlier streams may have changed.
     pub(super) fn spoil(&mut self, junk: &mut Junk) {
-        let Engine { small, large, lanes, static_tables: _ } = self;
-        let small = get(small).unwrap();
+        let EngineParts { tables, pairs, lanes } = &mut self.parts;
+        let small = Reused::get(tables).unwrap();
         spoil(small, junk);
         // These were made when they were needed for the first time.
         small.codes.constants = *zeroed().unwrap();
         small.codes.constants.make();
-        let large = get(large).unwrap();
+        let large = Reused::get(pairs).unwrap();
         spoil(large, junk);
         large.step_bits.spoil(junk);
-        spoil(get(lanes).unwrap(), junk);
+        spoil::<Lanes>(Reused::get(lanes).unwrap(), junk);
+    }
+}
+impl Buffers {
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let Buffers { few, many } = self;
+        spoil::<Few>(Reused::get(few).unwrap(), junk);
+        spoil::<Many>(Reused::get(many).unwrap(), junk);
     }
 }
 impl Decompressor {
-    fn spoil(&mut self, junk: &mut Junk) {
-        let Decompressor { engine, buffer } = self;
-        engine.spoil(junk);
-        let size = TAIL + SMALL_OUTPUT.max(size_of::<replay::Window>());
-        junk(grow(buffer.get_or_insert_default(), size).unwrap());
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        self.engine.spoil(junk);
+        self.buffers.spoil(junk);
     }
 }
 
-/// What a decompressor has done before doesn't change what it does next, whether the stream is right or wrong. SEEDS=100000 is for
-/// more of them than usual.
+/// The documentation of [`crate::free_unused_memory`], of the decompressors and the header for C say how much memory they get.
+#[test]
+fn memory() {
+    let small = size_of::<Few>() + size_of::<Small>();
+    // Nobody gets this where there are no lanes, as on 32-bit CPUs.
+    let lanes = if lanes::are_for(&[0; 1 << 16]) { size_of::<Lanes>() } else { 0 };
+    let all = small + size_of::<Many>() + size_of::<Large>() + lanes;
+    std::println!("{small} and {all} bytes");
+    assert!(small <= 22_000 && all <= if cfg!(target_arch = "aarch64") { 590_000 } else { 420_000 });
+}
+
+/// What a decompressor has done before doesn't change what it does next, whether the stream is right or wrong, and neither does what
+/// the one has left whose memory it gets. SEEDS=100000 is for more of them than usual.
 #[test]
 fn old_memory() {
     let seeds = std::env::var("SEEDS").map_or(if cfg!(miri) { 4 } else { 3000 }, |s| s.parse().unwrap());
@@ -90,9 +106,6 @@ fn old_memory_for(seeds: impl Iterator<Item = u64>) {
             _ => {}
         }
         let mut new = Decompressor::new();
-        if r.one_in(2) {
-            new.buffer = Some(Default::default()); // Then this isn't its first stream.
-        }
         let mut out = vec![0; room];
         let result = new.decompress(Format::Raw, &stream, &mut out);
         let mut again = vec![0; room];
@@ -100,6 +113,9 @@ fn old_memory_for(seeds: impl Iterator<Item = u64>) {
         let mut junk = junk(&mut random, &s.out);
         old.spoil(&mut junk);
         junk(&mut again);
+        if r.one_in(2) {
+            old = Decompressor::new(); // It gets the memory of the other one, or that of another thread.
+        }
         let what = format!("seed {seed}, {} bytes, room for {room}", stream.len());
         assert_eq!(old.decompress(Format::Raw, &stream, &mut again), result, "{what}");
         let written = result.map_or(0, |done| done.written);
@@ -107,7 +123,11 @@ fn old_memory_for(seeds: impl Iterator<Item = u64>) {
 
         // The same in pieces
         old_pieces.spoil(&mut junk);
-        old_pieces.reset(Format::Raw);
+        if r.one_in(2) {
+            old_pieces = StreamDecompressor::new(Format::Raw);
+        } else {
+            old_pieces.reset(Format::Raw);
+        }
         junk(&mut again);
         let (mut read, mut written, most) = (0, 0, 1 << r.below(17));
         let found = loop {

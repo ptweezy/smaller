@@ -6,7 +6,7 @@
 //! end earlier if there's a long match:
 //!
 //! 1. [`look_up`](Work::look_up) asks a hash table where the bytes at each position were last, compares 8 of them, and writes
-//!    down what the match costs.
+//!    down what the match costs. Some platforms have more of these [`TABLES`], and take the longest match of all.
 //! 2. [`find`](Work::find) goes backwards, and finds the cheapest way from each position to the end. It begins with a literal,
 //!    or with the position's own match, or with the same one without its last byte, or with the last match of those behind it, if
 //!    that fits the byte here, too. So matches get longer at their start, which is why one candidate for each position is enough.
@@ -17,9 +17,9 @@
 mod ways;
 
 use super::NoSpace;
-use super::batches::{self, Batch, Found, MATCHES, Space, Window, equal};
-use super::block::Stream;
-use super::fast_plain::cut;
+use super::batches::{self, Batch, Found, MATCHES, ROOM, Space, Window, equal};
+use super::block::{Stream, by_chance};
+use super::fast_plain::{Match, better, cut};
 use super::tables::*;
 use crate::common::*;
 #[cfg(test)]
@@ -36,8 +36,11 @@ const BATCH: usize = 1 << 14;
 const LIST: usize = 1 << 11;
 /// A match with so many bytes is taken, whatever it costs, and a part ends in front of it.
 const ENOUGH: usize = 64;
-/// The table has so many entries, as a power of 2.
+/// A table has so many entries, as a power of 2.
 const BITS: u32 = 15;
+/// How many tables there are at level 8. Levels 6 and 7 use two of them at most, and the lower ones only one. Each is for another
+/// number of bytes, so it finds other matches. On x86-64, only old CPUs need this finder, so it has to be small there.
+const TABLES: usize = if cfg!(target_arch = "x86_64") { 1 } else { 3 };
 /// Look-ups are for 5 bytes instead of 3 where a literal costs so many 16ths of a bit or less on average.
 const CHEAP: u32 = 104;
 
@@ -77,12 +80,14 @@ zeroable! {
         /// with the length -1, and lengths that no match has cost [`NEVER`].
         literal: [Price; 256],
         length: [Price; 258],
-        /// What the look-ups are for, see [`hash`]
-        factor: u64,
+        /// What the look-ups in each table are for, see [`hash`]
+        factors: [u64; TABLES],
+        /// How many of the tables are in use, if there is more than one
+        tables: usize,
         /// What offsets cost, for each 16 of them. They are negative numbers with 16 bits, so only the second half is in use.
         offset: [u8; 1 << 12],
         /// Where the same bytes were last, for each hash value: positions in the stream, modulo 64 KB
-        table: [u16; 1 << BITS],
+        table: [[u16; 1 << BITS]; TABLES],
     }
 }
 
@@ -99,25 +104,29 @@ impl MiddlePlain {
 
 impl MiddlePlain {
     #[inline(never)]
-    pub(crate) fn compress(&mut self, stream: &mut Stream) -> Result<(), NoSpace> {
+    pub(crate) fn compress(&mut self, level: u32, stream: &mut Stream) -> Result<(), NoSpace> {
         let MiddlePlain { work, part, space } = self;
         if stream.segment.from == 0 {
-            work.table.fill(0);
-            (work.factor, space.found.start[0]) = (0, 0);
+            if TABLES > 1 {
+                work.tables = level as usize / 2 - 1;
+            }
+            work.table[..work.tables.clamp(1, TABLES)].as_flattened_mut().fill(0);
+            (work.factors, space.found.lists[0]) = (*[0, MOST, MORE].first_chunk().unwrap(), 0);
             stream.forget();
         }
-        (stream.learns, stream.price) = (true, 500); // The time for a block matters less here.
-        batches::compress(false, stream, space, &mut |b, found, stream| {
+        // What is known already says little about what comes next. The time for a block matters less here.
+        (stream.learns, stream.price) = (!stream.segment.known, 500);
+        batches::compress(0, stream, space, &mut |b, found, stream| {
             // The first ones are smaller, because what the encoder has learned from them changes a lot.
             let (mut at, seen) = (b.from, b.base + b.from);
             let end = b.limit.min(at + seen.clamp(BATCH / 4, BATCH));
             // In texts, short matches are rarely worth it, and hide longer ones. Tables of numbers may have literals that are as
             // cheap, but many short matches with few different offsets. These have to be found once, or nobody would know. So where
             // the data begins or changes, the look-ups are for all matches.
-            let sure = (work.factor != 0) & !stream.changed;
-            let factor = if sure & work.set(stream) { MORE } else { FEW };
-            at = at.saturating_sub(replace(&mut found.start[0], 0) as usize);
-            if replace(&mut work.factor, factor) != factor {
+            let sure = stream.has_learned() & !stream.changed;
+            let factor = if sure & (work.set(stream) ^ by_chance(3)) { MORE } else { FEW };
+            at = at.saturating_sub(replace(&mut found.lists[0], 0) as usize);
+            if replace(&mut work.factors[0], factor) != factor {
                 // The table has to know by the new hashes what matches can refer to, and nothing that is farther away: how much of
                 // that the window has isn't always the same.
                 at = b.from.saturating_sub(WINDOW_SIZE);
@@ -128,7 +137,9 @@ impl MiddlePlain {
                 // behind the end of the input. If that got into the table, the next segment would find itself there.
                 for at in at..start.min(b.limit) {
                     no_unrolling();
-                    work.table[hash(text(b.window, at), 0, work.factor)] = (b.base + at) as u16;
+                    for t in 0..work.tables.clamp(1, TABLES) {
+                        work.table[t][hash(text(b.window, at), 0, work.factors[t])] = (b.base + at) as u16;
+                    }
                 }
                 if start >= end {
                     break;
@@ -192,10 +203,14 @@ impl Work {
             let position = (b.base + from + i) as u16;
             // Whether what was there is too old doesn't matter: it leads to some text in front of the position, and what is there
             // decides whether it's a match.
-            let entry = &mut self.table[hash(text, i, self.factor)];
-            let back = replace(entry, position).wrapping_sub(position) as usize | 0x8000;
+            let mut one = |t: usize| -> Match {
+                let entry = &mut self.table[t][hash(text, i, self.factors[t])];
+                let back = replace(entry, position).wrapping_sub(position) as usize | 0x8000;
+                (load64(text, i) ^ load64(b.window, (from + i + back) % PLACES), back)
+            };
+            let first = one(0);
+            let (differs, back) = (1..self.tables.clamp(1, TABLES)).fold(first, |best, t| better(best, one(t)));
             let place = (from + i + back) % PLACES;
-            let differs = load64(text, i) ^ load64(b.window, place);
             let len = match NonZero::new(differs) {
                 Some(differs) => differs.trailing_zeros() as usize / 8,
                 None => {
@@ -221,6 +236,7 @@ impl Work {
 /// What the bytes at a position are multiplied with for a hash. The ones that don't count are too high for the result.
 const FEW: u64 = 0x9e37_79b9_7f4a_7c15 << 40;
 const MORE: u64 = 0x9e37_79b9_7f4a_7c15 << 24;
+const MOST: u64 = 0x9e37_79b9_7f4a_7c15 << 8;
 
 /// The hash of the bytes at a place
 #[inline(always)]
@@ -268,6 +284,7 @@ impl Part {
 #[inline(never)]
 fn walk(part: &Part, found: &mut Found, mut at: usize) -> usize {
     let mut n = found.count;
+    let [starts, ends, offsets] = found.parts::<ROOM>();
     let way = |at: usize| part.ways[(at - part.from) % (2 * LIST)];
     let long = part.end > part.to;
     let to = part.to + if long { ENOUGH } else { 0 };
@@ -278,14 +295,14 @@ fn walk(part: &Part, found: &mut Found, mut at: usize) -> usize {
         let next = (n + 1) % MATCHES;
         // Places in front of the start of the stream look like those at the end of the window.
         let start = at.max(offset);
-        (found.start[next], found.end[next], found.offset[next]) = (start as u32, end as u32, offset as u32);
+        (starts[next], ends[next], offsets[next]) = (start as u32, end as u32, offset as u32);
         n += (end >= start + MIN_MATCH) as usize;
         at = end;
     }
     if long {
         // The last match only has the first bytes of the long one.
         at = part.end;
-        found.end[n % MATCHES] = at as u32;
+        ends[n % MATCHES] = at as u32;
     }
     found.count = n;
     at

@@ -8,8 +8,8 @@ and so on. Input and output lie right in front of memory that can't be accessed,
 that are checked afterwards. The output contains wrong bytes before, so what isn't written is noticed. zlib and a simple
 decoder (`util/reference.rs`) say what has to come out: exactly how many bytes are read and written, and which error it is.
 (If the output is too small, and the input is also wrong or too short behind that, either error is right.) Both have to
-agree. zlib comes from the system (`libz.so.1`), at run time. Windows has none, so there `ZLIB` has to name one, such as MSYS2's
-`zlib1.dll`. Without it, the simple decoder is the only judge.
+agree. zlib comes from the system, at run time: `libz.so.1` on Linux, and `/usr/lib/libz.1.dylib` on macOS. Windows has none, so
+there `ZLIB` has to name one, such as MSYS2's `zlib1.dll`. Without it, the simple decoder is the only judge.
 
 Every input that is compressed also goes through in random pieces, down to one byte and with empty ones, on both sides, with
 random flushes between them (`util/flushes.rs`). At a flush, a decoder that has seen nothing more has to return everything so
@@ -37,10 +37,12 @@ decompressor with other bytes first, and then compare what comes out with the ou
 | `all/itself.rs` | whether crashes, hangs and writes to the wrong places are noticed |
 | `all/cpu.rs` | whether the library finds all features of the CPU |
 | `all/limits.rs`, `all/disk.rs` | ignored: gigabytes in one piece, compared byte by byte; everything on a computer's disk |
+| `all/seeds.rs` | ignored: writes the inputs that the fuzzers start with, for `fuzz/run.sh` |
 | `all/files.rs`, `all/slow.rs` | ignored: real files, and a search for streams and data that take long, and for features of the CPU that gain nothing |
 | `capi.c`, `capi.sh`, `capi.bat` (Windows) | the C interface, used from C |
 | `header.c` | everything in the header, in C89 and C++98, for `ci/systems/compilers.sh` |
 | `portable.c` | random data and streams with a simple decoder in C, for systems without Rust, or without an operating system |
+| `big-endian.sh` | runs the tests as a program for a big-endian CPU with 32 bits, in an emulator |
 | `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
 | `util/harness.rs` | runs the cases in several processes |
 | `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600`. In `pieces`, the input also says where the stream is cut |
@@ -57,6 +59,7 @@ Environment variables:
 | `CASE=17` | only this case. A failure prints the command that repeats it, and leaves the stream in a file. |
 | `JOBS=4` | so many processes at a time; `0`: everything in one process, for a debugger |
 | `SMALL=1` | as little work as in Miri |
+| `SEEDS=30` | so many random cases in the unit tests in `src/`. For `all/seeds.rs`, it is the folder for the inputs that it writes. |
 | `CPU_FEATURES=0` | all tests, those in `src/`, too, as if the CPU had no other features than these. The numbers are in `src/cpu.rs`: 0 is the plain code, and on x86-64, 30 is AVX2 without AVX-512 and VNNI. What the compiler may use anyway stays, so this changes nothing on Apple's CPUs. |
 | `ZLIB=/path/libz.so` | another zlib; `none`: the simple decoder is the only judge |
 | `JUDGES="a.so b.so"` | more libraries that have to decode what the compressor makes, and whose streams are tried, too. They are built with `bench/library.h`. |
@@ -78,7 +81,7 @@ wrong guess that is noticed. The others are gaps in the tests.
 
 `ci/exhaustive/run.py` lists what runs then, for hours and on several machines: these tests with new random numbers, the
 fuzzers, sanitizers, Miri, mistakes on purpose, real files, and sizes over 4 GB. It runs each of these jobs on your own
-computer, too.
+computer, too. The nights leave out what `ci/nights.py` lists.
 
 ## Other computers
 
@@ -89,8 +92,8 @@ On Apple's CPUs, the compiler may use everything that an M1 has, so there is onl
 `RUSTFLAGS` instead, the compiler settings in `.cargo/config.toml` would be missing.
 
 `cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer with
-the same kind of match finders: those for AVX2, for NEON, or for all other CPUs. The levels from 4 on make the same output with
-AVX2 and NEON.
+the same kind of match finders: those for AVX2, for x86-64 without AVX2, for NEON, or for all other CPUs. The levels from 4 on make
+the same output with AVX2 and NEON.
 
 `tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. With 4 cores, it takes about
 21 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 12 for each of the others. Every match
