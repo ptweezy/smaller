@@ -75,7 +75,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.workflow == 'Nightly' && 2 || 20 }} # everything.yml says why.
+      max-parallel: ${{ github.workflow == 'Nightly' && 1 || 20 }} # everything.yml says why.
       matrix:
         include: >-
           ${{ fromJSON(needs.plan.outputs.compare ||
@@ -143,14 +143,14 @@ jobs:
   # Beside other libraries, before a release and every night
   others:
     name: ${{ matrix.name }}
-    needs: [plan, compare] # so that no more than two of all these jobs run at once in a night
+    needs: [plan, compare] # so that the limit for a night counts for both together
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.others != '[]' }}
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 60
     cache-mode: read # Whatever is in the newest version of another library, it can't leave anything for later runs.
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.workflow == 'Nightly' && 2 || 20 }} # everything.yml says why.
+      max-parallel: ${{ github.workflow == 'Nightly' && 1 || 20 }} # everything.yml says why.
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.others) }}
     steps:

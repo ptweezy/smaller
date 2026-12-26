@@ -6,8 +6,8 @@ run-name: ${{ github.event_name == 'schedule' && 'Night' || 'Nightly, by hand' }
 
 on:
   schedule:
-    # It needs 14 of the 20 machines that an account gets at once, for about three hours. At this time, it is night in America and
-    # still morning in Europe. Not at a full hour, because many others start then.
+    # It takes at most 8 of the 20 machines that an account gets at once, for about three hours. At this time, it is night in
+    # America and still morning in Europe. Not at a full hour, because many others start then.
     - cron: '23 9 * * *'
   workflow_dispatch:
     inputs:
@@ -51,6 +51,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SEED: ${{ inputs.seed }}
+      # Jobs that the nights leave out for now, and why
+      - if: steps.night.outputs.run == 'true'
+        run: python3 ci/nights.py | tee -a "$GITHUB_STEP_SUMMARY"
 
   everything:
     name: Everything

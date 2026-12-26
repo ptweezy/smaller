@@ -145,6 +145,7 @@ class Plan(Folder):
         super().setUp()
         (self.at / "ci/performance").mkdir(parents=True)
         shutil.copy(HERE / "plan.py", self.at / "ci/performance")
+        shutil.copy(HERE.parent / "nights.py", self.at / "ci")
         self.git("init", "-q", "-b", "main")
         self.commits = [self.commit("first")]
         (self.at / plan.SINCE).write_text(f"# why\n{self.commits[0]}\n")
@@ -162,7 +163,8 @@ class Plan(Folder):
 
     def run_plan(self, *args, at=".", **env):
         """What plan.py prints, or what it says if it fails"""
-        clean = {k: v for k, v in os.environ.items() if k not in ("ONLY", "OLD", "OTHERS", "EVENT", "BEFORE", "GITHUB_REF_TYPE")}
+        settings = "ONLY", "OLD", "OTHERS", "EVENT", "BEFORE", "GITHUB_REF_TYPE", "GITHUB_WORKFLOW"
+        clean = {k: v for k, v in os.environ.items() if k not in settings}
         done = subprocess.run([sys.executable, "ci/performance/plan.py", *args], cwd=self.at / at, env={**clean, **env}, capture_output=True, text=True)
         return done.stderr if done.returncode else done.stdout.strip()
 

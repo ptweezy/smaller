@@ -14,6 +14,9 @@ import collections, concurrent.futures, json, os, platform, re, shutil, subproce
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "ci"))
+from nights import left_out  # noqa: E402
+
 NOT_THERE = 75  # the exit code of a script if something can't be downloaded, so that nothing was tested
 # Images of Linux distributions: old and new versions, and those where everything is always new. (Two more old ones are among the
 # emulators, because of their kernels.)
@@ -86,7 +89,7 @@ def chosen():
     for name, (_, _, _, scripts) in JOBS.items():
         for script, things in scripts.items():
             for thing in things.split():
-                if any(map(only.search, [name, thing, *platforms.get(thing, [])])):
+                if any(map(only.search, [name, thing, *platforms.get(thing, [])])) and not left_out(name, thing):
                     jobs.setdefault(name, []).append((script, thing))
     return jobs
 

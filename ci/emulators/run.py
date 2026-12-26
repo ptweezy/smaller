@@ -17,6 +17,9 @@ import argparse, collections, concurrent.futures, glob, hashlib, json, os, re, s
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "ci"))
+from nights import left_out  # noqa: E402
+
 BARE = os.path.join(HERE, "bare")
 WORK = os.path.join(ROOT, "target", "emulators")
 TOOLS = os.path.join(WORK, "tools")
@@ -542,7 +545,8 @@ def main():
     if args.summary:
         return summary(args.regex)
     table, tools = read_table()
-    wanted = [p for p in table if args.job in (None, p.job.name) and any(re.search(args.regex, s) for s in (p.id, p.name, p.job.name))]
+    wanted = [p for p in table if args.job in (None, p.job.name) and any(re.search(args.regex, s) for s in (p.id, p.name, p.job.name))
+              and not left_out(p.job.name, p.name, p.id)]
     if args.plan:
         print("jobs=" + json.dumps([{"name": j.name, "machine": j.machine} for j in dict.fromkeys(p.job for p in wanted)]))
         return

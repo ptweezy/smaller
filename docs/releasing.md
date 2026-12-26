@@ -22,8 +22,8 @@ These settings make a release safer. Only an owner of the repository can change 
 ## Making a release
 
 1. **Is everything fine?** Look at the last run of [Nightly](https://github.com/ptweezy/zmash/actions/workflows/nightly.yml). It has to
-   be green, for the commit that you want to release. If it is older, or you want to be sure, start a rehearsal, which takes as
-   long as a release:
+   be green, for the commit that you want to release. If it is older, `ci/nights.py` leaves something out, or you want to be sure,
+   start a rehearsal, which takes as long as a release:
 
        gh workflow run release.yml --ref main
 
@@ -113,9 +113,9 @@ version can't be used again.
 
 `nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It starts at 9:23 UTC if the main branch has
 changed since the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's
-machines change. `ci/release/night.py` decides, and its summary says why. These are about 95 jobs with more than 30 hours of work.
-A night takes about three hours, and at most 14 of the 20 machines that an account gets at once for all of its repositories. The
-other six are there for what is pushed meanwhile.
+machines change. `ci/release/night.py` decides, and its summary says why. `ci/nights.py` lists what the nights leave out for now, and
+why. The rest are about 65 jobs with 15 hours of work. A night takes about three hours, and at most 8 of the 20 machines that an
+account gets at once for all of its repositories. The others are there for what is pushed meanwhile.
 
 If it fails, GitHub sends a mail, but only to one person: the one who has last changed the line with `cron` in `nightly.yml`, or has
 switched the workflow on again. This person has to have mails for workflows switched on (see above). Everybody else sees a red cross

@@ -16,6 +16,9 @@ ONLY  for --plan: a regular expression. Only jobs with a matching name are chose
 import collections, json, os, pathlib, platform, random, re, shutil, signal, subprocess, sys, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "ci"))
+from nights import left_out  # noqa: E402
+
 OUT = ROOT / "target" / "exhaustive"  # what is worth keeping: a folder for each job. The steps know theirs as KEEP.
 JOBS = {}
 BASH = shutil.which("bash")  # with its folder, because Windows has another one that it would find first
@@ -282,6 +285,8 @@ def run_job(name, seed, work):
               "seed": seed, "work": work, "steps": []}
     print(f"{name} on {result['machine']}, SEED={seed} WORK={work:g}")
     for step in JOBS[name]["steps"]:
+        if left_out(f"{name}: {step['title']}"):
+            continue
         print(f"::group::{step['title']}" if os.environ.get("CI") else f"\n== {step['title']}", flush=True)
         result["steps"].append(run_step(step, first, work, folder))
         print("::endgroup::" if os.environ.get("CI") else "", flush=True)
@@ -299,7 +304,7 @@ def run_job(name, seed, work):
 
 def plan(seed):
     work, only = float(os.environ.get("WORK") or 1), os.environ.get("ONLY") or ""
-    chosen = {name: j for name, j in JOBS.items() if re.search(only, name)}
+    chosen = {name: j for name, j in JOBS.items() if re.search(only, name) and not left_out(name)}
     jobs = []
     for name, j in chosen.items():
         minutes = sum(s["minutes"] * (1 if s["how"] == "once" else work) for s in j["steps"])

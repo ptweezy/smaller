@@ -74,6 +74,7 @@ can still be tested in a program for another one. Then the place of the test sta
 | `release/notes.py` | writes the text of a release and `PLATFORMS.md` |
 | `release/publish.sh` | makes the draft |
 | `release/night.py` | decides whether there is something to do in this night |
+| `nights.py` | what the nights leave out for now, and why |
 | `release/repeat.py` | says whether a run only failed because there was no machine for it |
 | `release/test.py` | tests all of these with a made-up release and a made-up GitHub, on your own computer, in half a minute |
 | `lint.sh` | looks for mistakes in all workflows and shell scripts |

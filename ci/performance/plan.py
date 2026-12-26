@@ -13,6 +13,9 @@ The settings are environment variables:
 import json, os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "ci"))
+from nights import left_out  # noqa: E402
+
 SINCE = "ci/performance/since"
 
 JOBS = {
@@ -75,7 +78,8 @@ def main():
     only = re.compile(os.environ.get("ONLY", ""))
     for kind, jobs in JOBS.items():
         wanted = kind != "others" or os.environ.get("OTHERS") == "true"
-        print(kind, json.dumps([{"name": name, "machine": machine} for name, machine in jobs.items() if wanted and only.search(name)]), sep="=")
+        names = [name for name in jobs if wanted and only.search(name) and not left_out(name)]
+        print(kind, json.dumps([{"name": name, "machine": jobs[name]} for name in names]), sep="=")
 
 
 if __name__ == "__main__":
