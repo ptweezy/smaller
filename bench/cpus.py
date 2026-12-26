@@ -214,6 +214,16 @@ def all_levels(data, only=None):
     return table(["MB/s", "Ratio"] + [CPUS[c][0] for c in data], rows)
 
 
+def small(data):
+    """Ratio and MB/s of a few levels for small inputs, on one CPU of each kind"""
+    cpus, sizes, rows = [c for c in ("zen5", "alderlake", "m4") if c in data], (64, 256, 1024, 4096), []
+    for lib, level in [(US, 1), (US, 3), (US, 8), ("libslz", 1), ("libdeflate+PRs", 1), ("libdeflate+PRs", 6), ("libdeflate+PRs", 12)]:
+        numbers = [[data[c]["c", size].get((lib, level)) for c in cpus] for size in sizes]
+        cells = [f"{x[0][1]:.2f}: " + ", ".join(f"{speed:,.0f}" for speed, _ in x) if all(x) else "-" for x in numbers]
+        rows.append([f"**{called(lib)}, level {level}**" if lib == US else f"{called(lib)}, level {level}"] + cells)
+    return table(["Ratio: MB/s on " + ", ".join(CPUS[c][0] for c in cpus)] + [SIZES[s] for s in sizes], rows, 5)
+
+
 def decoding(data, size):
     libs = {lib for d in data.values() for lib, _ in d["d", size]}
     mean = lambda lib: -sum(math.log(d["d", size][k][0]) for d in data.values() for k in d["d", size] if k[0] == lib)
@@ -324,9 +334,9 @@ def level_lines(data, theme, which):
             for r, s, l in points:
                 if lib != US:
                     g.append(f'<circle cx="{px(r):.1f}" cy="{py(s):.1f}" r="4" fill="{theme["second"] if (r, s) in on else theme["other"]}" stroke="{theme["back"]}" stroke-width="1.5"><title>{escape(called(lib, l))}: {r:.3f}, {s:,.0f} MB/s</title></circle>')
-        for key, words, dx, dy in ((("libdeflate+PRs", 1), "libdeflate + PRs, level 1", -4, 20), (("libdeflate+PRs", 12), "level 12", -10, 5)):
+        for key, lines, dx, dy in ((("libdeflate+PRs", 1), ("libdeflate + PRs,", "level 1"), -4, 20), (("libdeflate+PRs", 12), ("level 12",), -10, 5)):
             if key in them:
-                g.append(text(px(them[key][1]) + dx, py(them[key][0]) + dy, words, "end", "soft"))
+                g += [text(px(them[key][1]) + dx, py(them[key][0]) + dy + 14 * n, words, "end", "soft") for n, words in enumerate(lines)]
         own = sorted(by[US])
         g.append(f'<polyline fill="none" stroke="{theme["us"]}" stroke-width="3" points="{" ".join(f"{px(r):.1f},{py(s):.1f}" for r, s, _ in own)}"/>')
         for r, s, l in own:
@@ -365,10 +375,10 @@ def main():
         (ROOT / f"docs/cpus{kind}.svg").write_text(grid(data, theme))
         (ROOT / f"docs/levels{kind}.svg").write_text(level_lines(data, theme, [c for c in ("zen5", "alderlake", "m4", "n2") if c in data]))
     some = {("libslz", 1), ("isa-l", 0), ("isa-l", 1), ("isa-l", 3), ("zlib-ng", 1), ("zlib", 6), ("libdeflate+PRs", 1)} | {("libdeflate+PRs", l) for l in (2, 5, 6, 7, 9, 10, 12)}
-    grid_words, lines_words = "How many times as fast zmash is as the best other library, for each task and CPU", "Speed and ratio of every level on four CPUs"
+    grid_words, lines_words = "How many times as fast zmash is as the best other library, for each task and CPU", "Speed and ratio of every level, with a chart for each CPU"
     parts = {
         "cpus": picture("cpus", grid_words), "levels": picture("levels", lines_words), "level table": all_levels(data, some),
-        "decoding table": decoding(data, 0), "machines": machines(data),
+        "decoding table": decoding(data, 0), "machines": machines(data), "small table": small(data),
     }  # fmt: skip
     fill(ROOT / "docs/design.md", parts)
     parts = {

@@ -10,7 +10,7 @@ How many times as fast zmash is as the best other library, on each CPU. "Best ot
 <picture><source media="(prefers-color-scheme: dark)" srcset="cpus-dark.svg"><img alt="How many times as fast zmash is as the best other library, for each task and CPU" src="cpus.svg"></picture>
 <!-- end -->
 
-[The results](../RESULTS.md) have the same numbers as a table, and a list of [what to improve next](../RESULTS.md#what-to-improve-next). The other libraries include two open pull requests for libdeflate, which no release contains: [#488](https://github.com/ebiggers/libdeflate/pull/488) for decoding, and [#501](https://github.com/ebiggers/libdeflate/pull/501) for level 1.
+[The results](../RESULTS.md) have the same numbers as a table, and a list of [what to improve next](../RESULTS.md#what-to-improve-next). "libdeflate + PRs" is libdeflate with all open pull requests that make it faster, which no release has: [#478](https://github.com/ebiggers/libdeflate/pull/478), [#486](https://github.com/ebiggers/libdeflate/pull/486), [#488](https://github.com/ebiggers/libdeflate/pull/488), [#501](https://github.com/ebiggers/libdeflate/pull/501) and [#504](https://github.com/ebiggers/libdeflate/pull/504).
 
 | Goals | How many times as fast as the best other library |
 |---|---|
@@ -28,49 +28,49 @@ How many times as fast zmash is as the best other library, on each CPU. "Best ot
 Higher is faster, and further to the right is smaller output. The scale for the speed is logarithmic.
 
 <!-- cpus.py levels -->
-<picture><source media="(prefers-color-scheme: dark)" srcset="levels-dark.svg"><img alt="Speed and ratio of every level on four CPUs" src="levels.svg"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="levels-dark.svg"><img alt="Speed and ratio of every level, with a chart for each CPU" src="levels.svg"></picture>
 <!-- end -->
 
 <!-- cpus.py level table -->
 | MB/s | Ratio | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
 |---|---:|---:|---:|---:|---:|
-| libslz, level 1 | 1.892 | 851 | 707 | 910 | 661 |
-| ISA-L, level 0 | 2.153 | 866 | 642 | 532 | 375 |
-| zlib-ng, level 1 | 2.429 | 393 | 291 | 390 | 294 |
-| ISA-L, level 1 | 2.450 | 854 | 661 | 383 | 288 |
-| libdeflate + #501, level 1 | 2.490 | 885 | 688 | 833 | 609 |
-| **zmash, level 1** | 2.509 | **1,120** | **827** | **1,178** | **826** |
-| ISA-L, level 3 | 2.537 | 522 | 323 | 236 | 167 |
-| **zmash, level 2** | 2.625 | **983** | **723** | **1,002** | **707** |
-| libdeflate + #501, level 2 | 2.677 | 250 | 187 | 254 | 195 |
-| **zmash, level 3** | 2.690 | **781** | **572** | **814** | **570** |
-| zlib, level 6 | 2.780 | 43 | 33 | 48 | 34 |
-| libdeflate + #501, level 5 | 2.782 | 186 | 137 | 192 | 144 |
-| libdeflate + #501, level 6 | 2.813 | 163 | 120 | 166 | 126 |
-| libdeflate + #501, level 7 | 2.827 | 133 | 101 | 133 | 101 |
-| **zmash, level 4** | 2.831 | **450** | **307** | **409** | **292** |
-| **zmash, level 5** | 2.843 | **358** | **252** | **330** | **240** |
-| libdeflate + #501, level 9 | 2.844 | 83 | 60 | 76 | 57 |
-| **zmash, level 6** | 2.862 | **352** | **240** | **305** | **223** |
-| **zmash, level 7** | 2.870 | **291** | **200** | **245** | **178** |
-| **zmash, level 8** | 2.883 | **225** | **149** | **185** | **135** |
-| libdeflate + #501, level 10 | 2.928 | 25 | 17 | 25 | 19 |
-| libdeflate + #501, level 12 | 2.934 | 17 | 12 | 16 | 12 |
+| libslz, level 1 | 1.892 | 894 | 707 | 900 | 663 |
+| ISA-L, level 0 | 2.153 | 884 | 643 | 526 | 375 |
+| zlib-ng, level 1 | 2.429 | 401 | 290 | 386 | 294 |
+| ISA-L, level 1 | 2.450 | 879 | 665 | 378 | 288 |
+| libdeflate + PRs, level 1 | 2.490 | 906 | 688 | 825 | 610 |
+| **zmash, level 1** | 2.509 | **1,173** | **829** | **1,165** | **825** |
+| ISA-L, level 3 | 2.537 | 535 | 323 | 235 | 167 |
+| **zmash, level 2** | 2.625 | **1,028** | **729** | **994** | **707** |
+| libdeflate + PRs, level 2 | 2.677 | 257 | 186 | 251 | 195 |
+| **zmash, level 3** | 2.690 | **825** | **572** | **803** | **569** |
+| zlib, level 6 | 2.780 | 44 | 33 | 46 | 34 |
+| libdeflate + PRs, level 5 | 2.782 | 195 | 137 | 188 | 143 |
+| libdeflate + PRs, level 6 | 2.813 | 172 | 120 | 164 | 126 |
+| libdeflate + PRs, level 7 | 2.827 | 140 | 101 | 130 | 101 |
+| **zmash, level 4** | 2.831 | **465** | **309** | **402** | **292** |
+| **zmash, level 5** | 2.843 | **371** | **254** | **328** | **240** |
+| libdeflate + PRs, level 9 | 2.844 | 86 | 60 | 75 | 57 |
+| **zmash, level 6** | 2.862 | **364** | **242** | **302** | **222** |
+| **zmash, level 7** | 2.870 | **301** | **200** | **242** | **178** |
+| **zmash, level 8** | 2.883 | **233** | **148** | **183** | **135** |
+| libdeflate + PRs, level 10 | 2.928 | 31 | 20 | 32 | 23 |
+| libdeflate + PRs, level 12 | 2.934 | 19 | 12 | 19 | 13 |
 <!-- end -->
 
-The ratios are those on the first CPU that has the level. On ARM, those of ISA-L and of levels 1 to 3 of zmash differ by up to 1.5%, because they have other code there. Smaller output than all of these, at less than 1 MB/s: Zopfli with 15 iterations has a ratio of 2.940, and ECT -9 one of 2.943.
+The ratios are those on the first CPU that has the level. On ARM, those of ISA-L and of levels 1 to 3 of zmash differ by up to 1.5%, because they have other code there. Smaller output than all of these, at less than 1 MB/s: Zopfli with 15 iterations has a ratio of 2.940, ECT -9 one of 2.943, and ECT with its strongest settings (-30250) one of 2.946, at 0.03 MB/s.
 
 ### Decoding zlib -6 streams of the same files
 
 <!-- cpus.py decoding table -->
 | MB/s | Ryzen 7 9800X3D | Core i5-12400T | Apple M4 | Apple M1 |
 |---|---:|---:|---:|---:|
-| **zmash** | **2,409** | **1,987** | **3,205** | **2,142** |
-| libdeflate + #488 | 1,508 | 1,128 | 2,135 | 1,467 |
-| libdeflate | 1,357 | 1,143 | 1,487 | 1,141 |
-| zlib-ng | 1,161 | 959 | 1,311 | 966 |
-| ISA-L | 1,261 | 986 | 431 | 320 |
-| zlib | 561 | 448 | 582 | 434 |
+| **zmash** | **2,693** | **1,852** | **3,206** | **2,160** |
+| libdeflate + PRs | 1,665 | 1,131 | 2,144 | 1,468 |
+| libdeflate | 1,410 | 1,142 | 1,480 | 1,140 |
+| zlib-ng | 1,227 | 957 | 1,298 | 965 |
+| ISA-L | 1,318 | 985 | 426 | 320 |
+| zlib | 597 | 449 | 577 | 434 |
 <!-- end -->
 
 ## How the numbers are made
@@ -100,7 +100,7 @@ Profiles are from Alder Lake, where hardware counters are available, on four of 
 |---|---|---|---|
 | libdeflate decoding | 89% main loop, 2% building tables | 2.3 | 65 |
 | ISA-L decoding | 80% main loop and copies, 4% headers | 2.7 | 73 |
-| #501 level 1 | 87% finding matches, 11% writing | 2.5 | 93 |
+| libdeflate + PRs, level 1 | 87% finding matches, 11% writing | 2.5 | 93 |
 | ISA-L level 1 | at least 64% finding matches, 16% writing | 2.7 | 104 |
 | libdeflate -6 | 89% searching | 2.9 | 66 |
 | libdeflate -9 | 95% searching | 3.3 | 103 |
@@ -125,7 +125,7 @@ CRC-32 has a different limit: the carry-less multiplier. Every fast library reac
 
 Lanes start at guessed bit positions in one block. A DEFLATE decoder that starts in the wrong place falls into step with the right one after 8 to 15 symbols on average (99% within 66, or 117 on `samba`). Each lane only finds symbols and records them. The lanes are then joined where they meet, and the records are replayed to write the output.
 
-#488 also works with lanes, in short rounds, with 5 of them on x86 and 6 on the M4. zmash gives every lane one long stretch of the block, so that less work is done twice where lanes meet, and more lanes pay off. There are ten, on 64-bit ARM and on x86-64 CPUs with AVX2.
+libdeflate + PRs also works with lanes on some CPUs, in short rounds, with 5 of them on x86 and 6 on the M4. zmash gives every lane one long stretch of the block, so that less work is done twice where lanes meet, and more lanes pay off. There are ten, on 64-bit ARM and on x86-64 CPUs with AVX2.
 
 **Block ends.** The code for the end comes up once in a block, so if it has n bits, there are about 2ⁿ symbols. That, and how many the last two blocks had, tells the lanes how far to go. The first one that comes to the end stops those behind it.
 
@@ -141,15 +141,17 @@ Lanes start at guessed bit positions in one block. A DEFLATE decoder that starts
 
 Inputs of up to 1 to 4 KB, depending on the level, have a match finder of their own, on all CPUs and without AVX-512. There, everything that has to be done once per input costs as much as the data itself, and branches are hardly ever predicted. So nothing is cleared that isn't used, and the finder works in stages, with a dynamic program over all matches. Blocks with only a few literals and matches are written with static codes right from the list of matches, without counting symbols first.
 
-| Ratio: MB/s on Alder Lake, M4 | 64 bytes | 256 bytes | 1 KB | 4 KB |
+<!-- cpus.py small table -->
+| Ratio: MB/s on Ryzen 7 9800X3D, Core i5-12400T, Apple M4 | 64 bytes | 256 bytes | 1 KB | 4 KB |
 |---|---|---|---|---|
-| **Level 1** | 1.17: 225, 306 | 1.50: 169, 272 | 1.92: 184, 287 | 2.05: 494, 759 |
-| **Level 3** | 1.17: 221, 309 | 1.55: 115, 192 | 1.94: 176, 278 | 2.17: 401, 628 |
-| **Level 8** | 1.17: 223, 306 | 1.55: 113, 193 | 1.94: 177, 279 | 2.24: 131, 170 |
-| libslz | 1.12: 65, 88 | 1.32: 220, 282 | 1.45: 523, 641 | 1.55: 772, 929 |
-| #501, level 1 | 1.17: 122, 154 | 1.50: 165, 204 | 1.84: 322, 383 | 2.09: 515, 597 |
-| libdeflate, level 6 | 1.17: 16, 15 | 1.52: 47, 46 | 1.90: 96, 113 | 2.22: 128, 174 |
-| libdeflate, level 12 | 1.17: 6, 6 | 1.53: 15, 18 | 1.92: 21, 29 | 2.26: 17, 25 |
+| **zmash, level 1** | 1.18: 287, 225, 313 | 1.50: 244, 169, 301 | 1.92: 280, 185, 328 | 2.03: 671, 454, 721 |
+| **zmash, level 3** | 1.18: 298, 225, 319 | 1.54: 173, 114, 211 | 1.94: 271, 177, 315 | 2.15: 565, 381, 604 |
+| **zmash, level 8** | 1.18: 297, 222, 316 | 1.54: 173, 115, 212 | 1.94: 268, 178, 319 | 2.22: 194, 131, 172 |
+| libslz, level 1 | 1.12: 166, 64, 73 | 1.31: 440, 213, 243 | 1.46: 760, 488, 551 | 1.52: 970, 736, 872 |
+| libdeflate + PRs, level 1 | 1.18: 167, 119, 152 | 1.50: 211, 159, 205 | 1.84: 403, 302, 384 | 2.07: 643, 488, 584 |
+| libdeflate + PRs, level 6 | 1.17: 38, 16, 15 | 1.52: 96, 47, 48 | 1.90: 162, 94, 115 | 2.20: 190, 127, 193 |
+| libdeflate + PRs, level 12 | 1.18: 12, 6, 7 | 1.53: 26, 15, 18 | 1.92: 34, 21, 31 | 2.24: 27, 18, 29 |
+<!-- end -->
 
 ### 3. Fast levels: a pipeline of SIMD passes
 
@@ -197,9 +199,9 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 |---|---|---|---|
 | A bitmap | 2261, 2933 | 2266, 4245 | zlib -9: 2171, 307 |
 | A disk image | 9323, 1933 | 9323, 2428 | zlib -9: 8923, 228 |
-| Runs of bytes | 4768, 2469 | 4757, 3341 | #501 -5: 4695, 431 |
-| A table in HTML | 24682, 952 | 27317, 1216 | #501 -8: 22551, 476 |
-| A screenshot | 17802, 1064 | 18100, 1365 | #501 -8: 16088, 284 |
+| Runs of bytes | 4768, 2469 | 4757, 3341 | libdeflate + PRs -5: 4695, 431 |
+| A table in HTML | 24682, 952 | 27317, 1216 | libdeflate + PRs -8: 22551, 476 |
+| A screenshot | 17802, 1064 | 18100, 1365 | libdeflate + PRs -8: 16088, 284 |
 | The same, prepared for PNG | 21072, 1093 | 21086, 1368 | zlib-ng -5: 20820, 1642 |
 | `xml` | 40949, 650 | 42541, 778 | zlib-ng -7: 39656, 404 |
 
@@ -218,7 +220,7 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 - **Smaller output than any other library.** Two more levels are to come. One goes beyond a ratio of 2.93, where libdeflate's levels 10 to 12 are, at twice their speed. It has more rounds of look-ups with longer matches, and several passes, in which the prices of the first one are used by the next. Matches of 11 different lengths up to 32 bytes are expected to give a ratio of 2.912 after one pass, and 25 lengths up to 258 bytes 2.937 after six. The other one only has to be small: smaller than Zopfli (2.940) and ECT (2.943), with binary trees that find the nearest match of every length.
 - **Decompression in pieces**, with one decoder for everything: it stops in front of what it can't complete, and goes on from there later. Among other libraries, ISA-L is the fastest at this on x86 (1239 MB/s on Zen 5 in pieces of 4 KB), and zlib-ng on the M4 (866 MB/s).
 - **Less code**, so that the library stays below its limit with everything in it (see [The library](#the-library)).
-- **Tiny inputs without leaving the registers.** Up to 64 bytes fit in one to four of them, depending on the CPU. A way that compares the block with all its shifted copies at once needs no hash table at all, and then writes static codes. It is expected to be 2.7 times as fast as #501 on Alder Lake, 3.0 times on the M4, and 5 times with AVX-512.
+- **Tiny inputs without leaving the registers.** Up to 64 bytes fit in one to four of them, depending on the CPU. A way that compares the block with all its shifted copies at once needs no hash table at all, and then writes static codes. It is expected to be 2.7 times as fast as libdeflate + PRs on Alder Lake, 3.0 times on the M4, and 5 times with AVX-512.
 - **CRC-32: add instead of multiply.** The 64th power of the multiple with five terms is a multiple, too, and there all distances are whole blocks of 64 bytes. Folding with it needs no shifts at all, only loads and XORs. Beside the usual multiplications, it uses both parts of the CPU at once. For inputs of 128 KB and more, 126 GB/s are expected on Zen 5, 1.5 times what the multiplier alone can do.
 - **AVX-512** for the encoder and the decoder, where a whole level or the whole decoder gets clearly faster for the code that it takes.
 - **A zlib-compatible interface**, in a library of its own.
@@ -230,7 +232,18 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 - **Language**: Rust, without dependencies and without its standard library. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. A thin layer (`capi/`) makes a C library out of it.
 - **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part has a good version in plain code for all of them, including 32-bit and big-endian ones, and versions for the instructions that most CPUs have (AVX2, NEON). The best one is chosen at run time.
-- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. Ubuntu 26.04 has two sets of packages for x86-64. In the one for newer CPUs, libdeflate has 73 KB of code and read-only data and zlib 96 KB, and in the usual one 79 KB and 94 KB. On 64-bit ARM, it's 61 KB and 88 KB. libdeflate's own default build has 78 to 80 KB and 62 to 64 KB, depending on the compiler, and ISA-L's DEFLATE part alone has about 200 KB. So the limit for all levels together is 72 KB on x86-64 and 60 KB on 64-bit ARM. That isn't less than every build of those libraries: if a compiler makes everything as small as possible (`-Os`), libdeflate has 63 KB and zlib 58 KB on x86-64, and the older libdeflate in Ubuntu 24.04 has 62 KB. zmash has 76 KB and 58 KB. Decompression in pieces and the highest levels are still to come, so all parts are being made smaller. The compiler gets settings that keep it from making copies of loops and larger functions (`.cargo/config.toml`). Without them, the library would have 88 KB and 69 KB, and nothing would be faster by more than a few percent.
+- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. **The goal is at most 78 KB of code and read-only data on x86-64 and 61 KB on 64-bit ARM**, with all levels and decompression in pieces. zmash has 76 KB and 57 KB. Decompression in pieces and the highest levels are still to come, so all parts are being made smaller.
+
+  | KB of code and read-only data | x86-64 | 64-bit ARM |
+  |---|---:|---:|
+  | zmash | 76 | 57 |
+  | libdeflate 1.25, its own settings with gcc | 78 | 58 |
+  | libdeflate, newest source, its own settings with gcc | 90 | 62 |
+  | libdeflate 1.23 in Ubuntu 26.04 (for newer CPUs) | 79 (73) | 61 |
+  | zlib 1.3.1 in Ubuntu 26.04 (for newer CPUs) | 94 (96) | 88 |
+  | ISA-L, only its DEFLATE part | about 200 | |
+
+  Some builds are smaller than that: if a compiler makes everything as small as possible (`-Os`), libdeflate has 63 KB and zlib 58 KB on x86-64, the older libdeflate in Ubuntu 24.04 has 62 KB, and on macOS, libdeflate has 52 KB and zmash 59 KB. zmash's compiler gets settings that keep it from making copies of loops and larger functions (`.cargo/config.toml`). Without them, the library would have 88 KB and 69 KB, and nothing would be faster by more than a few percent.
 - **API**: compression and decompression in one go, like libdeflate, and [compression in pieces](#compression-in-pieces).
 - **Levels**: 0 stored, 1 to 3 the pipeline (section 3), and 4 to 8 the cheapest way through one candidate for each position (section 4). Data with long matches has the same finder at all of them (section 5). Levels 4 to 8 make the same output with AVX2 and with NEON. At the others, the output depends on the CPU, because each CPU gets the method that suits it best.
 - **Safety**: the decoder never reads or writes outside its buffers, for any input. Compression output never exceeds a bound known in advance.
