@@ -291,6 +291,15 @@ mod found {
         f
     }
 
+    /// The same, but 0 if nobody has asked for the features before
+    #[inline(always)]
+    pub(crate) fn known_features() -> u32 {
+        let f = FEATURES.load(Relaxed);
+        #[cfg(test)]
+        let f = if f != 0 { f & LIMIT.get() | ALWAYS | READY } else { 0 };
+        f
+    }
+
     /// Pretends that the CPU only has those of its features that are also in `mask` (0 = plain code, !0 = everything).
     /// Features that the crate was compiled for can't be taken away.
     pub fn limit_cpu_features(mask: u32) {
@@ -344,6 +353,12 @@ impl Features {
     #[inline(always)]
     pub(crate) fn now() -> Features {
         Features(cpu_features())
+    }
+    /// The same, or nothing if nobody has asked for the features before
+    #[inline(always)]
+    pub(crate) fn known() -> Option<Features> {
+        let f = known_features();
+        (f != 0).then_some(Features(f))
     }
 }
 

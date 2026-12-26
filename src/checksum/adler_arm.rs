@@ -4,7 +4,6 @@
 //! bytes weigh within their block, and the number of bytes after the block. Multiplications add up the first part. For
 //! the second one, the sum of all bytes so far goes into another sum before each block, as often as it has to count.
 use super::plain::{self, MOD};
-use crate::common::load64;
 use crate::mem::load128;
 use core::arch::aarch64::*;
 
@@ -30,11 +29,16 @@ fn add<const N: usize>(a: u32, b: u32, blocks: usize, s: uint32x4_t, before: uin
     (less(a as u64 + vaddvq_u32(s) as u64), less(b))
 }
 
-/// Continues a and b for blocks of 128 bytes. It is a function of its own, so that short inputs don't wait for it to save
-/// the registers that it uses.
+/// The Adler-32 of a and b
+fn join(a: u32, b: u32) -> u32 {
+    b % MOD << 16 | a % MOD
+}
+
+/// Goes on from a and b with blocks of 128 bytes, to the end of the input. It is a function of its own, so that short
+/// inputs don't wait for it to save the registers that it uses.
 #[target_feature(enable = "neon,dotprod")]
 #[inline(never)]
-fn long(mut a: u32, mut b: u32, blocks: &[[u8; 128]]) -> (u32, u32) {
+fn long(mut a: u32, mut b: u32, blocks: &[[u8; 128]]) -> u32 {
     let (zero, ones) = (vdupq_n_u32(0), vdupq_n_u8(1));
     let w: [uint8x16_t; 8] = core::array::from_fn(|k| load128(&WEIGHTS.as_chunks::<16>().0[k]));
     // With 1024 blocks, the sums stay below 2^32 in each lane: 32 · 255 · 1023 · 1024 / 2 < 2^32.
@@ -54,60 +58,57 @@ fn long(mut a: u32, mut b: u32, blocks: &[[u8; 128]]) -> (u32, u32) {
         let p = p.iter().fold(zero, |t, p| vaddq_u32(t, *p));
         (a, b) = add::<128>(a, b, chunk.len(), s, before, p);
     }
-    (a, b)
+    join(a, b)
 }
 
-/// 8 to 15 bytes, and zeros after them
+/// Starts from `adler` with the odd bytes at the front of an input, fewer than 256. The first 1 to 16 of them come from
+/// the `first` 16 bytes of the input, and the others follow 16 at a time. The weights of n bytes are n to 1, and 0 for
+/// those after them. `dot(p, x, w)` adds the products of the bytes of x and w to the four sums p.
 #[target_feature(enable = "neon")]
 #[inline]
-fn few(data: &[u8]) -> uint8x16_t {
-    let n = data.len();
-    // The last 8 bytes lose those that the first 8 have, which can be all of them.
-    let (lo, hi) = (load64(data, 0), load64(data, n - 8) >> (8 * (!n & 7)) >> 8);
-    vcombine_u8(vcreate_u8(lo), vcreate_u8(hi))
+fn start(
+    adler: u32,
+    first: &[u8; 16],
+    odd: &[u8],
+    dot: impl Fn(uint32x4_t, uint8x16_t, uint8x16_t) -> uint32x4_t,
+) -> (u32, u32) {
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    let Some((_, more)) = odd.split_first() else { return (a, b) };
+    let (ones, w) = (vdupq_n_u8(1), load128(&WEIGHTS.as_chunks::<16>().0[7]));
+    let n = vqsubq_u8(w, vdupq_n_u8(odd.len().wrapping_neg() as u8 % 16));
+    let (zero, x) = (vdupq_n_u32(0), load128(first));
+    let (mut p, mut s, mut before) = (dot(zero, x, n), dot(zero, x, vminq_u8(n, ones)), zero);
+    for c in more.as_rchunks::<16>().1 {
+        let x = load128(c);
+        before = vaddq_u32(before, s);
+        p = dot(p, x, w);
+        s = dot(s, x, ones);
+    }
+    b += odd.len() as u32 * a + vaddvq_u32(vaddq_u32(p, vshlq_n_u32::<4>(before)));
+    a += vaddvq_u32(s);
+    (a, b)
 }
 
 simd_fn! { Dotprod = "neon,dotprod";
 /// Continues an Adler-32 with the dot product.
 pub(super) fn adler_dotprod(adler: u32, data: &[u8]) -> u32 {
-    if data.len() < 8 {
-        return plain::adler(adler, data);
-    }
-    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
-    let (rest, blocks) = data.as_rchunks::<128>();
-    if let Some((_, more)) = rest.split_first() {
-        // First 1 to 16 bytes, then 16 at a time. The weights of n bytes are n to 1, and 0 for those after them.
-        let (_, chunks) = more.as_rchunks::<16>();
-        let (ones, w) = (vdupq_n_u8(1), load128(&WEIGHTS.as_chunks::<16>().0[7]));
-        let n = vqsubq_u8(w, vdupq_n_u8(rest.len().wrapping_neg() as u8 % 16));
-        let x = match data.first_chunk::<16>() {
-            Some(first) => load128(first),
-            None => few(data),
-        };
-        let mut p = vdotq_u32(vdupq_n_u32(0), x, n);
-        let mut s = vdotq_u32(vdupq_n_u32(0), x, vminq_u8(n, ones));
-        let mut before = vdupq_n_u32(0);
-        for c in chunks {
-            let x = load128(c);
-            before = vaddq_u32(before, s);
-            p = vdotq_u32(p, x, w);
-            s = vdotq_u32(s, x, ones);
-        }
-        b += rest.len() as u32 * a + vaddvq_u32(vaddq_u32(p, vshlq_n_u32::<4>(before)));
-        a += vaddvq_u32(s);
-    }
-    if !blocks.is_empty() {
-        (a, b) = long(a, b, blocks);
-    }
-    b % MOD << 16 | a % MOD
+    let Some(first) = data.first_chunk() else { return plain::adler(adler, data) };
+    // With fewer than two blocks, the call takes longer than it saves.
+    let (odd, blocks) = data.split_at(if data.len() < 256 { data.len() } else { data.len() % 128 });
+    let blocks = blocks.as_chunks().0;
+    let (a, b) = start(adler, first, odd, |p, x, w| vdotq_u32(p, x, w));
+    if blocks.is_empty() { join(a, b) } else { long(a, b, blocks) }
 } }
 
 simd_fn! { Neon = "neon";
 /// Continues an Adler-32 with NEON alone, which all 64-bit ARM CPUs have.
 pub(super) fn adler_neon(adler: u32, data: &[u8]) -> u32 {
-    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    let Some(first) = data.first_chunk() else { return plain::adler(adler, data) };
     let zero = vdupq_n_u32(0);
-    let (blocks, rest) = data.as_chunks::<64>();
+    let (odd, blocks) = data.as_rchunks::<64>();
+    let (mut a, mut b) = start(adler, first, odd, |p, x, w| {
+        vpadalq_u16(vpadalq_u16(p, vmull_u8(vget_low_u8(x), vget_low_u8(w))), vmull_high_u8(x, w))
+    });
     // The bytes at each place of a block add up in 16-bit lanes, which stay below 2^16 with 256 blocks.
     for chunk in blocks.chunks(256) {
         let (mut s, mut before, mut places) = (zero, zero, [vdupq_n_u16(0); 8]);
@@ -135,5 +136,5 @@ pub(super) fn adler_neon(adler: u32, data: &[u8]) -> u32 {
         let p = vaddq_u32(vshlq_n_u32::<3>(p), vmlaq_u32(vshlq_n_u32::<2>(lo), vaddq_u32(lo, hi), w));
         (a, b) = add::<64>(a, b, chunk.len(), s, before, p);
     }
-    plain::adler(b % MOD << 16 | a % MOD, rest)
+    join(a, b)
 } }

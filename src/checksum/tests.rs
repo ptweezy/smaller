@@ -79,10 +79,15 @@ fn each_variant(mut f: impl FnMut(u32)) {
         masks.push(m);
     }
     masks.sort_unstable_by(|a, b| b.cmp(a));
-    masks.dedup();
+    let mut done = Vec::new();
     for m in masks {
         limit_cpu_features(m);
-        f(cpu_features());
+        // Those that the compiler uses anyway can't be taken away. In Miri and on Apple's CPUs, that's all of them.
+        let features = cpu_features();
+        if !done.contains(&features) {
+            done.push(features);
+            f(features);
+        }
     }
     limit_cpu_features(!0);
 }
@@ -102,16 +107,6 @@ fn known_values() {
         assert_eq!(adler32(1, b"Wikipedia"), 0x11e6_0398, "{cpu:#x}");
         assert_eq!(adler32(1, b""), 1, "{cpu:#x}");
     });
-}
-
-/// Adler-32 without CRC-32, for Miri, which doesn't know all instructions of CRC-32 with AVX-512
-#[test]
-fn adler_alone() {
-    let mut r = Rng::new(9);
-    for n in [0, 1, 15, 16, 31, 63, 64, 65, 127, 128, 200, 700, 1500] {
-        let (data, start) = (r.bytes(n), r.adler());
-        assert_eq!(adler32(start, &data), judge_adler(start, &data), "{n}");
-    }
 }
 
 /// Every length up to 1000 at every alignment, from random states
@@ -173,19 +168,6 @@ fn long() {
     }
 }
 
-/// AVX-VNNI only gets inputs of more than 256 bytes from `adler32`, but has to be right for all.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[test]
-fn vnni_short() {
-    let Some(cpu) = crate::cpu::Vnni::get() else { return };
-    let mut rng = Rng::new(8);
-    let data = rng.bytes(300);
-    for n in 0..=300 {
-        let a = rng.adler();
-        assert_eq!(super::adler_x86::adler_vnni(cpu, a, &data[..n]), judge_adler(a, &data[..n]), "{n} seed {}", seed());
-    }
-}
-
 /// Splits at random places give the same as the whole.
 #[test]
 fn splits() {
@@ -222,6 +204,8 @@ fn plain_code() {
         let d = &data[..n];
         let (c, a) = (rng.next() as u32, rng.adler());
         assert_eq!(!super::plain::crc(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+        assert_eq!(!super::plain::crc_small(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
         assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
         if n < 16 {
             assert_eq!(super::plain::adler_short(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
@@ -231,13 +215,14 @@ fn plain_code() {
     assert_eq!(super::plain::adler(0xfff0_fff0, &ones), judge_adler(0xfff0_fff0, &ones));
 }
 
-/// Inputs in memory of their own size, so that Miri finds any read before or after them
+/// Inputs in memory of their own size, so that Miri finds any read before or after them. The last one is longer than what
+/// Adler-32 adds up at once.
 #[test]
 fn edges() {
     let mut rng = Rng::new(5);
     let lens = if cfg!(miri) { 80 } else { 300 };
     each_variant(|cpu| {
-        for n in 0..=lens {
+        for n in (0..=lens).chain([127, 128, 129, 191, 255, 256, 257, 385, 513, 70_000]) {
             let d = rng.bytes(n).into_boxed_slice();
             let (c, a) = (rng.next() as u32, rng.adler());
             assert_eq!(crc32(c, &d), judge_crc(c, &d), "crc32 {cpu:#x} {n} seed {}", seed());
@@ -325,8 +310,8 @@ fn any_start() {
     }
 }
 
-/// Every length up to 5000, and longer ones of all magnitudes: the code for ARM moves a CRC by a power of x that depends
-/// on the length.
+/// Every length up to 5000, and longer ones of all magnitudes. In the code for ARM, the length decides what goes through
+/// each of several loops.
 #[test]
 fn lengths() {
     let mut rng = Rng::new(8);
@@ -342,4 +327,20 @@ fn lengths() {
             assert_eq!(adler32(a, d), want.1, "adler32 {cpu:#x} {n} seed {}", seed());
         });
     }
+}
+
+/// Adler-32 with NEON alone, which `adler32` never chooses on Apple's systems
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+#[test]
+fn neon_alone() {
+    let neon = |a, d: &[u8]| super::adler_arm::adler_neon(crate::cpu::Neon::get(), a, d);
+    let mut rng = Rng::new(9);
+    let (short, long) = if cfg!(miri) { (100, 1000) } else { (1000, 40_000) };
+    let data = rng.bytes(long);
+    for n in (0..=short).chain([long - 100, long]) {
+        let (a, d) = (rng.adler(), &data[..n]);
+        assert_eq!(neon(a, d), judge_adler(a, d), "{n} seed {}", seed());
+    }
+    let ones = std::vec![0xff; long];
+    assert_eq!(neon(0xfff0_fff0, &ones), judge_adler(0xfff0_fff0, &ones));
 }

@@ -215,86 +215,44 @@ mod vectors {
 #[allow(unused_imports)]
 pub(crate) use vectors::*;
 
-/// Loads of the last bytes of a slice, with zeros before them if it is shorter than a vector
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod ends {
     use core::arch::x86_64::*;
 
+    /// The last 64 bytes of a slice, or all of it with zeros before them if it is shorter
     #[target_feature(enable = "avx512f,avx512bw")]
     #[inline]
     pub(crate) fn last512(s: &[u8]) -> __m512i {
         let n = s.len().min(64);
-        let k = u64::MAX.checked_shl(64 - n as u32).unwrap_or(0);
+        if n == 0 {
+            return _mm512_setzero_si512();
+        }
+        let k = u64::MAX << (64 - n);
         // SAFETY: the load reads only the bytes whose bits are set in `k`, the last n of `s`.
         unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(64).cast()) }
     }
 
-    /// Byte i is i
-    static IOTA: [u8; 64] = {
-        let mut t = [0; 64];
-        let mut i = 0;
-        while i < 64 {
-            t[i] = i as u8;
-            i += 1;
-        }
-        t
-    };
-
-    /// The last `min(s.len(), 256)` bytes of `s` at the end of four vectors, with zeros before them
-    #[target_feature(enable = "avx512f,avx512bw")]
-    #[inline]
-    pub(crate) fn last256(s: &[u8]) -> [__m512i; 4] {
-        let n = s.len().min(256);
-        let end = s.as_ptr().wrapping_add(s.len());
-        // Byte i of vector k is the one 256 - 64 k - i bytes before `end`. With 127 - 64 k - i for it, the last n are
-        // those up to n - 129, if n is not 0.
-        let bound = _mm512_set1_epi8((n as i32 - 129) as i8);
-        let some = if n == 0 { 0 } else { u64::MAX };
-        core::array::from_fn(|k| {
-            let at = _mm512_sub_epi8(_mm512_set1_epi8((127 - 64 * k as i32) as i8), super::load512(&IOTA));
-            let m = _mm512_mask_cmple_epi8_mask(some, at, bound);
-            // SAFETY: the load reads only the bytes whose bits are set in `m`, which are the last n of `s`.
-            unsafe { _mm512_maskz_loadu_epi8(m, end.wrapping_sub(256 - 64 * k).cast()) }
-        })
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-    #[inline]
-    pub(crate) fn last128(s: &[u8]) -> __m128i {
-        let n = s.len().min(16);
-        let k = u16::MAX.checked_shl(16 - n as u32).unwrap_or(0);
-        // SAFETY: as in `last512`
-        unsafe { _mm_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(16).cast()) }
-    }
-
-    /// CRC-32 with AVX-512 has instructions that Miri doesn't know. So this is what shows there that these loads read nothing
-    /// outside of the slice.
+    /// Miri shows here that this load reads nothing outside of the slice.
     #[cfg(test)]
     mod tests {
         use super::super::*;
         use crate::cpu::Avx512;
-        use core::array::from_fn;
 
         simd_fn! {
             Avx512 = "avx512f,avx512bw,avx512vl";
-            fn load(s: &[u8]) -> ([u8; 256], [u8; 64], [u8; 16]) {
-                let (mut four, mut one, mut short) = ([0; 256], [0; 64], [0; 16]);
-                for (to, x) in four.as_chunks_mut::<64>().0.iter_mut().zip(last256(s)) {
-                    store512(to, x);
-                }
-                store512(&mut one, last512(s));
-                store128(&mut short, last128(s));
-                (four, one, short)
+            fn load(s: &[u8]) -> [u8; 64] {
+                let mut a = [0; 64];
+                store512(&mut a, last512(s));
+                a
             }
         }
 
         #[test]
         fn any_length() {
             let Some(cpu) = Avx512::get() else { return };
-            for len in [0, 1, 15, 16, 17, 63, 64, 65, 100, 127, 128, 129, 200, 255, 256, 257, 300] {
+            for len in 0..130 {
                 let s: Box<[u8]> = (0..len).map(|i| i as u8 | 1).collect();
-                let byte = |size: usize, i: usize| (len + i).checked_sub(size).map_or(0, |i| s[i]);
-                let expected = (from_fn(|i| byte(256, i)), from_fn(|i| byte(64, i)), from_fn(|i| byte(16, i)));
+                let expected = core::array::from_fn(|i| (len + i).checked_sub(64).map_or(0, |i| s[i]));
                 assert_eq!(load(cpu, &s), expected, "{len}");
             }
         }

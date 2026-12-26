@@ -1,9 +1,10 @@
 //! CRC-32 on 64-bit ARM, with the CRC32 instructions and by folding with PMULL
 //!
-//! ARM's own cores start one CRC32X and one PMULL per cycle, and each of the two ways takes eight bytes per cycle. So one
-//! loop does both at once: every other block of 64 bytes goes through the CRC32 instructions, the ones between are
-//! folded. The CRC of a block is the state before the next one, whose first four bytes take it. Since each block starts
-//! from zero, it doesn't matter either that some cores, like those of Apple and Qualcomm, take three cycles for a CRC32X.
+//! On ARM's own cores, a chain of CRC32X takes eight bytes per cycle, and folding as many, in other units. So one loop
+//! does both at once: every other block of 64 bytes goes through the CRC32 instructions, the ones between are folded.
+//! The CRC of a block is the state before the next one, whose first four bytes take it. That makes 13 bytes per cycle
+//! on a Neoverse N2 or V3. Since each block starts from zero, it doesn't matter either that some cores, like those of
+//! Apple and Qualcomm, take three cycles for a CRC32X.
 //!
 //! But Apple's also start four PMULLs per cycle. With Apple's systems, the loop has sixteen sums instead, and only folds.
 use super::keys;
@@ -11,18 +12,22 @@ use super::plain;
 use crate::mem::load128;
 use core::arch::aarch64::*;
 
-/// Continues the CRC state `s` with the CRC32 instructions, two words at a time. The first bytes, up to a multiple of
-/// eight, go at the top of a word, with the state on its first four bytes; what is left of the state if they are fewer
-/// goes on after them.
+/// Continues a CRC with the CRC32 instructions, two words at a time. The first bytes, up to a multiple of eight, go at
+/// the top of a word, with the state on its first four bytes; what is left of the state if they are fewer goes on after
+/// them.
 #[target_feature(enable = "crc")]
 #[inline(never)]
-fn words(mut s: u32, data: &[u8]) -> u32 {
+fn words(crc: u32, data: &[u8]) -> u32 {
+    let mut s = !crc;
     let (head, words) = data.as_rchunks::<8>();
     if !head.is_empty() {
         let bits = 8 * head.len() as u32;
         let first = match data.first_chunk::<8>() {
             Some(w) => u64::from_le_bytes(*w),
-            None => plain::small(head),
+            None => {
+                core::hint::cold_path();
+                plain::small(head)
+            }
         };
         s = __crc32d(0, (first ^ s as u64).wrapping_shl(bits.wrapping_neg())) ^ (s as u64 >> bits) as u32;
     }
@@ -33,7 +38,7 @@ fn words(mut s: u32, data: &[u8]) -> u32 {
     for [v, w] in pairs {
         s = __crc32d(__crc32d(s, u64::from_le_bytes(*v)), u64::from_le_bytes(*w));
     }
-    s
+    !s
 }
 
 /// A chunk in 64-bit lanes. The sums of chunks are kept in them, while `fold` gives bytes, because the compiler joins
@@ -75,39 +80,45 @@ mod both {
     /// The shortest input for both: with fewer bytes, the CRC32 instructions alone are as fast on a Neoverse N2.
     pub(super) const MIN: usize = 256;
 
-    /// Moves a chunk by two blocks of 64 bytes.
-    static K: [u64; 2] = keys::fold64(1024);
+    /// They move a chunk by 32 bytes, and by two blocks of 64 bytes.
+    static K: [[u64; 2]; 2] = [keys::fold64(256), keys::fold64(1024)];
+
     /// The product with this is the lower half of the last sum, for sums whose CRC is a given state: the CRC32
     /// instructions multiply by x^33, and the upper half after it is worth another x^64.
     const BACK: u32 = keys::xpow(-33 - 64);
 
-    /// Continues the CRC state `s`, for inputs of `MIN` bytes or more.
+    /// Continues a CRC, for inputs of `MIN` bytes or more.
     #[target_feature(enable = "neon,aes,crc")]
     #[inline(never)]
-    pub(super) fn long(s: u32, data: &[u8]) -> u32 {
-        let (head, pairs) = data.as_rchunks::<128>();
-        // Four sums whose CRC is the state after the first bytes
-        let zero = vdupq_n_u64(0);
-        let s = vmull_p64(words(s, head) as u64, BACK as u64);
-        let mut x = [zero, zero, zero, vreinterpretq_u64_p128(s)];
-        for pair in pairs {
-            let [a, b] = pair.as_chunks::<64>().0 else { continue };
+    pub(super) fn long(crc: u32, data: &[u8]) -> u32 {
+        // As a float, a state goes over with one FMOV instead of two instructions.
+        let low = |s: u32| vreinterpretq_u64_f64(vcombine_f64(vcreate_f64(s as u64), vcreate_f64(0)));
+        let (head, blocks) = data.as_rchunks::<64>();
+        let (odd, pairs) = blocks.as_rchunks::<2>();
+        let s = !if head.is_empty() { crc } else { words(crc, head) };
+        let mut x = if let [b] = odd {
+            let [p, q, r, t] = core::array::from_fn(|k| load(&b.as_chunks::<16>().0[k]));
+            [veorq_u64(p, low(s)), q, r, t]
+        } else {
+            let zero = vdupq_n_u64(0);
+            [zero, zero, zero, vreinterpretq_u64_p128(vmull_p64(s as u64, BACK as u64))]
+        };
+        for [a, b] in pairs {
             let mut s = 0;
             for w in a.as_chunks::<8>().0 {
                 s = __crc32d(s, u64::from_le_bytes(*w));
             }
             for (x, c) in x.iter_mut().zip(b.as_chunks::<16>().0) {
-                *x = xor(load(c), fold(*x, &K));
+                *x = xor(load(c), fold(*x, &K[1]));
             }
-            // As a float, it goes over with one FMOV instead of two instructions.
-            let s = vreinterpretq_u64_f64(vcombine_f64(vcreate_f64(s as u64), vcreate_f64(0)));
-            x[0] = veorq_u64(x[0], s);
+            x[0] = veorq_u64(x[0], low(s));
         }
+        let [p, q, r, t] = x;
         let mut s = 0;
-        for x in x {
+        for x in [xor(r, fold(p, &K[0])), xor(t, fold(q, &K[0]))] {
             s = __crc32d(__crc32d(s, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x));
         }
-        s
+        !s
     }
 }
 
@@ -135,18 +146,18 @@ mod sums {
     /// than they save.
     const PAIRS_MIN: usize = 1024;
 
-    /// Continues the CRC state `s`, for inputs of `MIN` bytes or more: eight chunks at a time, or sixteen. The chunks
-    /// after the last whole group of eight move all eight once more, by the same distance, and everything moves onto the
-    /// last chunk in the end, which goes through the CRC32 instructions.
+    /// Continues a CRC, for inputs of `MIN` bytes or more: eight chunks at a time, or sixteen. The chunks after the last
+    /// whole group of eight move all eight once more, by the same distance, and everything moves onto the last chunk in
+    /// the end, which goes through the CRC32 instructions.
     ///
     /// The loops load all their chunks first. The CPU runs a PMULL and an EOR as one instruction if the EOR writes the
     /// same register, and with a chunk at a time, the compiler takes the chunk's register for one in four of them.
     #[target_feature(enable = "neon,aes,crc")]
-    pub(super) fn long(s: u32, data: &[u8]) -> u32 {
+    pub(super) fn long(crc: u32, data: &[u8]) -> u32 {
         let (head, chunks) = data.as_rchunks::<16>();
-        let s = words(s, head);
+        let s = !words(crc, head);
         let (groups, tail) = chunks.as_chunks::<8>();
-        let Some((g, groups)) = groups.split_first() else { return words(s, chunks.as_flattened()) };
+        let Some((g, groups)) = groups.split_first() else { return words(!s, chunks.as_flattened()) };
         let mut a = g.map(|c| load(&c));
         a[0] = veorq_u64(a[0], vsetq_lane_u64::<0>(s as u64, vdupq_n_u64(0)));
         // From `PAIRS_MIN` bytes on, sixteen sums take the groups in pairs, since eight would wait for their
@@ -202,18 +213,19 @@ mod sums {
         let f = |i: usize| fold(a[i], &K[7 - i]);
         let x = veorq_u8(veorq_u8(f(0), f(1)), veorq_u8(f(2), f(3)));
         let x = xor(a[7], veorq_u8(x, veorq_u8(veorq_u8(f(4), f(5)), f(6))));
-        __crc32d(__crc32d(0, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x))
+        !__crc32d(__crc32d(0, vgetq_lane_u64::<0>(x)), vgetq_lane_u64::<1>(x))
     }
 }
 
 simd_fn! { Crc = "crc";
-/// Continues the CRC state `s`.
-pub(super) fn crc_crc32(s: u32, data: &[u8]) -> u32 {
-    words(s, data)
+/// Continues a CRC. The functions for this take the CRC itself and not its complement, the state, so that each one can
+/// end with a jump to the next.
+pub(super) fn crc_crc32(crc: u32, data: &[u8]) -> u32 {
+    words(crc, data)
 } }
 
 simd_fn! { Pmull = "neon,aes,crc";
-/// Continues the CRC state `s`.
-pub(super) fn crc_pmull(s: u32, data: &[u8]) -> u32 {
-    if data.len() < MIN { words(s, data) } else { long(s, data) }
+/// Continues a CRC.
+pub(super) fn crc_pmull(crc: u32, data: &[u8]) -> u32 {
+    if data.len() < MIN { words(crc, data) } else { long(crc, data) }
 } }

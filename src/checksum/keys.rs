@@ -51,11 +51,13 @@ pub(super) const fn xpow(e: i64) -> u32 {
 }
 
 /// The keys that move a 128-bit chunk by `bits`, for its low and its high 64 bits
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 pub(super) const fn fold(bits: i64) -> [u32; 2] {
     [xpow(bits + 31), xpow(bits - 33)]
 }
 
 /// The same as 64-bit operands
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 pub(super) const fn fold64(bits: i64) -> [u64; 2] {
     let [lo, hi] = fold(bits);
     [lo as u64, hi as u64]
