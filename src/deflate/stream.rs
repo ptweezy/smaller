@@ -157,6 +157,22 @@ impl StreamCompressor {
         }
     }
 
+    /// Puts junk into all that an earlier stream may have changed. After that, there has to be a [`reset`](Self::reset).
+    #[cfg(test)]
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let StreamCompressor { place: _, waiting, out, compressor } = self;
+        let Waiting { data, from, end, used, base } = waiting;
+        spoil(from, junk);
+        spoil(end, junk);
+        spoil(used, junk);
+        spoil(base, junk);
+        compressor.spoil(junk);
+        Zeroable::spoil(&mut data[..], junk);
+        Zeroable::spoil(&mut out[..], junk);
+        *used %= waiting.data.len() + 1;
+        waiting.data[*used..].fill(0);
+    }
+
     /// Reads as much of `input` and writes as much to `output` as possible. What is in `output` behind the bytes that it says
     /// are written can change, too.
     ///

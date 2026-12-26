@@ -1,12 +1,12 @@
 //! Tests of the compressor
 use crate::util::check::{FORMATS, Tester};
-use crate::util::harness::{all_cases, random_cases};
+use crate::util::harness::{all_cases, random_cases, small};
 use crate::util::memory::{Buffer, Place};
 use crate::util::native::Settings;
 use crate::util::rng::Rng;
-use crate::util::subject::{self, Compressor};
+use crate::util::subject::{self, Compressor, Decompressor};
 use crate::util::{data, flushes, random};
-use zmash::Format;
+use zmash::{Decompressed, Format};
 
 /// Compresses this with one level, also into buffers of other sizes and in pieces, and has the result decoded by everyone.
 pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], rooms: usize) {
@@ -127,17 +127,54 @@ fn random_data() {
 
 #[test]
 fn around_limits() {
-    // The sizes of stored blocks and of the window, and what 16 bits can count
-    const SIZES: [usize; 7] = [1 << 15, 65535, 1 << 16, 2 * 65535, 1 << 17, 3 * 65535, 1 << 18];
+    // Match finders work in parts of some KB, and leave small inputs to others: so all sizes near these limits. Then there
+    // are the sizes of stored blocks and of the window, and what 16 bits can count: a few near each of them.
+    const LARGE: [usize; 7] = [1 << 15, 65535, 1 << 16, 2 * 65535, 1 << 17, 3 * 65535, 1 << 18];
     let levels = subject::levels().count() as u64;
-    all_cases(SIZES.len() as u64 * levels, |t| {
-        let (size, level) = (SIZES[(t.case / levels) as usize], (t.case % levels) as u32);
+    let near = |n: usize| n - 3..=n + 3;
+    let some = (9..=14).flat_map(|k| [1 << k, 3 << (k - 1)]).flat_map(near).map(|n| n..=n);
+    let sizes: Vec<_> = some.chain(LARGE.map(near)).collect();
+    all_cases(sizes.len() as u64 * levels, |t| {
+        let (sizes, level) = (&sizes[(t.case / levels) as usize], (t.case % levels) as u32);
         for kind in [0, 1, 1, 17] {
-            let n = size + t.rng.range(0, 6) - 3;
+            let n = t.rng.range(*sizes.start(), *sizes.end());
             let (plain, format) = (data::make(&mut t.rng, kind, n), t.rng.pick(&FORMATS));
             check(t, format, level, &plain, 3);
         }
     });
+}
+
+/// The same few bytes until there are `size` more
+fn add_run(r: &mut Rng, plain: &mut Vec<u8>, size: usize) {
+    let (from, period) = (plain.len(), r.pick(&[1, 1, 2, 3, 7, 40, 258, 300, 32768]));
+    plain.resize(from + period, 0);
+    r.fill(&mut plain[from..]);
+    while plain.len() < from + size {
+        let n = plain.len() - from;
+        plain.extend_from_within(from..from + n.min(size - n));
+    }
+}
+
+/// An input that repeats a few bytes from the start on gets the same offset whatever the one before it has ended with.
+#[test]
+fn short_periods() {
+    let periodic = |period: usize| -> Vec<u8> { (0..5000).map(|i| (i % period * 7) as u8).collect() };
+    let mut out = [[0; 6000]; 2];
+    for level in subject::levels() {
+        let mut used = Compressor::new(level).unwrap();
+        for before in 2..=40 {
+            for period in (1..before).filter(|&period| before % period == 0) {
+                let (input, [ours, new]) = (periodic(period), &mut out);
+                used.compress(Format::Raw, &periodic(before), ours).unwrap();
+                let n = used.compress(Format::Raw, &input, ours).unwrap();
+                let wanted = Compressor::new(level).unwrap().compress(Format::Raw, &input, new).unwrap();
+                assert!(
+                    ours[..n] == new[..wanted],
+                    "level {level}, period {period} behind {before}: {n} bytes, not {wanted}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -150,18 +187,26 @@ fn long_runs() {
         for _ in 0..t.rng.range(1, 2) {
             let size = t.rng.skewed(100_000);
             plain.extend(data::any(&mut t.rng, size));
-            let (from, period) = (plain.len(), t.rng.pick(&[1, 1, 2, 3, 7, 40, 258, 300, 32768]));
-            plain.resize(from + period, 0);
-            t.rng.fill(&mut plain[from..]);
-            let end = from + t.rng.range(1 << 20, 6 << 20);
-            while plain.len() < end {
-                let n = plain.len() - from;
-                plain.extend_from_within(from..from + n.min(end - plain.len()));
-            }
+            let size = t.rng.range(1 << 20, 6 << 20) / subject::less(level);
+            add_run(&mut t.rng, &mut plain, size);
         }
         plain.extend(data::any(&mut t.rng, 1000));
         let format = t.rng.pick(&FORMATS);
         check(t, format, level, &plain, 2);
+    });
+}
+
+#[test]
+fn longest_runs() {
+    // More matches of 258 bytes than 16 bits can count
+    let least = if small() { 1 << 20 } else { (1 << 16) * 258 };
+    all_cases(subject::levels().count() as u64, |t| {
+        let mut plain = data::any(&mut t.rng, 1000);
+        let size = least + t.rng.below(least / 2);
+        add_run(&mut t.rng, &mut plain, size);
+        plain.extend(data::any(&mut t.rng, 1000));
+        let (format, level) = (t.rng.pick(&FORMATS), t.case as u32);
+        check(t, format, level, &plain, 1);
     });
 }
 
@@ -360,5 +405,61 @@ fn reuse() {
                 "level {level}: another result after reuse"
             );
         }
+    });
+}
+
+/// Some data and what a new compressor makes of them
+struct Sample {
+    format: Format,
+    plain: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+fn sample(r: &mut Rng, level: u32, size: usize) -> Sample {
+    let (n, format) = (r.below(size), r.pick(&FORMATS));
+    let mut plain = data::any(r, n);
+    if r.one_in(4) {
+        // This may look like what is behind the end of another one.
+        let zeros = r.below(20).min(n);
+        plain[..zeros].fill(0);
+        plain[n - zeros..].fill(0);
+    }
+    let mut packed = vec![0; subject::compress_bound(format, n)];
+    let n = Compressor::new(level).unwrap().compress(format, &plain, &mut packed).unwrap();
+    packed.truncate(n);
+    Sample { format, plain, packed }
+}
+
+#[test]
+fn many_streams() {
+    // One compressor for thousands of streams. Match finders may count positions on from one stream to the next, and
+    // start again after some KB or MB. Then nothing old may look like a part of the new stream, even if it has the same
+    // bytes: so these are always the same few streams, in any order.
+    const SIZES: [(usize, usize); 3] = [(200, 20_000), (3000, 5000), (20_000, 1000)];
+    let levels = subject::levels().count() as u64;
+    all_cases(2 * SIZES.len() as u64 * levels, |t| {
+        let (level, i) = ((t.case % levels) as u32, (t.case / levels) as usize);
+        let (size, count) = SIZES[i % SIZES.len()];
+        // The newest code, and the plain one
+        subject::limit_features(t.variants[if i < SIZES.len() { 0 } else { t.variants.len() - 1 }]);
+        let samples: Vec<_> = (0..40).map(|_| sample(&mut t.rng, level, size)).collect();
+        let (mut c, mut d) = (Compressor::new(level).unwrap(), Decompressor::new());
+        let (mut out, mut back) = (vec![0; subject::compress_bound(Format::Gzip, size)], vec![0; size]);
+        for i in 0..if small() { 100 } else { count } {
+            let Sample { format, plain, packed } = &samples[t.rng.below(samples.len())];
+            if t.rng.one_in(10) {
+                // This one stops somewhere in the middle.
+                let room = t.rng.below(packed.len());
+                assert_eq!(c.compress(*format, plain, &mut out[..room]), None, "level {level}, room for {room} bytes");
+                continue;
+            }
+            let (n, back) = (c.compress(*format, plain, &mut out), &mut back[..plain.len()]);
+            let same = n.is_some_and(|n| out[..n] == packed[..]);
+            assert!(same, "level {level}, stream {i} with {} bytes: a new compressor makes another one", plain.len());
+            let all = Decompressed { read: packed.len(), written: plain.len() };
+            assert_eq!(d.decompress(*format, packed, back), Ok(all), "level {level}, stream {i}");
+            assert!(back == plain, "level {level}, stream {i}: wrong output");
+        }
+        subject::limit_features(!0);
     });
 }
