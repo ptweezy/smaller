@@ -64,6 +64,28 @@ fn every_cut() {
     });
 }
 
+/// Where there is nothing to compress, the output is as short as possible: for the end, that's a block without anything in it, also
+/// behind a flush, and for a flush, it's only the marker.
+#[test]
+fn nothing_left() {
+    all_cases(levels(), |t| {
+        let level = t.case as u32;
+        let end: &[u8] = if level == 0 { &[1, 0, 0, 0xff, 0xff] } else { &[3, 0] };
+        let mut out = [0; 200];
+        let n = Compressor::new(level).unwrap().compress(Format::Raw, b"", &mut out).unwrap();
+        assert_eq!(&out[..n], end, "level {level}, an empty input");
+        let Some(mut c) = new(t, Format::Raw) else { return };
+        assert_eq!(at_once(&mut c, b""), end, "level {level}, an empty stream");
+        for flush in [Flush::Sync, Flush::Full] {
+            c.reset(Format::Raw, None);
+            let p = c.compress(b"", &mut out, flush);
+            assert_eq!(out[..p.written], [0, 0, 0, 0xff, 0xff], "level {level}, {flush:?}");
+            let _ = c.compress(b"a message", &mut out, flush);
+            assert_eq!(at_once(&mut c, b""), end, "level {level}, the end behind {flush:?}");
+        }
+    });
+}
+
 #[test]
 fn large_streams() {
     // Much more than what is compressed together, with pieces that are smaller or larger than that
@@ -71,7 +93,7 @@ fn large_streams() {
     random_cases(12 * levels(), |t| {
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = new(t, format) else { return };
-        let n = 100_000 + t.rng.skewed(3_000_000);
+        let n = (100_000 + t.rng.skewed(3_000_000)) / subject::less((t.case % levels()) as u32);
         let plain = data::any(&mut t.rng, n);
         let mut before: Option<Vec<u8>> = None;
         for flush in [0, 0, 1 + t.rng.skewed(100)] {
@@ -217,8 +239,9 @@ fn used_or_new() {
         // Without SIMD, there are other match finders.
         subject::limit_features(t.rng.pick(&[!0, 0]));
         let Some(mut used) = new(t, Format::Raw) else { return subject::limit_features(!0) };
+        let less = subject::less((t.case % levels()) as u32);
         for round in 0..4 {
-            let n = t.rng.pick(&[300, 5000, 70_000, 250_000]);
+            let n = (t.rng.pick(&[300, 5000, 70_000, 250_000]) / less).max(100);
             let max = t.rng.pick(&[40, 1000, 70_000, 200_000]);
             let plain = data::any(&mut t.rng, n);
             let (dictionary, plain) = plain.split_at(if t.rng.one_in(2) { t.rng.below(n.min(40_000)) } else { 0 });

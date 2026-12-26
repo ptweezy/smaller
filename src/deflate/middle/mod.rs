@@ -133,49 +133,6 @@ impl Lists {
         self.end[self.count - 1] = end as u32;
     }
 
-    /// So many more are in the lists now. What belongs together becomes one.
-    #[inline(always)]
-    fn add(&mut self, more: usize) {
-        let mut i = self.count.max(1);
-        self.count = (self.count + more).min(LIST);
-        // That's rare: mostly, the path hands a match on as one.
-        while i < self.count {
-            no_unrolling();
-            if self.any_goes_on(i) {
-                return self.join(i);
-            }
-            i += 16;
-        }
-    }
-
-    /// Whether any of the 16 matches from this one on goes on with the one in front of it. It also looks at those behind the last.
-    #[inline(always)]
-    fn any_goes_on(&self, at: usize) -> bool {
-        let part = |list: &[u32; LIST], at: usize| -> [u32; 16] { *list[at.min(LIST - 16)..].first_chunk().unwrap() };
-        let (starts, ends) = (part(&self.start, at), part(&self.end, at - 1));
-        let (offsets, last) = (part(&self.offset, at), part(&self.offset, at - 1));
-        (0..16).fold(false, |any, i| any | (starts[i] == ends[i]) & (offsets[i] == last[i]))
-    }
-
-    /// Joins the matches from this one on with those in front of them.
-    #[cold]
-    #[inline(never)]
-    fn join(&mut self, from: usize) {
-        let mut n = from - 1;
-        for i in from..self.count.min(LIST) {
-            no_unrolling();
-            let (start, end, offset) = (self.start[i], self.end[i], self.offset[i]);
-            let last = n.min(LIST - 2);
-            let goes_on = start == self.end[last] && offset == self.offset[last];
-            n = last + !goes_on as usize;
-            if !goes_on {
-                self.start[n] = start;
-            }
-            (self.end[n], self.offset[n]) = (end, offset);
-        }
-        self.count = n + 1;
-    }
-
     /// The last matches may go on behind the end of the input, or even begin there.
     #[inline(always)]
     fn cut(&mut self, end: u32) {

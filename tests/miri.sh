@@ -12,11 +12,18 @@ cd "$(dirname "$0")/.."
 [ $# -gt 0 ] || set -- x86_64-unknown-linux-gnu s390x-unknown-linux-gnu i686-unknown-linux-gnu
 flags=${MIRIFLAGS:-} count=0 failed=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=0 # Miri has no optimizations, and complains if it should.
+export fast="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
 export target MIRIFLAGS MINUTES=${MINUTES:-10} RUSTFLAGS CARGO_TARGET_DIR
 command -v timeout >/dev/null || { timeout() { shift; "$@"; }; export -f timeout; } # Macs don't have it.
 
 one() { # the name of a test, and the program that it is in
 	local out more r=0 start=$SECONDS name=$1; shift
+	# The checks of all references and values take up to three quarters of the time. So they are only for the functions with unsafe
+	# code, and for those that everybody calls. Elsewhere, Miri still finds what is outside of an allocation, or has no value.
+	case $name in
+	mem::* | checksum::* | interface::* | plain::streams | plain::pieces) ;;
+	*) MIRIFLAGS+=" $fast" ;;
+	esac
 	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
 	case $r:$out in
 	0:*"test result: ok. 1 passed"*)
@@ -41,7 +48,7 @@ cpu() { # the CPU features that a type in src/cpu.rs stands for. Without one of 
 	echo "+${list//,/,+}"
 }
 
-round() { # the CPU features, and a regular expression for the names of the tests
+round() { # the CPU features, and regular expressions for the names of the tests, and for those among them that aren't needed
 	local program list tests=
 	RUSTFLAGS=${1:+-Ctarget-feature=$1} CARGO_TARGET_DIR=target/miri${1:+-features}
 	echo "== $target ${1//+/}"
@@ -49,7 +56,7 @@ round() { # the CPU features, and a regular expression for the names of the test
 		list=$(cargo +nightly miri test -q --target "$target" $program -- --list ${ONLY:+"$ONLY"}) || { failed=1; return; }
 		tests+=$(sed -nE "/${2:-.}/s/: test\$/ $program/p" <<<"$list")$'\n'
 	done
-	tests=$(grep . <<<"$tests") || { [ -n "${ONLY:-}" ] || { echo "No test is called ${2:-anything}."; failed=1; }; return; }
+	tests=$(grep -E . <<<"$tests" | grep -vE "${3:-^$}") || { [ -n "${ONLY:-}" ] || { echo "No test is called ${2:-anything}."; failed=1; }; return; }
 	count=$((count + $(wc -l <<<"$tests")))
 	xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -L 1 bash -c 'one "$@"' one <<<"$tests" || failed=1
 }
@@ -58,14 +65,15 @@ pclmul=$(cpu Pclmul) && avx2=$(cpu Vpclmul) && vnni=$(cpu Vnni) && avx512=$(cpu 
 for target in "$@"; do
 	case $target in
 	x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
-	# These are there to compare results. They have no unsafe code of their own, and Miri is faster without checking what
-	# the code may do with memory.
-	*) MIRIFLAGS="$flags -Zmiri-disable-stacked-borrows -Zmiri-disable-validation" ;;
+	# These are there to compare results, and have no unsafe code of their own.
+	*) MIRIFLAGS="$flags $fast" ;;
 	esac
 	case ${FEATURES-all}:$target in
 	all:x86_64-*)
-		round "$pclmul" # Without this, only CRC-32 is different: the plain code, which has a test of its own.
-		round "$avx2"
+		# Without AVX2, only the checksums have unsafe code. (Without this feature, only CRC-32 is different: the plain code, which has
+		# a test of its own.) The rest is what the other computers get, too.
+		round "$pclmul" "checksum|mem::|cpu::|plain::"
+		round "$avx2" . fast_plain
 		round "$vnni,+avx512f,+avx512vl,+avx512vnni" "checksum::tests::(vnni|edges|long)" # Miri wants the features of AVX-512 for AVX-VNNI, too.
 		round "$avx512" "checksum|mem::"
 		;;

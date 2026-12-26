@@ -49,6 +49,13 @@ zeroable! {
 }
 
 impl StepBits {
+    /// Puts junk into all that earlier blocks may have changed. The rows for entries with 0 bits always stay zeros.
+    #[cfg(test)]
+    pub(super) fn spoil(&mut self, junk: &mut crate::mem::Junk) {
+        crate::mem::spoil(self, junk);
+        self.cells[..2 * COLUMNS].fill(0);
+    }
+
     /// Fills the rows for entries that use `shortest` bits or more. The first of each two is for entries with an offset, like the
     /// first of the columns, and the second one for those without. If there isn't another literal, its column has 0 bits for it.
     #[inline(always)]
