@@ -12,11 +12,19 @@ agree. zlib comes from the system (`libz.so.1`), at run time.
 Every input that is compressed also goes through in random pieces, down to one byte and with empty ones, on both sides, with
 random flushes between them (`util/flushes.rs`). At a flush, a decoder that has seen nothing more has to return everything so
 far, and it has to be able to start behind a full one.
+Every stream that is decompressed also goes through in random pieces, down to one byte and with empty ones, on both sides
+(`util/pieces.rs`). The bytes, the error and the number of bytes read have to be the same as in one go, and everything that
+the input allows has to come out right away.
+
+Nothing may depend on what earlier inputs have left in memory. So the unit tests in `src` fill all memory of a compressor or a
+decompressor with other bytes first, and then compare what comes out with the output of a new one.
 
 | Files | |
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |
 | `all/exhaustive.rs` | all copies, prefixes, sizes of the output, header counts, stored blocks, sets of CPU features |
+| `all/pieces.rs` | decompression in pieces: small streams that are cut everywhere, large ones, preset dictionaries |
+| `all/readers.rs` | the reader on top of that: gzip members, what is behind the end, files that have been cut off |
 | `all/big.rs` | streams and data of more than 4 GB, in little memory; with 32 bits, more than 2^32 bits |
 | `all/compress.rs` | all levels: sizes, buffers, the same result every time, decoded by everyone |
 | `all/flushes.rs` | compression in pieces: small inputs that are cut everywhere, large ones, messages, preset dictionaries |
@@ -29,7 +37,7 @@ far, and it has to be able to start behind a full one.
 | `portable.c` | random data and streams with a simple decoder in C, for systems without Rust, or without an operating system |
 | `util/stream.rs`, `util/random.rs` | write streams that no compressor would write |
 | `util/harness.rs` | runs the cases in several processes |
-| `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600` |
+| `../fuzz` | fuzzers with libFuzzer: `fuzz/run.sh decompress 600`. In `pieces`, the input also says where the stream is cut |
 
 ## Settings
 
@@ -69,8 +77,9 @@ the same kind of match finders: those for AVX2, for NEON, or for all other CPUs.
 AVX2 and NEON.
 
 `tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. With 4 cores, it takes about
-20 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 3 to 4 for each of the others.
-`tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
+21 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 12 for each of the others. Every match
+finder has its turn there, but the best level only in tests of its own. `tests/i686.sh` runs all tests as a 32-bit program. Both
+include the unit tests in `src/`.
 
 Some unsafe code never runs in Miri: the loop that decodes in ten places at once, which is assembly, the code for 64-bit ARM, the
 questions to the CPU about its features, and the C interface. The other tests run all of that on real CPUs, with inputs and

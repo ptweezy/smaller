@@ -71,7 +71,9 @@ fn run<F: Fn(&mut Tester)>(name: &'static str, count: u64, f: F) {
         return run_here(name, 0..count, 1, &f);
     }
 
-    let parts = count.min(jobs() as u64);
+    // Tests take the levels in turn, and the best one takes much longer than all others. So the number of parts must not have a
+    // factor in common with the number of levels, or a few parts would have all the work.
+    let parts = (jobs().max(11) as u64..).find(|n| [2, 3, 5, 7].iter().all(|p| n % p != 0)).unwrap().min(count);
     let results = std::thread::scope(|s| {
         let parts: Vec<_> = (0..parts).map(|k| s.spawn(move || run_part(name, k, parts))).collect();
         parts.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()

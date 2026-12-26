@@ -178,8 +178,9 @@ impl FastArm {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, &mut |b, found, _| {
+        batches::compress(step == 1, stream, space, &mut |b, found, _| {
             let to = b.limit.min(b.from + BATCH);
+            let step = if b.table { 1 } else { step };
             let count = prof!(find, find(step, b, shift.wrapping_add(b.base as u32), to, table, work));
             count!(rounds, (to - b.from).div_ceil(8 * step));
             count!(hits, count);
@@ -198,7 +199,7 @@ impl FastArm {
 
 #[inline(never)]
 fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, work: &mut Work) -> usize {
-    neon::find(Neon::get(), step, b.window, base, b.from..to, table, work)
+    neon::find(Neon::get(), step, b, base, to, table, work)
 }
 #[inline(never)]
 fn compare(w: &Window, step: usize, count: usize, hits: &mut Hits) {

@@ -1,17 +1,28 @@
 //! Each stage against simple code for the same, for all kinds of CPUs
-use super::super::ALONE;
 use super::super::tests::Random;
+use super::super::{ALONE, BEST};
 use super::find::*;
 use super::simd::*;
 use super::*;
-use crate::{Compressor, Decompressor, Flush, Format, MAX_LEVEL, StreamCompressor};
+use crate::mem::{Junk, spoil};
+use crate::{Compressor, Decompressor, Flush, Format, StreamCompressor};
 use std::format;
 use std::vec;
 use std::vec::Vec;
 
+impl Middle {
+    /// Puts junk into all that an earlier stream may have changed. The last position of a whole chunk gets compared with the
+    /// entry behind it, where there always is a 0.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        assert!(self.found.offset[CHUNK..].iter().all(|&offset| offset == 0));
+        spoil(self, junk);
+        self.found.offset[CHUNK..].fill(0);
+    }
+}
+
 /// The middle levels. In Miri, one of them has to be enough.
 fn levels() -> core::ops::RangeInclusive<u32> {
-    ALONE + 4..=if cfg!(miri) { ALONE + 4 } else { ALONE + MAX_LEVEL }
+    ALONE + 4..=if cfg!(miri) { ALONE + 4 } else { ALONE + BEST - 1 }
 }
 
 /// Runs `f` with what this CPU can do, and with loops. In Miri, it can do nothing in one round, and more in another one.

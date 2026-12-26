@@ -436,7 +436,7 @@ impl Path {
                 (ends[i], offsets[i]) = (at.wrapping_add(end as u32), offset as u32 + 1);
             }
         }
-        lists.add(more);
+        lists.count = (lists.count + more).min(LIST);
     }
 
     /// Where the best step from a position ends, and the offset of the match - 1

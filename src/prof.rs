@@ -22,7 +22,7 @@ mod counters {
     counters!(tables header scan lanes meet replay single total blocks single_out steps fixes meets failed useful
         rounds segments hash lookup hits last measure choose walk literals lengths codes write select look_up
         check compare extend rate put anchors runs limits encode copy offsets ends price path prices full front
-        after_match extended forward back longs matches long_matches search prepare count join list roots
+        after_match extended forward back longs matches long_matches search lists prepare count join list roots
         matched begin schedule find trace collect tokens starts);
 
     /// Not `fetch_add`, which would cost much more. With several threads, some events can get lost.
