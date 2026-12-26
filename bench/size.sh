@@ -3,7 +3,7 @@
 # Raise a limit only for something that is worth its size, and say in the commit what it gains.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# The goal is 72000 on x86-64 and 60000 on 64-bit ARM: see docs/design.md. All parts are being made smaller, and these limits go
+# The goal is 72000 on x86-64 and 60000 on 64-bit ARM: see docs/design.md. All parts are being made smaller now, and these limits go
 # down with every step.
 case $(uname -sm) in
 "Linux x86_64") limit=76400;;

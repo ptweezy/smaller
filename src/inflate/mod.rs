@@ -46,6 +46,8 @@ mod single;
 mod step_bits;
 mod store;
 mod tables;
+#[cfg(test)]
+mod tests;
 
 /// Why decompression failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

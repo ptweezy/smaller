@@ -1,5 +1,6 @@
 //! Compression: match finders, and [`block`], which turns their matches into bits
 mod batches;
+mod best;
 mod bits;
 mod block;
 mod codes;
@@ -22,7 +23,7 @@ mod stream;
 mod table;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tokens;
 mod write;
 #[cfg(feature = "std")]
@@ -33,11 +34,14 @@ use crate::checksum::{adler32, crc32};
 use crate::common::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::cpu::Avx2;
+#[cfg(test)]
+use crate::mem::{Junk, Zeroable, spoil};
 use crate::mem::{Own, get, grow, own};
 use CompressError::NoMemory;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use best::Best;
 use bits::{BitWriter, Bits};
 use block::{HISTORY, Memory, STORED_MAX, Segment, Stream, list_for, store, write_few};
 use core::mem::{forget, replace};
@@ -60,7 +64,9 @@ pub use writer::CompressWriter;
 /// Stores the data without compressing it
 pub const MIN_LEVEL: u32 = 0;
 /// The highest level
-pub const MAX_LEVEL: u32 = 8;
+pub const MAX_LEVEL: u32 = 10;
+/// From this one on, only [`best`] is used, for inputs of any size.
+const BEST: u32 = 9;
 
 /// Why there is no compressed data
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +110,8 @@ impl From<NoSpace> for CompressError {
 /// Compresses any number of buffers with one level.
 ///
 /// It gets its memory when it first needs it, and keeps it for the next buffers, so a new one costs nothing. That is up to 1.1 MB
-/// at levels 1 to 3, and 1.6 MB from level 4 on. If no input has more than 1 KB, it's 0.2 MB.
+/// at levels 1 to 3, and 1.6 MB from level 4 on. If no input has more than 1 KB, it's 0.2 MB. Level 9 needs about 40 bytes for
+/// each one of the input, but never more than 55 MB.
 pub struct Compressor {
     level: u32,
     /// For small inputs
@@ -140,6 +147,7 @@ enum Finder {
     #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
     FastPlain(Box<FastPlain>, bool),
     Middle(middle::Cpu, Box<Middle>, &'static middle::Effort),
+    Best(Option<middle::Cpu>, Box<Best>, &'static best::Effort),
     #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
     MiddlePlain(Box<MiddlePlain>, &'static middle_plain::Effort),
 }
@@ -171,6 +179,10 @@ impl Finder {
     fn new(number: u32) -> Option<Finder> {
         let plain = cfg!(test) && number > PLAIN;
         let level = (if cfg!(test) { number % ALONE } else { number }).clamp(1, MAX_LEVEL) as usize;
+        if level >= BEST as usize {
+            let cpu = middle::Cpu::get().filter(|_| !plain && level == BEST as usize);
+            return Some(Finder::Best(cpu, Best::new()?, &best::LEVELS[level - BEST as usize]));
+        }
         if let Some(cpu) = middle::Cpu::get()
             && !plain
         {
@@ -195,7 +207,7 @@ impl Finder {
 impl Compressor {
     /// Returns `None` if there is no such level. This doesn't allocate anything yet.
     pub fn new(level: u32) -> Option<Compressor> {
-        let in_tests = cfg!(test) && level < PLAIN + ALONE && (1..=MAX_LEVEL).contains(&(level % ALONE));
+        let in_tests = cfg!(test) && level < PLAIN + ALONE && (1..MAX_LEVEL).contains(&(level % ALONE));
         if level > MAX_LEVEL && !in_tests {
             return None;
         }
@@ -240,6 +252,31 @@ impl Compressor {
         (self.seen, self.ready, self.start, self.long, self.least) = (NOBODY, READY, 0, false, LEAST);
     }
 
+    /// Gets all memory that there can be, and puts junk into what earlier streams may have changed. The next stream has to be a
+    /// new one.
+    #[cfg(test)]
+    fn spoil(&mut self, junk: &mut Junk) {
+        let Compressor { level, small, finder, repeats, long, least, memory, constants: _, seen, ready, start } = self;
+        spoil(seen, junk);
+        spoil(ready, junk);
+        spoil(start, junk);
+        spoil(long, junk);
+        spoil(least, junk);
+        memory.spoil(junk);
+        get(small).unwrap().spoil(junk);
+        get(repeats).unwrap().spoil(junk);
+        match finder.get_or_insert_with(|| Finder::new(*level).unwrap()) {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Finder::FastAvx2(_, finder, _) => finder.spoil(junk),
+            #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+            Finder::FastArm(finder, _) => finder.spoil(junk),
+            Finder::FastPlain(finder, _) => finder.spoil(junk),
+            Finder::Middle(_, finder, _) => finder.spoil(junk),
+            Finder::MiddlePlain(finder, _) => finder.spoil(junk),
+            Finder::Best(_, finder, _) => finder.spoil(junk),
+        }
+    }
+
     /// Compresses one segment of a stream. The segments have to follow each other. It always fits if there is room for the
     /// whole segment in stored blocks behind the bits that are in `out` already.
     fn segment(&mut self, mut segment: Segment, out: &mut BitWriter) -> Result<(), CompressError> {
@@ -265,7 +302,7 @@ impl Compressor {
         } else {
             TAKES
         };
-        let small = new <= most && seen >= self.ready && (cfg!(not(test)) || self.level < ALONE);
+        let small = new <= most && seen >= self.ready && self.level < BEST;
         self.seen = if small { SMALL } else { 1 + if new <= TAKES && seen < self.ready { seen } else { 0 } };
         if seen == SMALL && !small && self.ready < 100 {
             self.ready *= 2;
@@ -333,10 +370,19 @@ impl Compressor {
                 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
                 Finder::FastArm(finder, step) => finder.compress(*step, stream)?,
                 #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
-                Finder::FastPlain(finder, two) => finder.compress(*two, stream)?,
+                Finder::FastPlain(finder, two) => {
+                    if !middle::Cpu::ALWAYS {
+                        finder.compress(*two, stream)?;
+                    }
+                }
                 Finder::Middle(cpu, finder, effort) => finder.compress(*cpu, effort, stream)?,
+                Finder::Best(cpu, finder, effort) => finder.compress(*cpu, effort, stream)?,
                 #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
-                Finder::MiddlePlain(finder, effort) => finder.compress(effort, stream)?,
+                Finder::MiddlePlain(finder, effort) => {
+                    if !middle::Cpu::ALWAYS {
+                        finder.compress(effort, stream)?;
+                    }
+                }
             }
         }
         if stream.long {

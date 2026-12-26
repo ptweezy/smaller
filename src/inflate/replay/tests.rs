@@ -320,8 +320,8 @@ fn all_lengths() {
     let Some(block) = Block::flat(&mut r, &mut memory) else { return };
     let before: Vec<u8> = (0..33000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
     let literal = [1 << 6 | NO_OFFSET | 0x41 << 16, 0, offset_x(DUMMY_OFFSET as u32, 0, 0)];
-    // Miri would take 20 minutes for all of them.
-    let steps = if cfg!(miri) { [127, 11] } else { [1, 1] };
+    // Miri would take hours for all of them.
+    let steps = if cfg!(miri) { [255, 13] } else { [1, 1] };
     for len in (3..=258).step_by(steps[0]) {
         let far = [127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768];
         for offset in (1..=70).chain(far).step_by(steps[1]) {
@@ -378,8 +378,9 @@ fn long_ones_at_the_end() {
     let mut memory = Memory::new();
     let Some(block) = Block::flat(&mut r, &mut memory) else { return };
     let before: Vec<u8> = (0..65535u32).map(|i| (i.wrapping_mul(i) >> 9) as u8).collect();
-    for a in [65, 97, 100, 129, 258] {
-        for b in [65, 97, 100, 129, 258] {
+    let lengths: &[usize] = if cfg!(miri) { &[97, 258] } else { &[65, 97, 100, 129, 258] };
+    for &a in lengths {
+        for &b in lengths {
             let mut list: Vec<_> = (0..64).map(|_| block.literal_record(&mut r)).collect();
             list[62] = block.match_record(&mut r, 0, a, 30000).unwrap();
             // (With the same offset, what is copied too much for the first one would be right for this one.)
@@ -388,7 +389,7 @@ fn long_ones_at_the_end() {
                 .map(|i| simple::fields(&block.tables, List::new(&list).records(), i).unwrap())
                 .map(|(_, n, len, _)| n + len)
                 .sum();
-            for room in [size, size + 64, size + 65, size + 1000] {
+            for room in [size, size + 65, size + 64, size + 1000].into_iter().take(if cfg!(miri) { 2 } else { 4 }) {
                 compare(&block.tables, &list, &before[..65535 - size], room, &alloc::format!("lengths {a} and {b}"));
             }
         }

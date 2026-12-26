@@ -2,10 +2,11 @@
 use super::super::batches::REACH;
 use super::super::bits::BitWriter;
 use super::super::block::{HISTORY, Memory};
-use super::super::tests::{Random, check, mixed_input, random_case};
+use super::super::tests::{Random, check, mixed_input, old_positions, random_case};
 use super::super::{ALONE, Compressor, compress_bound};
 use super::*;
 use crate::Format;
+use crate::mem::{Junk, spoil};
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
@@ -56,6 +57,19 @@ fn words(r: &mut Random, size: usize) -> Vec<u8> {
 
 fn noise(r: &mut Random, size: usize) -> Vec<u8> {
     (0..size).map(|_| r.next() as u8).collect()
+}
+
+impl FastAvx2 {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastAvx2 { table, used, lists, space } = self;
+        let order = lists.order;
+        spoil(lists, junk);
+        space.spoil(junk);
+        lists.order = order;
+        lists.start[..AHEAD].fill(0);
+        old_positions(table, used, POSITION_BITS, ROUND, junk);
+    }
 }
 
 /// How often to do something, and how often in Miri

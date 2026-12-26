@@ -38,7 +38,7 @@ zeroable! {
         last: Fours,
         /// Which of the bytes there are the same, from [`FRONT`] bytes in front of the position on
         equal: Fours,
-        /// The offset of the longest match of each position - 1
+        /// The offset of the longest match of each position - 1. Behind a whole chunk, there always is a 0.
         pub(super) offset: List<u16>,
         /// How many of its bytes are the same, up to 8
         pub(super) len: List<u8>,
@@ -97,9 +97,10 @@ impl Found {
                 }
                 let (long, bits) = (used == LONG_STRING, self.enough.min(bits as u32));
                 if long {
-                    prof!(hash, long_hashes(cpu, self, count, bits));
+                    prof!(hash, long_hashes(cpu, &mut self.hash, count, bits));
                 } else {
-                    prof!(hash, hashes(cpu, self, at, count, used, bits));
+                    let bytes = self.window[FRONT + at..].first_chunk().unwrap();
+                    prof!(hash, hashes(cpu, bytes, &mut self.hash, count, used, bits));
                 }
                 prof!(look_up, look_up(cpu, self, number, at, count));
                 prof!(offsets, matches(cpu, self, number > 0, long, at, to, count));
@@ -124,14 +125,13 @@ impl Found {
 simd! {
     /// Where in a table the 3 to 7 bytes at each position belong: the highest bits of a sum of products. If there are 7, one of
     /// them doesn't count.
-    fn hashes(cpu, found: &mut Found, first: usize, count: usize, used: u8, bits: u32) {
-        let bytes = found.window[FRONT + first..].first_chunk().unwrap();
+    pub(super) fn hashes(cpu, bytes: &Bytes, hash: &mut [Half; 2], count: usize, used: u8, bits: u32) {
         let [a, b, c] = [0x7a35, 0xb2ad, if used > 4 { 0x91e7 } else { 0 }].map(|x| cpu.all_16(x));
         let (second, third) = (used as usize / 4 + 1, used as usize - 2);
         // `long_hashes` needs a few more.
         for at in (0..count + 4 * STEP).step_by(S::N) {
             // Every two bytes are a number already, for every other position.
-            for (odd, hash) in found.hash.iter_mut().enumerate() {
+            for (odd, hash) in hash.iter_mut().enumerate() {
                 let word = |n: usize| cpu.load_bytes(bytes, at + odd + n);
                 let sum = cpu.add_16(cpu.times_16(word(0), a), cpu.times_16(word(second), b));
                 let sum = cpu.add_16(sum, cpu.times_16(word(third), c));
@@ -149,9 +149,9 @@ const STEP: usize = 3;
 simd! {
     /// Makes hash values for long strings out of those that the last round had. The candidates of short strings are near, but
     /// often there's a longer match farther away, above all in records with the same few names and numbers.
-    fn long_hashes(cpu, found: &mut Found, count: usize, bits: u32) {
+    pub(super) fn long_hashes(cpu, hash: &mut [Half; 2], count: usize, bits: u32) {
         let factors = [0x7a35, 0xb2ad, 0x91e7].map(|x| cpu.all_16(x));
-        for hash in &mut found.hash {
+        for hash in hash {
             for at in (0..count.div_ceil(2)).step_by(S::N / 2) {
                 let [a, b, c] = [0, 1, 2].map(|n| cpu.times_16(cpu.load_half(hash, at + n * STEP), factors[n]));
                 cpu.store_half(hash, at, cpu.shifted_16(cpu.add_16(cpu.add_16(a, b), c), 16 - bits));

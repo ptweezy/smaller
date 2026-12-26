@@ -1,5 +1,5 @@
-//! What is tested: this crate, or, if the environment variable LIBRARY names one, a shared library with the C interface
-//! of `capi/`.
+//! What is tested: this crate, or, if the environment variable LIBRARY names one, a shared library with the same C
+//! interface (`capi/`, or the old version in C).
 use super::native::Library;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
@@ -337,6 +337,16 @@ pub fn levels() -> std::ops::RangeInclusive<u32> {
     match foreign() {
         None => zmash::MIN_LEVEL..=zmash::MAX_LEVEL,
         Some(_) => 0..=(0..100).take_while(|&l| Compressor::new(l).is_some()).last().unwrap(),
+    }
+}
+/// Large inputs are smaller by this factor, because the best level is slow, above all with debug assertions.
+pub fn less(level: u32) -> usize {
+    if level <= 8 {
+        1
+    } else if cfg!(debug_assertions) {
+        16
+    } else {
+        4
     }
 }
 pub fn compress_bound(format: Format, len: usize) -> usize {

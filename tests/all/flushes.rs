@@ -71,7 +71,7 @@ fn large_streams() {
     random_cases(12 * levels(), |t| {
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = new(t, format) else { return };
-        let n = 100_000 + t.rng.skewed(3_000_000);
+        let n = (100_000 + t.rng.skewed(3_000_000)) / subject::less((t.case % levels()) as u32);
         let plain = data::any(&mut t.rng, n);
         let mut before: Option<Vec<u8>> = None;
         for flush in [0, 0, 1 + t.rng.skewed(100)] {
@@ -217,7 +217,7 @@ fn used_or_new() {
         // Without SIMD, there are other match finders.
         subject::limit_features(t.rng.pick(&[!0, 0]));
         let Some(mut used) = new(t, Format::Raw) else { return subject::limit_features(!0) };
-        for round in 0..4 {
+        for round in 0..(4 / subject::less((t.case % levels()) as u32)).max(1) {
             let n = t.rng.pick(&[300, 5000, 70_000, 250_000]);
             let max = t.rng.pick(&[40, 1000, 70_000, 200_000]);
             let plain = data::any(&mut t.rng, n);

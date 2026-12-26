@@ -714,29 +714,32 @@ mod tests {
                     for i in first..last {
                         let b = peek(&data, pos[k]);
                         let step = t.step(b);
-                        let mut bits = step.as_ref().map_or(1, |s| s.bits);
-                        let mut literals = step.as_ref().map_or(Vec::new(), |s| s.literals[..s.num_literals].to_vec());
+                        let is_valid = step.len == 0 || step.offset != 0;
+                        let mut bits = if is_valid { step.bits } else { 1 };
+                        let mut literals = (step.entry >> 16).to_le_bytes()[..step.num_literals].to_vec();
                         // With literals that fit in an entry, there can be another one.
                         if MORE_LITERALS
-                            && let Ok(Step { len: 0, end: false, bits: 1..=12, .. }) = step
-                            && let Some(e) = t.codes.litlen().find(b >> bits)
+                            && let Step { len: 0, num_literals: 1.., bits: 1..=12, .. } = step
+                            && let (e, _) = t.codes.litlen().find(&[], b >> bits)
                             && let (literal, n @ 1..=8, 1) = ((e >> 16) as u8, e & 63, e >> 6 & 3)
                         {
                             literals.push(literal);
                             bits += n;
                         }
-                        let expected = outputs.after(|out, at| match &step {
-                            Err(_) => End::Other,
-                            Ok(s) if s.end => End::Block,
-                            Ok(s) => {
-                                let start = *at + literals.len();
-                                out[*at..start].copy_from_slice(&literals);
-                                *at = start + s.len;
-                                for i in start..*at {
-                                    out[i] = out[i - s.offset];
-                                }
-                                End::Done
+                        let expected = outputs.after(|out, at| {
+                            if !is_valid {
+                                return End::Other;
                             }
+                            let start = *at + literals.len();
+                            out[*at..start].copy_from_slice(&literals);
+                            if start + step.len == *at {
+                                return End::Block;
+                            }
+                            *at = start + step.len;
+                            for i in start..*at {
+                                out[i] = out[i - step.offset];
+                            }
+                            End::Done
                         });
                         let found = outputs.after(|out, at| {
                             let max = out.len();

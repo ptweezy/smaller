@@ -48,7 +48,7 @@ typedef enum {
 typedef struct zmash_compressor zmash_compressor;
 
 #define ZMASH_MIN_LEVEL 0
-#define ZMASH_MAX_LEVEL 8
+#define ZMASH_MAX_LEVEL 10
 
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is small
  * and costs next to nothing. It gets its memory when it first needs it, and

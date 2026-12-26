@@ -26,8 +26,10 @@ mod find;
 mod long;
 mod path;
 mod price;
+mod rows;
 #[cfg(test)]
 mod tests;
+mod ways;
 
 use super::NoSpace;
 use super::block::{BLOCK_MAX, Lengths, Matches, Segment, Stream};
@@ -39,7 +41,9 @@ use find::Found;
 use long::Longs;
 use path::Path;
 use price::{Priced, Prices};
+pub(crate) use rows::{REGION, Rows, Spread};
 pub(crate) use simd::Cpu;
+pub(crate) use ways::{Costs, Known, LENGTHS, LONGEST, NEVER, Ways};
 
 /// Paths are computed for so many segments at the same time, independently of each other.
 const LANES: usize = 32;

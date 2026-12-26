@@ -161,10 +161,11 @@ impl Code {
             masks[1] = only | if only < 2 { 3 } else { only >> 1 };
         }
         // Numbers in the place of `smooth`, so that the compiler doesn't write down the loop for each value of it
-        let (holes, more) = if smooth { (!0, 24) } else { (0, -1 << 30) };
-        let (mut symbols, mut runs, mut total) = (0, 0, 0);
-        // The latest run: where it starts and ends, and limits for the next count
-        let (mut start, mut end, mut top, mut bottom) = (0, u32::MAX, 0, 0);
+        let (holes, more) = if smooth { (!0, 24) } else { (0, -1i64 << 30) };
+        // The number of symbols is in the upper half of that of the runs, because there are few registers.
+        let (mut runs, mut total) = (0, 0);
+        // The latest run: where it starts and ends, and its least and its largest count
+        let (mut start, mut end, mut low, mut high) = (0, 1 << 30, 0, 0);
         for (i, group) in groups.iter().enumerate() {
             let [before, now, after] = [i, i + 1, i + 2].map(|i| masks[i % 16]);
             let mut rest = now | fill_holes(before, now, after) & holes;
@@ -172,21 +173,21 @@ impl Code {
                 let k = rest.trailing_zeros();
                 rest &= rest - 1;
                 let (symbol, count) = (32 * i as u32 + k, group[k as usize % 32]);
-                // Two counts belong together if 4 times the larger one is at most 5 times the other one plus 24.
-                let (four, five) = (4 * count as i32, 5 * count as i32 + more);
-                let new = (symbol != end) | (four > top) | (five < bottom);
-                top = select_unpredictable(new, five, top.min(five));
-                bottom = select_unpredictable(new, four, bottom.max(four));
+                // Counts belong together if 4 times the largest one is at most 5 times the least one plus 24.
+                (low, high) = (low.min(count), high.max(count));
+                let gap = ((symbol ^ end) as i64) << 32;
+                let new = gap + 4 * high as i64 > 5 * low as i64 + more;
+                low = select_unpredictable(new, count, low);
+                high = select_unpredictable(new, count, high);
                 start = select_unpredictable(new, symbol, start);
                 end = symbol + 1;
-                runs += new as usize;
+                runs += new as usize + (1 << 16);
                 let run = &mut found[runs % ROOM];
-                symbols += 1;
                 total += count;
                 (run[0], run[1], run[2]) = (start, end, total);
             }
         }
-        (symbols, runs, total)
+        ((runs >> 16) as u32, runs % (1 << 16), total)
     }
 
     /// Turns the runs into parts, now that everything is known. Returns the size of all codewords together.
@@ -235,13 +236,14 @@ impl Code {
         &self.parts[1..][..self.part_count % ROOM]
     }
 
-    /// The length of each codeword from this symbol on, and 0 for unused symbols
+    /// Writes down the length of the codeword of each used symbol.
     #[inline(never)]
-    #[allow(dead_code)] // for the high levels
-    pub(crate) fn lengths(&self, first: usize, lens: &mut [u8]) {
-        lens.fill(0);
+    pub(crate) fn lengths(&self, lens: &mut [u8; ROOM]) {
         for &[start, end, len, _] in self.parts() {
-            lens[start as usize - first..end as usize - first].fill(len as u8);
+            for symbol in start..end {
+                no_unrolling();
+                lens[symbol as usize % ROOM] = len as u8;
+            }
         }
     }
 }

@@ -254,6 +254,12 @@ fn compressible(r: &mut Rng) -> Vec<u8> {
     while unit.len() < MEGABYTE {
         let (n, b) = (r.skewed(3000), r.byte());
         unit.extend((0..n).map(|i| if i % 50 < 40 { b } else { i as u8 }));
+        // The encoder treats long runs of literals differently.
+        if r.one_in(8) {
+            let mut noise = vec![0; r.below(1000)];
+            r.fill(&mut noise);
+            unit.extend(noise);
+        }
     }
     unit.truncate(MEGABYTE);
     unit

@@ -23,6 +23,13 @@ pub(crate) enum Cpu {
 }
 
 impl Cpu {
+    /// Whether that's one of these on every CPU that this is compiled for, so that nobody needs the code for others. Tests do.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    pub(crate) const ALWAYS: bool = Avx2::ALWAYS && cfg!(not(test));
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[allow(dead_code)]
+    pub(crate) const ALWAYS: bool = false;
+
     /// What this CPU can do
     #[allow(dead_code)] // On x86-64, only the tests ask this way.
     pub(crate) fn get() -> Option<Cpu> {
@@ -148,6 +155,7 @@ pub(super) trait Simd: Copy + Into<Cpu> {
     /// `a` where the mask is 255, and `b` where it's 0
     fn choose(self, mask: Self::V, a: Self::V, b: Self::V) -> Self::V;
     fn max(self, a: Self::V, b: Self::V) -> Self::V;
+    fn min(self, a: Self::V, b: Self::V) -> Self::V;
     /// A table of 16 bytes for the next function
     fn table(self, x: &[u8; 16]) -> Self::V;
     /// Replaces each number below 16 by the table's entry for it.
@@ -202,6 +210,33 @@ pub(super) trait Simd: Copy + Into<Cpu> {
     fn two_parts(self, from: &List<u8>, at: usize, next: usize) -> Self::V;
     /// Mixes the bytes of two registers like cards, each half of a large register alone.
     fn mixed(self, a: Self::V, b: Self::V) -> [Self::V; 2];
+
+    /// The first N numbers
+    fn first_16(self, from: &[u16; 32]) -> [Self::V; 2];
+    /// How many ones each of the first N numbers has from bit 16 on, and how many from bit 15 down, up to the first zero
+    fn runs(self, from: &[u32; 32]) -> [Self::V; 2];
+
+    /// A row of 16 numbers fills one register, or two.
+    fn row_16(self, from: &[u16; 16], part: usize) -> Self::V;
+    fn set_row_16(self, to: &mut [u16; 16], part: usize, v: Self::V);
+    /// The bytes of one half of a row, times 32, for those numbers. 128 and more become the highest ones that there are.
+    fn wide(self, from: &Row, half: usize, part: usize) -> Self::V;
+    /// Limited sums and differences, and the lower number
+    fn plus_16(self, a: Self::V, b: Self::V) -> Self::V;
+    fn minus_16(self, a: Self::V, b: Self::V) -> Self::V;
+    fn min_16(self, a: Self::V, b: Self::V) -> Self::V;
+
+    /// Puts a number in front of three others, and returns by how much it is above the nearest one of the four that were there.
+    fn push_4(self, set: &mut [u32; 4], new: u32) -> u32;
+    /// The same, but gives all four distances - 1, or 65535 for larger ones.
+    fn push_set(self, set: &mut [u32; 4], new: u32, by: &mut [u16; 4]);
+    /// N / 8 sets of four numbers
+    fn sets(self, from: &[[u16; 4]; 4]) -> Self::V;
+    fn store_sets(self, to: &mut [[u16; 4]; 4], v: Self::V);
+    /// The numbers of each set in all other orders that bring each of them to each place once
+    fn turned(self, sets: Self::V) -> [Self::V; 3];
+    /// The lowest number of each set
+    fn lowest(self, sets: [Self::V; 4]) -> Self::V;
 }
 
 /// So many entries of a list from `at` on
@@ -231,6 +266,12 @@ fn half_part<const M: usize>(list: &Half, at: usize) -> &[u16; M] {
 fn half_part_mut<const M: usize>(list: &mut Half, at: usize) -> &mut [u16; M] {
     const { assert!(M <= 16) };
     list[at % PIECE..].first_chunk_mut().unwrap()
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn four(all: u64) -> [u16; 4] {
+    [all as u16, (all >> 16) as u16, (all >> 32) as u16, (all >> 48) as u16]
 }
 
 /// For CPUs without a good instruction for it
@@ -311,6 +352,7 @@ mod avx2 {
     fn without(a: V, b: V) -> V { _mm256_andnot_si256(b, a) }
     fn choose(mask: V, a: V, b: V) -> V { _mm256_blendv_epi8(b, a, mask) }
     fn max(a: V, b: V) -> V { _mm256_max_epu8(a, b) }
+    fn min(a: V, b: V) -> V { _mm256_min_epu8(a, b) }
     fn table(x: &[u8; 16]) -> V { two(x, x) }
     fn look_up_16(table: V, x: V) -> V { _mm256_shuffle_epi8(table, x) }
     fn add(a: V, b: V) -> V { _mm256_add_epi8(a, b) }
@@ -403,6 +445,69 @@ mod avx2 {
     }
     fn two_parts(from: &List<u8>, at: usize, next: usize) -> V { two::<[u8; 16]>(part(from, at), part(from, next)) }
     fn mixed(a: V, b: V) -> [V; 2] { [_mm256_unpacklo_epi8(a, b), _mm256_unpackhi_epi8(a, b)] }
+    fn first_16(from: &[u16; 32]) -> [V; 2] {
+        let from = from.as_chunks::<16>().0;
+        [load256(&from[0]), load256(&from[1])]
+    }
+    fn row_16(from: &[u16; 16], _part: usize) -> V { load256(from) }
+    fn set_row_16(to: &mut [u16; 16], _part: usize, v: V) { store256(to, v) }
+    fn wide(from: &Row, half: usize, _part: usize) -> V {
+        _mm256_slli_epi16::<5>(_mm256_cvtepi8_epi16(load128(&from.as_chunks::<16>().0[half % 2])))
+    }
+    fn plus_16(a: V, b: V) -> V { _mm256_adds_epu16(a, b) }
+    fn minus_16(a: V, b: V) -> V { _mm256_subs_epu16(a, b) }
+    fn min_16(a: V, b: V) -> V { _mm256_min_epu16(a, b) }
+    fn push_4(set: &mut [u32; 4], new: u32) -> u32 {
+        let (old, new) = (load128(set), _mm_set1_epi32(new as i32));
+        store128(set, _mm_alignr_epi8::<12>(old, new));
+        let by = _mm_sub_epi32(new, old);
+        let by = _mm_min_epu32(by, _mm_unpackhi_epi64(by, by));
+        _mm_cvtsi128_si32(_mm_min_epu32(by, _mm_shuffle_epi32::<1>(by))) as u32
+    }
+    fn push_set(set: &mut [u32; 4], new: u32, by: &mut [u16; 4]) {
+        let (old, new) = (load128(set), _mm_set1_epi32(new as i32));
+        store128(set, _mm_alignr_epi8::<12>(old, new));
+        let all = _mm_sub_epi32(_mm_add_epi32(new, _mm_set1_epi32(-1)), old);
+        let all = _mm_min_epu32(all, _mm_set1_epi32(0xffff));
+        *by = four(_mm_cvtsi128_si64(_mm_packus_epi32(all, all)) as u64);
+    }
+    fn sets(from: &[[u16; 4]; 4]) -> V { load256(from.as_flattened().first_chunk::<16>().unwrap()) }
+    fn store_sets(to: &mut [[u16; 4]; 4], v: V) { store256(to.as_flattened_mut().first_chunk_mut::<16>().unwrap(), v) }
+    fn turned(x: V) -> [V; 3] {
+        let a = _mm256_shuffle_epi8(x, both([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]));
+        [a, _mm256_shuffle_epi32::<0xb1>(x), _mm256_shuffle_epi32::<0xb1>(a)]
+    }
+    fn lowest(x: [V; 4]) -> V {
+        let [a, b, c, d] = x.map(|x| {
+            let x = _mm256_min_epu16(x, _mm256_srli_epi64::<32>(x));
+            _mm256_and_si256(_mm256_min_epu16(x, _mm256_srli_epi64::<16>(x)), _mm256_set1_epi64x(0xffff))
+        });
+        let all = _mm256_packus_epi32(_mm256_packus_epi32(a, b), _mm256_packus_epi32(c, d));
+        _mm256_permutevar8x32_epi32(all, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+    }
+    fn runs(from: &[u32; 32]) -> [V; 2] {
+        // Registers with the first bytes of all numbers, their second ones and so on
+        let (from, bytes) = (from.as_chunks::<8>().0, both([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]));
+        let part = |i: usize| _mm256_shuffle_epi8(load256(&from[i]), bytes);
+        let (a, b, c, d) = (part(0), part(1), part(2), part(3));
+        let (ab, cd) = (_mm256_unpacklo_epi32(a, b), _mm256_unpacklo_epi32(c, d));
+        let (first, second) = (_mm256_unpacklo_epi64(ab, cd), _mm256_unpackhi_epi64(ab, cd));
+        let (ab, cd) = (_mm256_unpackhi_epi32(a, b), _mm256_unpackhi_epi32(c, d));
+        let (third, last) = (_mm256_unpacklo_epi64(ab, cd), _mm256_unpackhi_epi64(ab, cd));
+        // Only if the first 4 bits are all ones, the number for the next ones is the lower one.
+        let half = _mm256_set1_epi8(15);
+        let nibbles = |x: V| (_mm256_and_si256(x, half), _mm256_and_si256(_mm256_srli_epi16::<4>(x), half));
+        let run = |[a, b]: [V; 2], tables: [V; 2]| _mm256_min_epu8(_mm256_shuffle_epi8(tables[0], a), _mm256_shuffle_epi8(tables[1], b));
+        let up = [both([0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0, 127]), both([4, 5, 4, 6, 4, 5, 4, 7, 4, 5, 4, 6, 4, 5, 4, 8])];
+        let down = [both([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 127]), both([4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8])];
+        let more = |a: V, b: V| _mm256_add_epi8(a, _mm256_and_si256(b, _mm256_cmpeq_epi8(a, _mm256_set1_epi8(8))));
+        let in_order = |x: V| _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        let ((a, b), (c, d)) = (nibbles(third), nibbles(last));
+        let behind = more(run([a, b], up), run([c, d], up));
+        let ((a, b), (c, d)) = (nibbles(second), nibbles(first));
+        let front = more(run([b, a], down), run([d, c], down));
+        [in_order(behind), in_order(front)]
+    }
     }
 }
 
@@ -460,6 +565,7 @@ mod neon {
     fn without(x: V, y: V) -> V { vbicq_u8(x, y) }
     fn choose(mask: V, x: V, y: V) -> V { vbslq_u8(mask, x, y) }
     fn max(x: V, y: V) -> V { vmaxq_u8(x, y) }
+    fn min(x: V, y: V) -> V { vminq_u8(x, y) }
     fn table(x: &[u8; 16]) -> V { load128(x) }
     fn look_up_16(table: V, x: V) -> V { vqtbl1q_u8(table, x) }
     fn add(x: V, y: V) -> V { vaddq_u8(x, y) }
@@ -529,6 +635,50 @@ mod neon {
     }
     fn two_parts(from: &List<u8>, at: usize, _next: usize) -> V { load128::<[u8; 16]>(part(from, at)) }
     fn mixed(x: V, y: V) -> [V; 2] { [vzip1q_u8(x, y), vzip2q_u8(x, y)] }
+    fn first_16(from: &[u16; 32]) -> [V; 2] {
+        let from = from.as_chunks::<8>().0;
+        [load128(&from[0]), load128(&from[1])]
+    }
+    fn row_16(from: &[u16; 16], part: usize) -> V { load128(&from.as_chunks::<8>().0[part % 2]) }
+    fn set_row_16(to: &mut [u16; 16], part: usize, v: V) { store128(&mut to.as_chunks_mut::<8>().0[part % 2], v) }
+    fn wide(from: &Row, half: usize, part: usize) -> V {
+        let from = u64::from_le_bytes(from.as_chunks().0[(2 * half + part) % 4]);
+        self::b(vreinterpretq_u16_s16(vshll_n_s8::<5>(vcreate_s8(from))))
+    }
+    fn plus_16(x: V, y: V) -> V { self::b(vqaddq_u16(u(x), u(y))) }
+    fn minus_16(x: V, y: V) -> V { self::b(vqsubq_u16(u(x), u(y))) }
+    fn min_16(x: V, y: V) -> V { self::b(vminq_u16(u(x), u(y))) }
+    fn push_4(set: &mut [u32; 4], new: u32) -> u32 {
+        let (old, new) = (load128_32(set), vdupq_n_u32(new));
+        store128_32(set, vextq_u32::<3>(new, old));
+        vminvq_u32(vsubq_u32(new, old))
+    }
+    fn push_set(set: &mut [u32; 4], new: u32, by: &mut [u16; 4]) {
+        let (old, new) = (load128_32(set), vdupq_n_u32(new));
+        store128_32(set, vextq_u32::<3>(new, old));
+        let all = vget_lane_u64::<0>(vreinterpret_u64_u16(vqmovn_u32(vaddq_u32(new, vmvnq_u32(old)))));
+        *by = four(all);
+    }
+    fn sets(from: &[[u16; 4]; 4]) -> V { load128(from.as_flattened().first_chunk::<8>().unwrap()) }
+    fn store_sets(to: &mut [[u16; 4]; 4], v: V) { store128(to.as_flattened_mut().first_chunk_mut::<8>().unwrap(), v) }
+    fn turned(x: V) -> [V; 3] {
+        let a = self::b(vrev32q_u16(u(x)));
+        let swap = |x| vreinterpretq_u8_u32(vrev64q_u32(vreinterpretq_u32_u8(x)));
+        [a, swap(x), swap(a)]
+    }
+    fn lowest(x: [V; 4]) -> V {
+        let [a, b, c, d] = x.map(|x| u(x));
+        self::b(vpminq_u16(vpminq_u16(a, b), vpminq_u16(c, d)))
+    }
+    fn runs(from: &[u32; 32]) -> [V; 2] {
+        let from = from.as_chunks::<4>().0;
+        let part = |i: usize| u(load128(&from[i]));
+        let (a, b, c, d) = (part(0), part(1), part(2), part(3));
+        // The upper halves of all numbers with their bits in reverse, and then the lower ones
+        let behind = |a, b| vclzq_u16(vmvnq_u16(u(vrev16q_u8(vrbitq_u8(self::b(vuzp2q_u16(a, b)))))));
+        let front = |a, b| vclzq_u16(vmvnq_u16(vuzp1q_u16(a, b)));
+        [vuzp1q_u8(self::b(behind(a, b)), self::b(behind(c, d))), vuzp1q_u8(self::b(front(a, b)), self::b(front(c, d)))]
+    }
     }
 }
 
@@ -635,6 +785,9 @@ pub(super) mod loops {
         fn max(self, a: V, b: V) -> V {
             each(|i| a[i].max(b[i]))
         }
+        fn min(self, a: V, b: V) -> V {
+            each(|i| a[i].min(b[i]))
+        }
         fn table(self, x: &[u8; 16]) -> V {
             *x
         }
@@ -724,6 +877,54 @@ pub(super) mod loops {
         }
         fn mixed(self, a: V, b: V) -> [V; 2] {
             [0, 8].map(|half| each(|i| if i % 2 == 0 { a[half + i / 2] } else { b[half + i / 2] }))
+        }
+        fn first_16(self, from: &[u16; 32]) -> [V; 2] {
+            pair(|i| from[i])
+        }
+        fn row_16(self, from: &[u16; 16], part: usize) -> V {
+            each_16(|i| from[part % 2 * 8 + i])
+        }
+        fn set_row_16(self, to: &mut [u16; 16], part: usize, v: V) {
+            for (i, to) in to.as_chunks_mut::<8>().0[part % 2].iter_mut().enumerate() {
+                *to = get(&v, i);
+            }
+        }
+        fn wide(self, from: &Row, half: usize, part: usize) -> V {
+            each_16(|i| (from[16 * half + 8 * part + i] as i8 as u16) << 5)
+        }
+        fn plus_16(self, a: V, b: V) -> V {
+            each_16(|i| get(&a, i).saturating_add(get(&b, i)))
+        }
+        fn minus_16(self, a: V, b: V) -> V {
+            each_16(|i| get(&a, i).saturating_sub(get(&b, i)))
+        }
+        fn min_16(self, a: V, b: V) -> V {
+            each_16(|i| get(&a, i).min(get(&b, i)))
+        }
+        fn push_4(self, set: &mut [u32; 4], new: u32) -> u32 {
+            let [a, b, c, d] = *set;
+            *set = [new, a, b, c];
+            [a, b, c, d].map(|old| new.wrapping_sub(old)).into_iter().min().unwrap()
+        }
+        fn push_set(self, set: &mut [u32; 4], new: u32, by: &mut [u16; 4]) {
+            let [a, b, c, d] = *set;
+            *by = [a, b, c, d].map(|old| new.wrapping_sub(old).wrapping_sub(1).min(0xffff) as u16);
+            *set = [new, a, b, c];
+        }
+        fn sets(self, from: &[[u16; 4]; 4]) -> V {
+            each_16(|i| from[i / 4][i % 4])
+        }
+        fn store_sets(self, to: &mut [[u16; 4]; 4], v: V) {
+            (0..8).for_each(|i| to[i / 4][i % 4] = get(&v, i));
+        }
+        fn turned(self, x: V) -> [V; 3] {
+            [1, 2, 3].map(|by| each_16(|i| get(&x, i ^ by)))
+        }
+        fn lowest(self, sets: [V; 4]) -> V {
+            each_16(|i| (0..4).map(|j| get(&sets[i / 2], i % 2 * 4 + j)).min().unwrap())
+        }
+        fn runs(self, from: &[u32; 32]) -> [V; 2] {
+            [each(|i| (from[i] >> 16).trailing_ones() as u8), each(|i| (from[i] << 16).leading_ones() as u8)]
         }
     }
 }
