@@ -29,8 +29,8 @@ use super::single::{self, Output};
 use super::step_bits::STEP_MAX;
 use super::store::{BATCH, GROUP, STRIDE, Store, help, walk};
 use super::tables::*;
-use crate::mem::get;
-use alloc::boxed::Box;
+use crate::common::part;
+use crate::mem::Reused;
 use core::hint::black_box;
 
 pub(super) const LANES: usize = 10;
@@ -49,25 +49,26 @@ const IN_STEP: u32 = 32;
 /// If a lane goes on for so many steps without meeting the next one, this counts as a failure, and again after every batch.
 const LATE: u32 = 200;
 const FAILURES_MAX: u32 = 2;
-/// Less than this isn't worth it, in bits of the input. (On Neoverse N2, it takes four times as much as elsewhere.) If the lanes don't have
-/// their memory yet and this could be the only use of it, it has to be more, because new memory takes time.
+/// Less than this isn't worth it, in bits of the input. (On Neoverse N2, it takes six times as much as elsewhere.)
 const INPUT_MIN: u64 = if ARM_SERVER { 48 << 10 } else { 8 << 10 };
-pub(super) const INPUT_MIN_NEW: u64 = 64 << 10;
 /// Neither are blocks that probably have less bits than this. They start without lanes, which take over if a block turns out to
 /// be longer. That is checked whenever there is so much more output.
 const BLOCK_MIN: u64 = if ARM_SERVER { 62 << 10 } else { LARGE_MIN };
 const PART: usize = 4096;
 /// The shortest round
 const ROUND_MIN: u64 = 8 << 10;
-/// From so many bits on, a block is worth the larger tables, with two symbols in many entries.
+/// From so many bits on, a block is worth the larger tables, with two symbols in many entries. On ARM CPUs without lanes, it has to be
+/// twice as long.
 const LARGE_MIN: u64 = 12 << 10;
 /// A block with less steps isn't worth it, either.
 const USEFUL_MIN: u32 = 500;
+/// So many steps in vain are all right.
+const DEBT_MAX: u32 = 1 << 18;
 
 zeroable! {
     /// Everything that the lanes write
     #[repr(C, align(64))]
-    pub(super) struct Lanes {
+    pub(crate) struct Lanes {
         store: Store,
         /// The end of the input, if the loop needs a copy of it
         window: Window,
@@ -103,8 +104,9 @@ impl State {
     }
 }
 
-/// A part of the block that one lane decodes
+/// A part of the block that one lane decodes. (With 32 bytes, its address takes less code.)
 #[derive(Clone, Copy)]
+#[repr(align(32))]
 struct Segment {
     lane: u32,
     /// Its records are those from number `step` to `last` of the lane. They go from bit `pos` to `end`. Once the segment in
@@ -185,7 +187,6 @@ impl Round {
 
     /// Gives a lane something to do: the segment in front of `next`, from bit `pos` on, with records from `step` on. The caller
     /// makes sure that there aren't too many segments.
-    #[inline(never)]
     fn start(&mut self, lane: u32, step: u32, pos: u32, next: u32) {
         let (k, goal, num) = (lane as usize % 16, self.at(next).pos, self.num);
         *self.at(num) = Segment { lane, step, last: 0, pos, end: 0, next };
@@ -328,7 +329,7 @@ lanes_fn! {
 /// Decodes the blocks of a stream with lanes, where these are worth it. This is what it has to remember between two of them, or
 /// between two parts of a block, if the input comes in pieces.
 pub(super) struct Parallel {
-    /// How many symbols the last block had, and the bits of the code for its end
+    /// How many symbols the last block had (see [`FIRST`]), and the bits of the code for its end
     last: (u32, u32),
     /// How many symbols this block probably has
     symbols: u32,
@@ -344,23 +345,32 @@ pub(super) struct Parallel {
     failures: u8,
     /// This block and so many more, less one, are decoded without lanes because of that.
     pause: u8,
-    /// This is the start of the first stream.
-    pub(super) is_first: bool,
+    /// What the lanes have done in vain so far, in steps, less what has been decoded in the meantime. While this is more than
+    /// [`DEBT_MAX`], there are no lanes. Without that, a stream of blocks for which they are of no use would take up to 20 times as long.
+    debt: u32,
 }
 
+/// Whether an input of this size can have lanes on this CPU
+pub(super) fn are_for(input: &[u8]) -> bool {
+    Loop::WORKS && input.len() >= INPUT_MIN as usize / 8 && Loop::cpu().is_some()
+}
+
+/// About how many symbols there are in the first block of a stream: as many as in those of zlib and many others. This is taken from the
+/// number in [`Parallel::last`], so that a new one is only zeros, which takes the least code.
+const FIRST: u32 = 16384;
+
 impl Parallel {
-    pub(super) const fn new(is_first: bool) -> Parallel {
+    pub(super) const fn new() -> Parallel {
         Parallel {
-            // At first, blocks are as long as those of zlib and many others.
-            last: (16384, 32),
+            last: (0, 0),
             symbols: 0,
             symbol_bits: 0,
             size: 0,
-            ratio: 100,
-            helped: 10,
+            ratio: 0,
+            helped: 0,
             failures: 0,
             pause: 0,
-            is_first,
+            debt: 0,
         }
     }
 
@@ -372,11 +382,12 @@ impl Parallel {
     /// one probably has as many as the last one, but not less than its own code says.
     fn begin(&mut self, codes: &Codes) {
         let end_bits = codes.end_bits;
-        self.symbols = self.last.0;
+        self.symbols = self.last.0 ^ FIRST;
         if self.last.1 != end_bits {
             self.symbols = self.symbols.max(1 << (end_bits % 16));
         }
         self.symbol_bits = 8 << 10; // This is enough to decide.
+        self.debt = self.debt.saturating_sub((self.size / 2) as u32); // This is too little for more than 1 GB, which doesn't matter.
         self.size = 0;
         self.pause = self.pause.saturating_sub(1);
     }
@@ -386,7 +397,7 @@ impl Parallel {
     #[inline(never)]
     fn left(&self, s: &Input, out: &Output) -> u64 {
         let left = s.end.saturating_sub(s.pos);
-        let room = out.max.saturating_sub(out.at).min(1 << 23) as u32 * 256 / self.ratio;
+        let room = out.max.saturating_sub(out.at).min(1 << 23) as u32 * 256 / self.ratio.max(1);
         if s.more { left.min(room as u64) } else { left }
     }
 
@@ -398,34 +409,37 @@ impl Parallel {
     /// Decodes a block whose codes are in `t`, with lanes where these are worth it, or as much of it as the input and the room for
     /// the output allow. The next call then goes on there. `is_new` says that this is the first one for the block.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub(super) fn block(
         &mut self,
-        lanes: &mut Option<Box<Lanes>>,
+        lanes: &mut Option<Reused<Lanes>>,
         t: &mut Small,
-        large: &mut Option<Box<Large>>,
+        large: &mut Option<Reused<Large>>,
         mut is_new: bool,
         is_last: bool,
         s: &mut Input,
         out: &mut Output,
     ) -> Result<(), DecompressError> {
-        if is_new {
+        let is_start = is_new;
+        if is_start {
             self.begin(&t.codes);
         }
         // Where the block starts. That can be in front of this piece of the input, so differences wrap around.
         let start = s.pos.wrapping_sub(self.size);
-        let is_first = self.is_first && self.size < INPUT_MIN_NEW;
-        let min = if lanes.is_none() && is_first { INPUT_MIN_NEW } else { INPUT_MIN };
         let result = loop {
             let max = out.max;
-            let is_enough = self.left(s, out) >= min;
-            if is_new || is_enough {
-                let left = if s.more { u64::MAX } else { s.end.saturating_sub(s.pos) };
+            let left = self.left(s, out);
+            let is_enough = left >= INPUT_MIN;
+            if is_new || is_enough || t.are_small() {
                 let expected = self.expected();
-                // The input probably ends with the last block, unless there is much more of it.
-                let is_rest = is_last && left < 8 * expected;
+                // The input probably ends with the last block, unless there is much more of it. If it comes in pieces, that goes for the
+                // one where the block starts, if it is as long as the block has to be. If there is another one, nobody knows.
+                let is_all = !s.more || is_start && left >> (t.codes.end_bits & 15) >= 4;
+                let is_rest = is_last && is_all && left < 8 * expected;
                 let size = if is_rest { left } else { expected.max(s.pos.wrapping_sub(start)) };
                 let is_long = size >= BLOCK_MIN;
-                let more = if size >= LARGE_MIN { get(large) } else { None };
+                let large_min = LARGE_MIN << (ARM_SERVER && Loop::cpu().is_none()) as u32;
+                let more = if size >= large_min { Reused::find(large) } else { None };
                 if is_new || more.is_some() && t.are_small() {
                     prof!(tables, t.build(more));
                     is_new = false;
@@ -452,8 +466,8 @@ impl Parallel {
         };
         self.size = s.pos.wrapping_sub(start);
         if result.is_ok() {
-            let symbols = self.size.min(1 << 21) * 1024 / self.symbol_bits as u64;
-            self.last = (symbols as u32, t.codes.end_bits);
+            let symbols = self.size.min(1 << 21) * 1024 / self.symbol_bits.max(1) as u64;
+            self.last = (symbols as u32 ^ FIRST, t.codes.end_bits);
         }
         result
     }
@@ -466,7 +480,7 @@ impl Parallel {
     fn in_lanes(
         &mut self,
         cpu: Cpu,
-        lanes: &mut Option<Box<Lanes>>,
+        lanes: &mut Option<Reused<Lanes>>,
         t: &mut Tables,
         start: u64,
         is_rest: bool,
@@ -481,14 +495,14 @@ impl Parallel {
         if !t.is_ready {
             prof!(tables, build_for_lanes(cpu, t));
         }
-        self.symbol_bits = t.symbol_bits.max(1); // This is more exact.
-        if t.longer[1] > 1 << 14 {
+        self.symbol_bits = t.symbol_bits; // This is more exact.
+        if t.matches[2] > 1 << 15 {
             return false; // Most of the work is copying, which the other loop does with less steps in between.
         }
         // Somewhat more than expected: the end then nearly always is in the last lane's part.
         let expected = if is_rest { s.pos.wrapping_sub(start) + s.end - s.pos } else { self.expected() / 20 * 21 };
         let b = Block { t, start, expected };
-        let Some(lanes) = get(lanes) else { return false };
+        let Some(lanes) = Reused::find(lanes) else { return false };
         loop {
             if let Some(has_ended) = self.round(cpu, lanes, &b, s, out) {
                 return has_ended;
@@ -497,17 +511,17 @@ impl Parallel {
     }
 
     /// One round of that. Returns whether the block has ended, or `None` if there should be another round.
-    #[inline(never)]
+    #[cfg_attr(not(target_arch = "aarch64"), inline(never))]
     fn round(&mut self, cpu: Cpu, lanes: &mut Lanes, b: &Block, s: &mut Input, out: &mut Output) -> Option<bool> {
         let left = self.left(s, out);
-        if left < INPUT_MIN || self.pause > 0 {
+        if left < INPUT_MIN || self.pause > 0 || self.debt > DEBT_MAX {
             return Some(false);
         }
         let (t, Lanes { store, window }) = (b.t, lanes);
         // The records have room for a round of this length even if every step is only one symbol. That is rare, so there is
         // some room for local differences, too.
         let round_max = (((STRIDE - 4 * BATCH) * LANES) as u32 / 64 * self.symbol_bits / 16).min(ROUND_BITS / 4 * 3);
-        let data = &s.data[(s.pos >> 3) as usize..];
+        let data = part(s.data, (s.pos >> 3) as usize..);
         let begin = s.pos as u32 & 7; // Positions are in bits from the round's first byte on.
         let base = s.pos - begin as u64;
         let last = (s.end - base).min(ROUND_BITS as u64) as u32 - 64;
@@ -521,7 +535,7 @@ impl Parallel {
         let w = Work {
             t,
             steps,
-            density: 65536 * 820 / self.symbol_bits, // A step has about 1.25 symbols.
+            density: 65536 * 820 / self.symbol_bits.max(1), // A step has about 1.25 symbols.
             // Short batches cost time between them. In long ones, a lane that is stuck has to wait for longer. This is close to the best
             // length, which is about the square root of 8 * the number of steps for each time that a lane needs help.
             batch: (BATCH as u32).saturating_sub(self.helped).max(BATCH_MIN),
@@ -554,7 +568,7 @@ impl Parallel {
             g = v.next;
         };
         count!(useful, useful);
-        self.ratio = (((out.at - first) as u32) << 8).checked_div((s.pos - base) as u32).unwrap_or_default().max(1);
+        self.ratio = (((out.at - first) as u32) << 8).checked_div((s.pos - base) as u32).unwrap_or_default();
         #[cfg(test)]
         tests::FROM_LANES.set(tests::FROM_LANES.get() + out.at - first);
         let has_ended = end == Some(true);
@@ -565,6 +579,8 @@ impl Parallel {
         self.failures = if is_in_vain { (self.failures + 1).min(6) } else { 0 };
         // Once can be bad luck. If it happens again and again, do without lanes for a while.
         self.pause = 1 << self.failures >> 2;
+        // Help takes about as long as 32 steps, and the other loop as long as 8 for one of its own.
+        self.debt = (self.debt + r.steps + 32 * r.helped).saturating_sub(8 * useful);
         end
     }
 }
@@ -627,10 +643,10 @@ mod tests {
     }
 
     /// The memory for the tables of a block
-    struct Memory(Box<Small>, Option<Box<Large>>);
+    struct Memory(Box<Small>, Option<Reused<Large>>);
     impl Memory {
         fn new() -> Memory {
-            Memory(zeroed().unwrap(), zeroed())
+            Memory(zeroed().unwrap(), Reused::new())
         }
         fn set(&mut self, mut lens: Vec<u8>, offset: Vec<u8>) {
             lens.extend(offset);
@@ -639,7 +655,7 @@ mod tests {
         fn build(&mut self) -> Tables<'_> {
             let Memory(small, large) = self;
             small.build(large.as_deref_mut());
-            Tables { small, more: large.as_mut().unwrap() }
+            Tables { small, more: large.as_deref_mut().unwrap() }
         }
     }
 
@@ -659,6 +675,19 @@ mod tests {
                 out[WINDOW_SIZE..at].to_vec()
             });
             is_done.then_some(new)
+        }
+    }
+
+    /// Behind the records of a segment, there is nothing that is left of another one.
+    #[test]
+    fn behind_a_segment() {
+        let mut store: Box<Store> = zeroed().unwrap();
+        for n in 1..=2 * GROUP {
+            (0..4 * GROUP).for_each(|i| store.set(3, i, [!0; 3]));
+            let all = store.records(3, 5..5 + n as u32).0;
+            assert!(
+                all.iter().all(|part| part.len() == n.next_multiple_of(GROUP) && part[n..].iter().all(|&v| v == 0))
+            );
         }
     }
 
@@ -789,7 +818,7 @@ mod tests {
         let (blocks, bytes) = if cfg!(miri) { (1, 0) } else { (300, 20000) };
         let mut rng = Random(2);
         let mut tables = Memory::new();
-        let mut lanes: Option<Box<Lanes>> = zeroed();
+        let mut lanes: Option<Reused<Lanes>> = Reused::new();
         let mut in_vain = 0;
         for block in 0..blocks {
             let (used, offsets) = (2 + rng.below(285), 2 + rng.below(28));
@@ -810,7 +839,7 @@ mod tests {
                 let max = WINDOW_SIZE + room;
                 let mut out = alloc::vec![7; max.max(size_of::<replay::Window>())];
                 let mut o = Output { data: &mut out, at: WINDOW_SIZE, max };
-                let mut parallel = Parallel::new(true);
+                let mut parallel = Parallel::new();
                 let mut result = Err(NoSpace);
                 if way == Way::Any {
                     parallel.last = (symbols, tables.0.codes.end_bits);
@@ -865,8 +894,8 @@ mod tests {
             let (mut s, mut out) = (Input::new(&data, 0, false), alloc::vec![0; plain.len()]);
             let mut o = Output { data: &mut out, at: 0, max: plain.len() };
             FROM_LANES.set(0);
-            let mut place = super::super::Place::new(Format::Raw, false);
-            assert_eq!(super::super::Engine::new().run(&mut place, &mut s, &mut o), end);
+            let mut place = super::super::Place::new(Format::Raw);
+            assert_eq!(super::super::Decompressor::new().engine.run(&mut place, &mut s, &mut o), end);
             assert!(out == plain);
             let bits = 0..s.pos as usize;
             (bits.map(|i| stream[i / 8] >> (i % 8) & 1).collect::<Vec<u8>>(), FROM_LANES.get())

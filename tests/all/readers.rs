@@ -77,17 +77,19 @@ fn members_and_ends() {
             }
         }
         assert!(out == plain, "wrong output");
-        let mut rest = Vec::new();
-        reader.replace(slow(r, &file)).read_to_end(&mut rest).unwrap();
-        assert!(
-            rest == if format == Format::Gzip { &[] } else { &behind[..] },
-            "the other reader isn't behind the end"
-        );
+        let is_behind = |mut from: BufReader<Slow>| {
+            let mut rest = Vec::new();
+            from.read_to_end(&mut rest).unwrap();
+            let right = if format == Format::Gzip { &[] } else { &behind[..] };
+            assert!(rest == right, "the other reader isn't behind the end");
+        };
+        is_behind(reader.replace(slow(r, &file)));
 
         // The same reader once more, and one with a file that has been cut off
         out.clear();
         reader.read_to_end(&mut out).unwrap();
         assert!(out == plain, "wrong output from a reader that isn't new");
+        is_behind(reader.into_inner());
         out.clear();
         let n = r.below(size);
         match DecompressReader::new(format, slow(r, &file[..n])).read_to_end(&mut out) {

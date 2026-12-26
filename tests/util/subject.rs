@@ -248,14 +248,14 @@ fn result(status: c_int) -> Result<(), DecompressError> {
 
 /// Decompression in pieces
 pub enum StreamDecompressor {
-    Crate(zmash::StreamDecompressor),
+    Crate(Box<zmash::StreamDecompressor>),
     Foreign(*mut c_void),
 }
 impl StreamDecompressor {
     /// `None` if the library can't do that
     pub fn new(format: Format) -> Option<StreamDecompressor> {
         match foreign() {
-            None => Some(StreamDecompressor::Crate(zmash::StreamDecompressor::new(format))),
+            None => Some(StreamDecompressor::Crate(Box::new(zmash::StreamDecompressor::new(format)))),
             Some(f) => Some(StreamDecompressor::Foreign((f.streams.as_ref()?.new)(format as c_int))),
         }
     }

@@ -81,7 +81,9 @@ impl StepBits {
             let row = self.cells[i * COLUMNS..].as_chunks_mut::<CHUNK>().0;
             for (to, columns) in row.iter_mut().zip(both[i % 2].as_chunks::<CHUNK>().0) {
                 no_unrolling();
-                for (to, column) in to.iter_mut().zip(columns) {
+                // As a copy, it can't overlap with `to`. Otherwise, some builds work on one cell after the other.
+                let columns = *columns;
+                for (to, column) in to.iter_mut().zip(&columns) {
                     *to = (column & !0xc0).saturating_sub(32 - entry);
                 }
             }

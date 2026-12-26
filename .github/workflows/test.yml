@@ -75,6 +75,7 @@ jobs:
             rustup -q target add "$t"
             cargo build --lib --no-default-features --target "$t"
           done
+          cargo build --lib --no-default-features --target wasm32-unknown-unknown --config "build.rustflags=['-Ctarget-feature=+simd128']"
       # Every test once more with a CPU that has only what all x86-64 CPUs have, and with one that has AVX2, but nothing newer.
       - run: for n in 0 30; do CPU_FEATURES=$n SHARE=$((GITHUB_RUN_NUMBER % 3))/3 cargo test --release; done
       # Two of these platforms get tests, too: the first one on a real CPU, the second one in an emulator.

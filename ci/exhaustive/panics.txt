@@ -1,39 +1,41 @@
 # Functions of the library in which the release build could still panic, and why no input gets there. panics.py looks for them,
 # and says which are missing here and which are gone. The fuzzers would notice a wrong reason: a panic ends them.
 <Calloc as core::alloc::global::GlobalAlloc>::alloc: the alignment of every Layout is a power of two, and so is the size of a pointer
-common::load64: everybody who calls it knows that there are 8 bytes, see Input::peek and Codes::read
 deflate::Compressor::segment: a segment starts inside of its input
 deflate::batches::compress: a batch starts in front of the end of the input, and `padded` is at least as long
-deflate::batches::equal: an offset never goes back behind the start of the window, which has the last 32 KB: a match finder that has not seen the data before begins with what is in front of it, and with the offset 1, see Compressor::segment
+deflate::best::lens::Lens::find: there are SYMBOLS - 4 symbols that can have a codeword, and symbol() adds 2 at most
+deflate::best::way::Way::find: blocks follow each other in a region, which is smaller than SIZE, and a border only moves by a quarter of a block, so it never gets in front of the one before. There are never as many blocks as PIECES, so the first one, which is empty, stays at 0
 deflate::block::Scratch::choose_codes: the last symbol it asks for is 313, and there is room for 512
 deflate::block::Stream::add: all pieces end in the input, so the next one starts there, too
+deflate::block::Stream::sample: a segment starts inside of its input
 deflate::block::Stream::take: Maker::fill writes from `word` on, and returns where that ends
 deflate::block::Stream::write_as: the pieces follow each other, in the input and in the list, and `written` is where this one starts, or in front of that
 deflate::fast_arm::neon::find::inner: `step` is 1, 2 or 3
-deflate::middle::Middle::compress: the lists never have more matches than they have room for, see Lists::add
 deflate::middle::find::Found::chunk: a chunk starts behind the first FRONT bytes of a stream, and ends in the window, which has room for AHEAD more and for a few rows
-deflate::middle::find::hashes::all: a chunk ends in the window, behind which there is room for the rest of a row and two more pieces
-deflate::middle::find::look_up::all: a chunk ends in the window, behind which there is room for the rest of a row and two more pieces
-deflate::middle::price::price::all: a chunk has at most CHUNK bytes, which are whole rows, and ends in the window, behind which there is room for the rest of a row
 deflate::middle_plain::walk: it goes from the start of a part to a few bytes behind its end, and the list has room for 256 positions behind the longest part
 deflate::stream::Place::segment: a segment starts inside of its input, and `tail` bytes behind the end were left out
+deflate::stream::StreamCompressor::advance: append() has just seen to it that `used` is at least as large as `end`
 deflate::stream::StreamCompressor::compress: it copies no more than there is room for, and advance() doesn't write more than that either
 deflate::stream::Waiting::append: advance() only gives it what the segment still has room for, and all of that fits behind the last 32 KB
 deflate::stream::Waiting::segment: `end` and `used` are both ends of something that append() has written
-deflate::tokens::Maker::few_literals: fill() only goes on while the list has room for more, and literals are between matches, which follow each other and end in the block
+deflate::tokens::Maker::fill: list_len() makes each list a View and a Batch longer than the most words that can be in it
+deflate::tokens::Words::close: fill() only goes on while the list has room for more, and that includes the heads of its parts
+deflate::tokens::Words::few_literals: fill() only goes on while the list has room for more, and literals are between matches, which follow each other and end in the block
+deflate::tokens::Words::next: list_len() makes each list a View and a Batch longer than the most words that can be in it
 deflate::tokens::batch_of: all lists have SLACK entries behind the last match. Those of a batch have room for 8192 matches, and its 16 KB have at most 5461
 deflate::tokens::next_plain: fill() only goes on while the list has room for all matches of a batch and all literals up to the end of the block
-deflate::tokens::view: list_len() makes each list a View longer than the most words that can be in it
 deflate::write::in_groups: every part begins with its HEAD words, see parts() in tokens.rs
+inflate::copy::in_parts: a round of the first loop only starts if there are the offset and 64 bytes more, and the second one ends 31 bytes in front of the end of its part
 inflate::header::Codes::read: there are 19 symbols in the first code, and at most 316 in the others, plus 8 that are written at once
 inflate::header::Codes::set_static: 152 symbols of these codes have 8 bits
-inflate::lanes::Parallel::block: `symbol_bits` is never 0: it is 8 << 10 or what in_lanes() makes of it, which is at least 1
-inflate::lanes::Parallel::left: `ratio` is never 0: it begins with 100, and a round makes it at least 1
-inflate::lanes::Parallel::round: left() has just said that there is still something left of the input, and `symbol_bits` is at least 1, see in_lanes()
+inflate::input::peek: everybody who calls it knows that there are 8 bytes, because an input has PAD bytes behind its end
+inflate::lanes::Parallel::round: left() has just said that there is still something left of the input
+inflate::lanes::run::inner: every lane has just taken some steps, and stops before its place in the store is full
 inflate::lanes_plain::Loop::new: `last` is at least 64 bits in front of the end of the input, see Parallel::in_lanes. An input that gets copied is shorter than the window
-inflate::lanes_plain::take_steps::inner: every lane has just taken some steps, and stops before its place in the store is full
 inflate::lanes_x86::Loop::new: `last` is at least 64 bits in front of the end of the input, see Parallel::in_lanes
+inflate::replay::groups::drive: `base` is `last` at most, which is inside of the output
 inflate::single::copy_plain: a match has just been checked: it begins behind the start of the output, and isn't farther back than that. A part has 16 bytes and `distance` more
+inflate::single::fast: see fast_loop
 inflate::single::fast_loop: a copy of 64 bytes only starts if the rest of the output has the offset and 64 bytes more
 inflate::single::step: the end of the symbol's output lies behind `at`, and it has just been compared with `max`, which lies in the output
 inflate::store::Store::get: every lane has its place in the store
@@ -41,9 +43,7 @@ inflate::store::Store::is_end: every lane has its place in the store, and stops 
 inflate::store::Store::records: every lane has its place in the store
 inflate::store::Store::set: every lane has its place in the store, and stops before that is full
 inflate::store::get: a lane stops before its place in the store is full
-inflate::store::help::inner: a lane has taken the last `n` steps, so there are as many, and it stops before its place in the store is full
+inflate::store::help::inner: a lane that is stuck has taken all of the last `n` steps, and stops before its place in the store is full
 inflate::store::walk: every lane has its place in the store
-inflate::stream::Buffer::make_room: `end` says how much of `data` is in use, and `start` is never behind that
 inflate::stream::copy: `n` is the smaller of two numbers: the bytes that wait in the window, and those that there is room for
-inflate::tables::double: fill() and build_pairs() stop at the size of the table
 inflate::tables::fill: Codes::read only allows codes where those of n bits are below 1 << n

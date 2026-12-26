@@ -81,8 +81,8 @@ lanes_fn! {
         let last = lanes.step[k] as usize;
         let [e, rest, _] = store.get(k, last - 1);
         let parts = store.lanes[k].as_chunks::<STRIDE>().0;
-        let part = |i: usize| &parts[i][last - n as usize..last];
-        let num = count_same(part(0), part(1), e, rest);
+        let steps = |i: usize| part(&parts[i], last - n as usize..last);
+        let num = count_same(steps(0), steps(1), e, rest);
 
         lanes.step[k] -= num;
         finish(store, t, data, lanes, k, last as u32)
@@ -92,7 +92,7 @@ lanes_fn! {
 /// Goes through some records, whose first one starts at bit `pos`, up to one that starts at bit `to` or behind it. Returns its
 /// number and where it starts.
 pub(super) fn walk(store: &Store, t: &Tables, lane: u32, steps: Range<u32>, mut pos: u32, to: u32) -> (u32, u32) {
-    let lane = &store.lanes[lane as usize];
+    let lane = part(&store.lanes, lane as usize);
     let mut i = steps.start;
     while i < steps.end && pos < to {
         let record = get(lane, i as usize);
@@ -109,31 +109,34 @@ pub(super) fn walk(store: &Store, t: &Tables, lane: u32, steps: Range<u32>, mut 
 #[inline(always)]
 fn get(lane: &[u32; PARTS * STRIDE], step: usize) -> Record {
     let parts = lane.as_chunks::<STRIDE>().0;
-    from_fn(|i| if i < PARTS { parts[i][step] } else { 0 })
+    from_fn(|i| if i < PARTS { *part(&parts[i], step) } else { 0 })
 }
 
 impl Store {
     #[inline(always)]
     pub(super) fn get(&self, lane: usize, step: usize) -> Record {
-        get(&self.lanes[lane], step)
+        get(part(&self.lanes, lane), step)
     }
     /// Whether this record is the end of a block
     pub(super) fn is_end(&self, lane: usize, step: usize) -> bool {
-        self.lanes[lane][step] & UNKNOWN == END_OF_BLOCK
+        part(part(&self.lanes, lane), step) & UNKNOWN == END_OF_BLOCK
     }
     pub(super) fn set(&mut self, lane: usize, step: usize, record: Record) {
-        for (part, v) in self.lanes[lane].as_chunks_mut::<STRIDE>().0.iter_mut().zip(record) {
-            part[step] = v;
+        for (numbers, v) in part_mut(&mut self.lanes, lane).as_chunks_mut::<STRIDE>().0.iter_mut().zip(record) {
+            *part_mut(numbers, step) = v;
         }
     }
 
     /// The records `steps` of a lane. Behind them, there can be some without any output, so that these are whole groups. That changes
-    /// some of those behind `steps`.
+    /// the [`GROUP`] behind `steps`. All of their numbers are 0, because even bytes that get written behind the output must not depend on
+    /// other streams.
     pub(super) fn records(&mut self, lane: usize, steps: Range<u32>) -> Records<'_> {
         let (start, end) = (steps.start as usize, steps.end as usize);
-        let mut parts = self.lanes[lane].as_chunks_mut::<STRIDE>().0.iter_mut();
-        let parts = from_fn(|_| &mut parts.next().unwrap()[start..][..(end - start).next_multiple_of(GROUP)]);
-        parts[0][end - start..].fill(0);
-        Records(parts)
+        let mut parts = part_mut(&mut self.lanes, lane).as_chunks_mut::<STRIDE>().0.iter_mut();
+        Records(from_fn(|_| {
+            let numbers = parts.next().unwrap();
+            *chunk_mut(numbers, end) = [0; GROUP];
+            part_mut(part_mut(numbers, start..), ..(end - start).next_multiple_of(GROUP))
+        }))
     }
 }

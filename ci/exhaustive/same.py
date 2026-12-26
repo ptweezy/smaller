@@ -5,8 +5,9 @@ tests/portable.c prints lines like "Output of 320 rounds, seed 1, up to 100000 b
 test-package.sh keeps them in TARGET.output, beside what tested.sh writes. Every platform that did as many rounds, or more, has
 to have the same line. This reads all of these files in the folders, and in the folders in them.
 
-There are three kinds of CPUs, because the library has different match finders for them: x86-64 with AVX2, 64-bit ARM with NEON,
-and all others. The last kind can also be an old x86-64 CPU, or 64-bit ARM without NEON.
+There are three kinds of CPUs, because the library has different match finders for them: x86-64, 64-bit ARM with NEON, and all
+others, such as 64-bit ARM without NEON. On x86-64, a CPU without AVX2 makes another output than one with it. The names don't say
+which one it was, so there may be two.
 """
 import collections, pathlib, re, sys
 
@@ -25,7 +26,7 @@ def is_same(results):
         for name in names:
             kinds[next(kind for kind, pattern in KINDS.items() if re.search(pattern, name))].add(result)
     others = kinds["other CPUs"]
-    return len(others) <= 1 and all(len(made - others) <= 1 for made in kinds.values())
+    return len(others) <= 1 and len(kinds["64-bit ARM"] - others) <= 1 and len(kinds["x86-64"]) <= 2
 
 
 def main():

@@ -43,18 +43,13 @@ zeroable! {
         len: usize,
         /// Where the text begins in the table. Everything before it doesn't count any more, so it needn't be cleared.
         base: usize,
-        /// Where the text begins in the input of the segment
-        start: usize,
         /// How many literals and matches the new bytes are with those of the `way`
         pub(in crate::deflate) tokens: usize,
-        /// The number of matches in `way`. It isn't next to `start`, or else compilers would read both at once, and CPUs would have
-        /// to wait for that until this one, which has just been written, is in their cache.
-        count: usize,
         /// The matches of the chunk in the order of their last hits: start, end, distance, and the number of the one that the way goes
         /// on with
         matches: [[u16; 4]; LIST],
         /// The matches of the way through the whole text, for the block encoder: start, end and distance
-        way: [[u32; WAY]; 3],
+        way: Matches<[u32; 3 * WAY]>,
         /// For each hash value the last key that had it, which is hash value << 16 | position since the table was cleared
         table: [u32; 1 << HASH_BITS],
         /// The hash values of even and of odd positions
@@ -73,7 +68,7 @@ zeroable! {
     }
 }
 /// More than there can be, with the room that [`Matches`] need
-const WAY: usize = MOST.div_ceil(3) + 2 * Matches::SLACK;
+const WAY: usize = MOST.div_ceil(3) + 1 + 2 * Matches::SLACK;
 /// Rows of the arrays that follow don't lie across the borders of cache lines, at least with 64 bits.
 const _: () = assert!(size_of::<usize>() == 4 || core::mem::offset_of!(Finder, hashes).is_multiple_of(16));
 
@@ -113,9 +108,8 @@ impl Finder {
 impl Finder {
     /// The matches of the last segment, and room for its tokens
     #[inline(always)]
-    pub(in crate::deflate) fn matches(&mut self) -> (Matches<'_>, &mut List) {
-        let [start, end, offset] = &self.way;
-        (Matches { base: self.start, count: self.count, start, end, offset }, &mut self.list)
+    pub(in crate::deflate) fn matches(&mut self) -> (&Matches, &mut List) {
+        (&self.way, &mut self.list)
     }
 
     /// Finds the matches of a segment with at most [`MOST`] new bytes, and a way through them. What was in front of it in the
@@ -146,7 +140,7 @@ impl Finder {
             }
             self.base = 1;
         }
-        (self.start, self.count, self.tokens) = (segment.from - from, 0, new.len());
+        (self.way.base, self.way.count, self.tokens) = (segment.from - from, 0, new.len());
         // The hash values of the last two positions before weren't complete.
         let (mut at, mut next) = (from, from.saturating_sub(2));
         while next < self.len {
@@ -237,7 +231,8 @@ impl Finder {
         for row in 0..size.div_ceil(16) {
             no_unrolling();
             let hits: &[u16; 32] = hits[16 * row..].first_chunk().unwrap();
-            let [h, a, b, c] = [0, one, 2 * one, 3 * one].map(|by| hits[by..].first_chunk::<16>().unwrap());
+            let from = |by: usize| -> &[u16; 16] { hits[by..].first_chunk().unwrap() };
+            let (h, a, b, c) = (from(0), from(one), from(2 * one), from(3 * one));
             let bit = |i: usize| (((h[i] != 0) & (h[i] != a[i]) & (h[i] != b[i]) & (h[i] != c[i])) as u16) << i;
             let four = |i: usize| bit(i) | bit(i + 1) | bit(i + 2) | bit(i + 3);
             // Compilers know that x86 has an instruction for this, as long as it is one number.
@@ -322,14 +317,15 @@ impl Finder {
             }
         });
         prof!(walk, {
-            let (mut number, mut found, mut tokens) = (new.max(a) as usize % LIST, self.count, self.tokens);
+            let (mut number, mut found, mut tokens) = (new.max(a) as usize % LIST, self.way.count, self.tokens);
+            let mut lists = self.way.parts::<WAY>();
             while number != END {
                 let [start, end, offset, next] = self.matches[number];
                 let (start, end) = ((start as usize).max(at), end as usize);
                 let real = end >= start + MIN_MATCH;
                 // Matches that have become too short only get overwritten.
-                for (list, value) in self.way.iter_mut().zip([start, end, offset as usize]) {
-                    if let Some(to) = list.get_mut(found) {
+                for (list, value) in lists.iter_mut().zip([start, end, offset as usize]) {
+                    if let Some(to) = list.get_mut(found + 1) {
                         *to = value as u32;
                     }
                 }
@@ -338,7 +334,7 @@ impl Finder {
                 at = pick(real, end, at);
                 number = next as usize % LIST;
             }
-            (self.count, self.tokens) = (found, tokens);
+            (self.way.count, self.tokens) = (found, tokens);
         });
         at
     }

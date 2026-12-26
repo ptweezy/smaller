@@ -174,10 +174,8 @@ impl Tester {
         input.copy_from_slice(stream);
         let output = self.output.at(to, room);
         if v.result.is_ok() {
-            // Whatever isn't written is wrong for sure.
-            for (o, e) in output.iter_mut().zip(&v.output) {
-                *o = !e;
-            }
+            let n = room.min(v.wrong.len());
+            output[..n].copy_from_slice(&v.wrong[..n]);
         }
         set_run(self.variants[i], from, to);
         subject::limit_features(self.variants[i]);
@@ -189,9 +187,9 @@ impl Tester {
         super::harness::CHECKS.fetch_add(1, Relaxed);
         let allowed = r == v.result || v.or.is_some_and(|e| r == Err(e));
         assert!(allowed, "{r:?} instead of {:?}{}", v.result, v.or.map_or(String::new(), |e| format!(" or {e:?}")));
-        if r.is_ok() && output[..v.output.len()] != v.output {
-            let at = output.iter().zip(&v.output).position(|(a, b)| a != b).unwrap();
-            panic!("wrong output from byte {at} of {}", v.output.len());
+        if r.is_ok() {
+            let wrong = reference::difference(output, &v.output);
+            assert_eq!(wrong, None, "the first wrong byte of {} bytes of output", v.output.len());
         }
         assert!(self.output.intact(), "something was written outside of the output");
         assert!(self.input.intact() && self.input.now() == stream, "the input has changed");
@@ -238,7 +236,8 @@ impl Tester {
     }
     /// This error is certain. The judges are slow, so they only have a look at some of these.
     pub fn check_error(&mut self, format: Format, stream: &[u8], room: usize, e: DecompressError) {
-        let mut v = Verdict { result: Err(e), or: None, output: Vec::new(), only_error: true, left: 0 };
+        let mut v =
+            Verdict { result: Err(e), or: None, output: Vec::new(), wrong: Vec::new(), only_error: true, left: 0 };
         if self.places.one_in(16) {
             v = self.judge(format, stream, room);
             assert_eq!(v.result, Err(e), "the test is wrong");

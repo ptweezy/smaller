@@ -7,14 +7,16 @@
 //!
 //! ARM's own cores take eight bytes per cycle with a chain of CRC32X, and fold as many in other units. So long inputs go
 //! through both at once: of each 128 or 160 bytes, the last 64 are folded, and the CRC of those before them is the state
-//! there. For short ones, the chain alone is best.
+//! there. For short ones, the chain alone is best, and cores without PMULL, such as the Cortex-A72, have nothing else.
 //!
 //! Apple's cores start four PMULLs per cycle, but a CRC32X takes them three cycles. So with Apple's systems, everything
 //! from 17 bytes on is folded, except for one of five blocks of long inputs, for which the CRC32 unit has time.
 use super::keys;
 use crate::common::{load16, load32, load64};
 use crate::cpu::{Crc, Features, Pmull};
-use crate::mem::{Fixed128, load128, short_loop};
+use crate::mem::{Fixed128, load128};
+#[cfg(not(target_vendor = "apple"))]
+use crate::{cpu::Sha3, mem::fetch_ahead};
 use core::arch::aarch64::*;
 
 /// Everything that comes from memory, so that a function needs one address for all
@@ -159,91 +161,143 @@ fn tiny(crc: u32, data: &[u8]) -> u32 {
     !s
 }
 
-/// Continues the state `s` with a chain of CRC32X for eight bytes or more, two words at a time. The first bytes, up to a
-/// multiple of eight, go at the end of a word, with the state on its first four; what is left of the state if they are
-/// fewer goes on after them.
+/// Continues a CRC on a core without PMULL. The Cortex-A72 fetches too little data by itself, so this asks for some of it early, but
+/// for nothing behind the end.
+#[cfg(not(target_vendor = "apple"))]
 #[target_feature(enable = "crc")]
-#[inline]
-fn chain(s: u32, data: &[u8]) -> u32 {
-    let mut s = s;
-    let (head, words) = data.as_rchunks::<8>();
-    if !head.is_empty() {
-        let bits = 8 * head.len() as u32;
-        let w = (load64(data, 0) ^ s as u64).wrapping_shl(bits.wrapping_neg());
-        s = __crc32d(0, w) ^ (s as u64 >> bits) as u32;
+#[inline(never)]
+fn ahead(crc: u32, data: &[u8]) -> u32 {
+    let (mut s, mut rest) = (!crc, data);
+    while let Some((b, more)) = rest.split_first_chunk::<32>()
+        && fetch_ahead(b, more)
+    {
+        s = go_on(s, b);
+        rest = more;
     }
-    let (single, pairs) = words.as_rchunks::<2>();
-    if let [w] = single {
-        s = __crc32d(s, u64::from_le_bytes(*w));
-    }
-    if pairs.is_empty() {
-        return s;
-    }
-    short_loop(pairs);
-    for [v, w] in pairs {
-        s = __crc32d(__crc32d(s, u64::from_le_bytes(*v)), u64::from_le_bytes(*w));
-    }
-    s
+    crate::checksum::crc32(!s, rest)
 }
 
 simd_fn! { Crc = "crc";
-/// Continues a CRC with up to 16 bytes.
-fn crc_tiny(crc: u32, data: &[u8]) -> u32 {
-    tiny(crc, data)
+/// Continues a CRC in the best way for its length. A taken jump costs a Cortex-A76 up to four instructions, so whole blocks go
+/// straight through, and what happens less often is out of their way.
+#[cfg(not(target_vendor = "apple"))]
+fn crc_all(crc: u32, data: &[u8], f: Features) -> u32 {
+    if data.len() <= 16 {
+        core::hint::cold_path();
+        return tiny(crc, data);
+    }
+    if data.len() >= both::MIN {
+        core::hint::cold_path();
+        match (Pmull::of(f), Sha3::of(f)) {
+            (Some(_), Some(cpu)) if data.len() >= both::LONG => return both::long(cpu, crc, data),
+            (Some(cpu), new) if new.is_some() || data.len() >= both::MIN_A76 => return both::blocks(cpu, crc, data),
+            (None, _) if data.len() >= 1024 => return ahead(crc, data),
+            _ => {}
+        }
+    }
+    let mut s = !crc;
+    let (mut blocks, odd) = data.as_chunks::<64>();
+    if odd.is_empty() {
+        while let Some((b, more)) = blocks.split_first() {
+            s = go_on(s, b);
+            blocks = more;
+        }
+        return !s;
+    }
+    core::hint::cold_path();
+    // First what is more than whole words, at the end of a word of its own, so that no branch depends on the number of bytes
+    let (odd, data8) = data.as_rchunks::<8>();
+    if !odd.is_empty() {
+        let bits = 8 * odd.len() as u32;
+        let w = (load64(data, 0) ^ s as u64).wrapping_shl(bits.wrapping_neg());
+        s = __crc32d(0, w) ^ (s as u64 >> bits) as u32;
+    }
+    let (blocks, rest) = data8.as_flattened().as_chunks::<32>();
+    for b in blocks {
+        s = go_on(s, b);
+    }
+    let (pair, word) = rest.as_chunks::<16>();
+    if let [w] = pair {
+        s = go_on(s, w);
+    }
+    if let Some(w) = word.first_chunk::<8>() {
+        s = go_on(s, w);
+    }
+    !s
 } }
 
 simd_fn! { Crc = "crc";
-/// Continues a CRC with the CRC32 instructions, for eight bytes or more. This is a function of its own, so that its end comes right
-/// behind the loop. A jump there takes a Cortex-A76 some cycles.
-fn crc_chain(crc: u32, data: &[u8]) -> u32 {
-    !chain(!crc, data)
+/// Continues a CRC with up to 16 bytes.
+#[cfg(target_vendor = "apple")]
+fn crc_tiny(crc: u32, data: &[u8]) -> u32 {
+    tiny(crc, data)
 } }
 
 /// Continues a CRC in the best way for its length.
 #[inline(always)]
 pub(super) fn crc_any(cpu: Crc, crc: u32, data: &[u8], f: Features) -> u32 {
     #[cfg(target_vendor = "apple")]
-    if let Some(cpu) = Pmull::of(f) {
-        return if data.is_empty() { crc } else { folding::crc_pmull(cpu, crc, data) };
-    }
-    if data.len() > 16 {
-        #[cfg(not(target_vendor = "apple"))]
-        if data.len() >= both::MIN {
-            core::hint::cold_path(); // so that short inputs have a short way
-            if let Some(crc) = both::crc_pmull(crc, data, f) {
-                return crc;
-            }
-        }
-        return crc_chain(cpu, crc, data);
-    }
-    crc_tiny(cpu, crc, data)
+    return match Pmull::of(f) {
+        Some(cpu) if !data.is_empty() => folding::crc_pmull(cpu, crc, data),
+        // All CPUs of Apple with CRC32 have PMULL, so only empty data comes here.
+        _ => data.chunks(16).fold(crc, |crc, c| crc_tiny(cpu, crc, c)),
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    crc_all(cpu, crc, data, f)
 }
 
 /// Both units at once
 #[cfg(not(target_vendor = "apple"))]
 mod both {
     use super::*;
-    use crate::cpu::Sha3;
-    use crate::mem::through_memory;
+    use crate::mem::{short_loop, through_memory};
 
     /// The shortest input for both: with fewer bytes, the chain alone is as fast on a Neoverse N2.
     pub(super) const MIN: usize = 225;
     /// The same for a Cortex-A76 and other cores without SHA-3, which start one PMULL per cycle and run at most four instructions
-    const MIN_A76: usize = 480;
+    pub(super) const MIN_A76: usize = 480;
     /// From here on, rounds have 160 bytes, of which the CRC32 instructions take 96. That is best on a Neoverse V3, which starts
     /// two PMULLs per cycle, and as fast as the others on an N2, but not for shorter inputs.
-    const LONG: usize = 16 << 10;
+    pub(super) const LONG: usize = 16 << 10;
+
+    /// Continues the state `s` with a chain of CRC32X for eight bytes or more, two words at a time. The first bytes, up to a
+    /// multiple of eight, go at the end of a word, with the state on its first four; what is left of the state if they are
+    /// fewer goes on after them.
+    #[target_feature(enable = "crc")]
+    #[inline]
+    fn chain(s: u32, data: &[u8]) -> u32 {
+        let mut s = s;
+        let (head, words) = data.as_rchunks::<8>();
+        if !head.is_empty() {
+            let bits = 8 * head.len() as u32;
+            let w = (load64(data, 0) ^ s as u64).wrapping_shl(bits.wrapping_neg());
+            s = __crc32d(0, w) ^ (s as u64 >> bits) as u32;
+        }
+        let (single, pairs) = words.as_rchunks::<2>();
+        if let [w] = single {
+            s = __crc32d(s, u64::from_le_bytes(*w));
+        }
+        if pairs.is_empty() {
+            return s;
+        }
+        short_loop(pairs);
+        for [v, w] in pairs {
+            s = __crc32d(__crc32d(s, u64::from_le_bytes(*v)), u64::from_le_bytes(*w));
+        }
+        s
+    }
 
     simd_fn! { Pmull = "neon,aes,crc";
     /// Continues a CRC with rounds of 128 bytes, of which the last 64 are folded.
-    fn blocks(crc: u32, data: &[u8]) -> u32 {
+    pub(super) fn blocks(crc: u32, data: &[u8]) -> u32 {
+        // Here, before the chain, the compiler loads them with one instruction and not into other registers first.
+        let k = T.rounds[0].load();
         // The chain takes what is more than whole rounds, and overlaps with the first of them.
         let (first, more) = data.split_at(data.len().wrapping_sub(MIN) % 128 + MIN - 192);
         let s = chain(!crc, first);
         let Some((b, mut rest)) = more.split_first_chunk() else { return !s };
         let mut x = four(b);
         x[0] = veorq_u64(x[0], low(s));
-        let k = T.rounds[0].load();
         while let Some((round, more)) = rest.split_first_chunk::<128>() {
             let Some((words, b)) = round.split_last_chunk::<64>() else { break };
             let s = go_on(0, words);
@@ -259,13 +313,12 @@ mod both {
 
     simd_fn! { Sha3 = "neon,aes,crc";
     /// Continues a CRC with rounds of 160 bytes, of which the last 64 are folded.
-    fn long(crc: u32, data: &[u8]) -> u32 {
-        let Some((b, rest)) = data.split_first_chunk() else { return crc };
+    pub(super) fn long(crc: u32, data: &[u8]) -> u32 {
+        let Some((b, mut rest)) = data.split_first_chunk() else { return crc };
         let mut x = four(b);
         x[0] = veorq_u64(x[0], low(!crc));
         let k = T.rounds[1].load();
-        let (rounds, rest) = rest.as_chunks::<160>();
-        for round in rounds {
+        while let Some((round, more)) = rest.split_first_chunk::<160>() {
             let Some((words, b)) = round.split_last_chunk() else { break };
             let s = go_on(0, words);
             for (x, c) in x.iter_mut().zip(four(b)) {
@@ -273,22 +326,12 @@ mod both {
             }
             // A move between the registers takes a unit that the V3 needs for the others.
             x[0] = veorq_u64(x[0], vreinterpretq_u64_u32(through_memory(s)));
+            rest = more;
         }
         // The chain takes the block that is left, too, which is less code than to fold it.
         let s = x.iter().fold(0, |s, x| __crc32d(__crc32d(s, vgetq_lane_u64::<0>(*x)), vgetq_lane_u64::<1>(*x)));
         crate::checksum::crc32(!s, rest)
     } }
-
-    /// Continues a CRC with `MIN` bytes or more, if this is faster than the chain alone.
-    #[inline(always)]
-    pub(super) fn crc_pmull(crc: u32, data: &[u8], f: Features) -> Option<u32> {
-        let both = Pmull::of(f)?;
-        match Sha3::of(f) {
-            Some(new) if data.len() >= LONG => Some(long(new, crc, data)),
-            None if data.len() < MIN_A76 => None,
-            _ => Some(blocks(both, crc, data)),
-        }
-    }
 }
 
 /// Folding, with the CRC32 instructions for one of five blocks in the loop
@@ -323,13 +366,13 @@ mod folding {
         [one(x0, y0), one(x1, y1), one(x2, y2), one(x3, y3)]
     }
 
-    /// 17 to 64 bytes. The chunks at 0, 16 and 32 are zero from the last one on. The first of them takes the other two, and
+    /// 17 to 63 bytes. The chunks at 0, 16 and 32 are zero from the last one on. The first of them takes the other two, and
     /// moves onto the last one.
     #[target_feature(enable = "neon,aes,crc")]
     #[inline]
     fn short(crc: u32, data: &[u8]) -> Option<u32> {
-        let last = data.last_chunk()?;
-        let r = data.len() - 16;
+        let (front, last) = data.split_last_chunk()?;
+        let r = front.len();
         let masks = T.masks.get(64 - r..)?.first_chunk::<48>()?.as_chunks::<16>().0;
         let at = |i: usize| {
             let c = data.get((16 * i).min(r)..).and_then(|d| d.first_chunk()).unwrap_or(last);
@@ -342,17 +385,27 @@ mod folding {
         Some(last_chunk(onto(x, k, veorq_u64(load(last), s))))
     }
 
-    /// 65 bytes or more. The first 1 to 64 move onto the block after them, so that whole blocks are left.
+    /// 64 bytes or more. What is more than whole blocks moves onto the first one, so that only blocks are left.
     #[target_feature(enable = "neon,aes,crc")]
     #[inline]
     fn long(crc: u32, data: &[u8]) -> Option<u32> {
-        let r = (data.len() - 1) % 64 + 1;
-        let (b, mut blocks) = data.get(r..)?.as_chunks::<64>().0.split_first()?;
-        let ([x0, x1, x2, x3], [m0, m1, m2, m3]) =
-            (four(data.first_chunk()?), four(T.masks.get(64 - r..)?.first_chunk()?));
-        let and = |x, m| vandq_u64(x, m);
-        let first = [veorq_u64(and(x0, m0), low(!crc)), and(x1, m1), and(x2, m2), and(x3, m3)];
-        let mut x = all_onto(first, keys_for(r), four(b));
+        let (head, blocks) = data.as_rchunks::<64>();
+        let (b, mut blocks) = blocks.split_first()?;
+        let mut x = four(b);
+        let r = head.len();
+        if data.len() == 64 {
+            x[0] = veorq_u64(x[0], low(!crc));
+            return Some(end(x));
+        }
+        if r == 0 {
+            x[0] = veorq_u64(x[0], low(!crc));
+        } else {
+            let ([x0, x1, x2, x3], [m0, m1, m2, m3]) =
+                (four(data.first_chunk()?), four(T.masks.get(64 - r..)?.first_chunk()?));
+            let and = |x, m| vandq_u64(x, m);
+            let first = [veorq_u64(and(x0, m0), low(!crc)), and(x1, m1), and(x2, m2), and(x3, m3)];
+            x = all_onto(first, keys_for(r), x);
+        }
         if blocks.len() >= 8
             && let Some(([p, q, r], rest)) = blocks.split_first_chunk()
         {
@@ -388,7 +441,7 @@ mod folding {
     /// Continues a CRC.
     pub(super) fn crc_pmull(crc: u32, data: &[u8]) -> u32 {
         let new = if data.len() > 16 {
-            if data.len() > 64 { long(crc, data) } else { short(crc, data) }
+            if data.len() >= 64 { long(crc, data) } else { short(crc, data) }
         } else {
             return tiny(crc, data);
         };

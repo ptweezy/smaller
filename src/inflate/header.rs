@@ -36,12 +36,12 @@ zeroable! {
     /// the tables are built in that order.
     #[repr(C, align(64))]
     pub(super) struct Codes {
-        /// From `START[n]` on, those with n bits: literals, other litlen symbols, offset symbols
-        lists: Lists,
-        /// Where the three parts start, and where the last one ends, twice
-        places: [[u16; 16]; 5],
         /// The bits of the code for the end of the block, modulo 16
         pub(super) end_bits: u32,
+        /// Where the three parts start, and where the last one ends, twice
+        places: [[u16; 16]; 5],
+        /// From `START[n]` on, those with n bits: literals, other litlen symbols, offset symbols
+        lists: Lists,
         pub(super) constants: Constants,
     }
 }
@@ -101,16 +101,11 @@ impl<'a> Code<'a> {
     /// Like in zlib, a code is allowed to be incomplete if it has no symbol, or one of one bit.
     fn is_valid(&self) -> bool {
         let end = self.end(MAX_CODELEN);
-        end == 1 << 16 || end == 0 || end == 1 << 15 && self.count(1) == 1
+        end == 1 << 16 || end == (self.count(1) & 1) << 15
     }
 }
 
 impl Codes {
-    /// The symbols with n bits that aren't literals: those of the litlen code, and then the offset symbols
-    #[inline(always)]
-    pub(super) fn others(&self, n: usize) -> &[u16] {
-        Code { codes: self, places: self.places[1..4].first_chunk().unwrap() }.of_length(n)
-    }
     pub(super) fn litlen(&self) -> Code<'_> {
         Code { codes: self, places: self.places.first_chunk().unwrap() }
     }
@@ -126,7 +121,7 @@ impl Codes {
         self.read(pre, &HEADER, &mut 0, NUM_LITLEN);
         // The last two symbols with 8 bits don't exist. This one has no meaning.
         let end = self.places[2][8] as usize;
-        self.lists[end - 2..end].fill(OFFSETS as u16 + 31);
+        part_mut(&mut self.lists, end - 2..end).fill(OFFSETS as u16 + 31);
         self.end_bits = 16 + 14; // It is always 7, which says nothing. This stands for a long block, and is unlike all others.
     }
 
@@ -171,15 +166,13 @@ impl Codes {
         }
         let b = peek(data, *pos) & ((1 << (3 * num_pre)) - 1); // up to 57 bits
         *pos += 3 * num_pre as u64;
-        let mut end = *starts();
+        (self.places[0], self.places[2]) = (*starts(), *starts());
         for &x in &PLACES {
             no_unrolling();
-            let end = &mut end[(b >> (x & 63)) as usize & 7];
-            self.lists[*end as usize] = x >> 6;
+            let end = &mut self.places[2][(b >> (x & 63)) as usize & 7];
+            *part_mut(&mut self.lists, *end as usize) = x >> 6;
             *end += 1;
         }
-        self.places[0] = *starts();
-        self.places[2] = end;
         let code = self.litlen(); // It has the place of this one for now.
         if code.end(MAX_PRE_CODELEN) != 1 << 16 {
             return false;
@@ -187,19 +180,15 @@ impl Codes {
         fill(pre, code);
 
         let (mut b, mut left, mut next) = (peek(data, *pos), 56 - (*pos & 7) as u32, (*pos >> 3) as usize + 7);
-        let mut valid = pre[b as usize & 127] >> 20 & 1 == 0; // There is no previous length yet.
-        let (mut sym, mut len) = (0, 0);
-        end = *starts();
+        // There is no previous length yet. If the first symbols have it anyway, these are at least 3 codes of one bit, which nothing can
+        // make valid any more.
+        let (mut sym, mut len, mut end) = (0, 1, *starts());
         // The symbols from `sym` on
         let next_few = |sym: usize| -> [u16; 8] { core::array::from_fn(|i| (sym + i) as u16) };
         // The literals end with the run that has symbol 256 in it.
-        let stops = [EOB + 1, litlen, OFFSETS + offset];
+        let stops = [EOB + 1, litlen, OFFSETS + offset, OFFSETS + offset];
         let mut part = 0;
-        'symbols: loop {
-            let Some(more) = data.get(next..).and_then(|d| d.first_chunk()) else {
-                *pos = 8 * data.len() as u64;
-                return false;
-            };
+        'symbols: while let Some(more) = data.get(next..).and_then(|d| d.first_chunk()) {
             b |= u64::from_le_bytes(*more) << (left & 63);
             next += (63 - (left & 63) as usize) >> 3;
             left |= 56;
@@ -213,7 +202,7 @@ impl Codes {
                 let n = (len & 15) as usize;
                 let at = end[n] as usize;
                 end[n] = (at + run) as u16;
-                *self.lists[at..at + 8].first_chunk_mut().unwrap() = next_few(sym);
+                *chunk_mut(&mut self.lists, at) = next_few(sym);
                 sym += run;
                 while unlikely(sym >= stops[part]) {
                     // The run can go on in the next part.
@@ -225,14 +214,12 @@ impl Codes {
                         // Symbol 256 is the last one of this part.
                         self.places[part][n] -= 1;
                         self.end_bits = n as u32;
-                        valid &= n != 0;
                     }
-                    if part == 3 {
-                        self.places[4] = self.places[3];
+                    if part == 4 {
                         break 'symbols;
                     }
                     if part == 2 {
-                        *self.lists[at as usize..at as usize + 8].first_chunk_mut().unwrap() = next_few(OFFSETS);
+                        *chunk_mut(&mut self.lists, at as usize) = next_few(OFFSETS);
                         sym += OFFSETS - litlen;
                     }
                 }
@@ -240,6 +227,6 @@ impl Codes {
         }
         let left = left & 63;
         *pos = 8 * next as u64 - left as u64;
-        valid && sym == stops[2] && self.litlen().is_valid() && self.offset().is_valid()
+        self.end_bits != 0 && sym == stops[2] && self.litlen().is_valid() && self.offset().is_valid()
     }
 }

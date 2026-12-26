@@ -293,7 +293,9 @@ fn sizes_of(samples: &[Vec<u8>]) -> Vec<usize> {
 }
 
 /// The CPU features with which each kind of match finders works, as far as this computer can run it: those for AVX2, for NEON,
-/// and the ones without vectors. The levels from 4 on have the same output with AVX2 and NEON.
+/// and the ones without vectors. The levels from 4 on have the same output with AVX2 and NEON. Without vectors, levels 6 to 8 look
+/// for more matches where there are no others than on x86-64, so these CPUs have their own lines. WebAssembly with SIMD has the finders
+/// for NEON.
 fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
     const AVX2: u32 = 1 << 2;
     let (mut all, mut none) = (t.variants[0], t.variants[t.variants.len() - 1]);
@@ -302,14 +304,16 @@ fn finders(t: &Tester) -> Vec<(&'static str, u32)> {
         all = zmash::internals::cpu_features();
         none = all;
     }
-    if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
+    if cfg!(any(all(target_arch = "aarch64", target_endian = "little"), target_feature = "simd128")) {
         return vec![("neon", all)];
     }
     let mut finders = vec![];
     if cfg!(target_arch = "x86_64") && all & AVX2 != 0 {
         finders.push(("avx2", all));
     }
-    if !cfg!(target_arch = "x86_64") || none & AVX2 == 0 {
+    if !cfg!(target_arch = "x86_64") {
+        finders.push(("other", none));
+    } else if none & AVX2 == 0 {
         finders.push(("plain", none));
     }
     finders
@@ -360,7 +364,8 @@ fn sizes_before() {
             for (level, now) in make(features, kind, small).into_iter().enumerate() {
                 let before = in_file(name, level, set, kind);
                 let fine = match before {
-                    Some(before) if exact => now == before,
+                    // The highest level makes the same on every CPU, also with 32 bits.
+                    Some(before) if exact || level == 9 => now == before,
                     Some(before) => now <= before + before / 200 + 10,
                     None => !exact,
                 };
@@ -400,13 +405,14 @@ fn sizes() {
             println!("{name}, {finder}: zlib -1 and -9 {by_zlib:?}, by level {sizes:?}");
             // libdeflate and zlib-ng would pass this. With some of this data, zlib-ng's level 1 is 21% worse than zlib's, and
             // each of them has levels that make the output up to 9% larger than the level below. Where zlib's level 9 finds the
-            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large). CPUs without
-            // vectors only try one match for each position, and there, it's up to 11% (kinds 12 and 20, large). One more byte for
-            // each input is no fault.
+            // longest of very many matches, it is up to 2% better than the highest level here (kinds 3 and 12, large).
+            // One more byte for each input is no fault.
             let (top, more) = (sizes.len() - 1, samples.len().max(100));
-            let best = by_zlib[1] * if finder == "plain" { 112 } else { 105 } / 100;
             for level in 1..=top {
-                let limit = if level == top && top > 3 { best } else { by_zlib[0] * 13 / 10 } + more;
+                // The first level writes short inputs with the static codes. Where few different bytes are in use, others save much more.
+                let tenths = if level == 1 && small { 17 } else { 13 };
+                let limit =
+                    if level == top && top > 3 { by_zlib[1] * 21 / 20 } else { by_zlib[0] * tenths / 10 } + more;
                 assert!(
                     sizes[level] <= limit,
                     "{finder}, level {level} is bad: {sizes:?}, but zlib -1 and -9 make {by_zlib:?}"
@@ -414,6 +420,9 @@ fn sizes() {
                 let below = sizes[level - 1] * 11 / 10 + 100;
                 assert!(sizes[level] <= below, "{finder}, level {level} is worse than the one before: {sizes:?}");
             }
+            // The best level begins with prices of its own, not with what the others find, so it can be a bit worse than one of them.
+            let least = sizes.iter().min().unwrap() * 101 / 100 + 10;
+            assert!(sizes[top] <= least, "{finder}: the best level isn't the best: {sizes:?}");
         }
     });
 }
@@ -472,17 +481,18 @@ fn sample(r: &mut Rng, level: u32, size: usize) -> Sample {
 }
 
 /// The fast levels have a mode for tables of numbers. They find out that this is one, whatever a piece of it begins with. (In a few
-/// pieces, they don't, because two strings share a place in a small table.)
+/// pieces, they don't, because two strings share a place in a small table.) The first level only has it for more than 4 KB.
 #[test]
 fn tables() {
     let table: Vec<u8> = (0..20_000u32).flat_map(|i| [(i * 3 + 70_000).to_be_bytes(), [0, 0, 7, 1]].concat()).collect();
     all_cases(3, |t| {
         for &v in &t.variants {
             subject::limit_features(v);
-            let (mut c, mut out) = (Compressor::new(t.case as u32 + 1).unwrap(), [0; 5000]);
-            let pieces = (0..1000).map(|i| c.compress(Format::Raw, &table[i..][..4096], &mut out).unwrap());
+            let (mut c, mut out) = (Compressor::new(t.case as u32 + 1).unwrap(), [0; 9000]);
+            let len = if t.case == 0 { 20_000 } else { 4096 };
+            let pieces = (0..1000).map(|i| c.compress(Format::Raw, &table[i..][..len], &mut out).unwrap());
             let size = pieces.sum::<usize>() / 1000;
-            assert!(size < 1020, "level {}, features {v:#x}: {size} bytes for a piece", t.case + 1);
+            assert!(size < len * 13 / 50, "level {}, features {v:#x}: {size} bytes for a piece", t.case + 1);
         }
         subject::limit_features(!0);
     });

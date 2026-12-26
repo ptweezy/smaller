@@ -1,4 +1,4 @@
 # performance.yml compares every night with this version, or with the last release if that is newer: ten changes that each cost
 # 1% are never noticed one by one. Write a newer commit here when something got a lot faster, so that nobody loses that again,
 # and when something got slower and that is worth it: after a push that does this, what is worse doesn't fail performance.yml.
-3c35310353af5ee937f9c034122f53b375264d91
+76220f2ed3ee508bbe115262d2d74891e3d9a463

@@ -68,8 +68,8 @@ const BEFORE: usize = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) 
 /// Appends 3 tokens at a time, and then 4 literals at a time.
 #[inline(always)]
 fn in_groups(table: &Table, part: &Part, out: &mut BitWriter) {
-    let not_extra = core::hint::black_box(!0 >> 16);
-    let mut words = &part.0[HEAD - BEFORE..];
+    let not_extra = if BEFORE != 0 { core::hint::black_box(!0 >> 16) } else { 0 };
+    let mut words = part.0.get(HEAD - BEFORE..).unwrap();
     loop {
         let mut left = None;
         if let Some(mut tail) = out.tail() {

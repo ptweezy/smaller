@@ -4,7 +4,7 @@ use super::super::{ALONE, BEST};
 use super::find::*;
 use super::simd::*;
 use super::*;
-use crate::mem::{Junk, spoil, zeroed};
+use crate::mem::{Junk, is_zero, spoil, zeroed};
 use crate::{Compressor, Decompressor, Flush, Format, StreamCompressor};
 use std::format;
 use std::vec;
@@ -12,11 +12,12 @@ use std::vec::Vec;
 
 impl Middle {
     /// Puts junk into all that an earlier stream may have changed. The last position of a whole chunk gets compared with the
-    /// entry behind it, where there always is a 0.
+    /// entry behind it, where there always is a 0. Long matches are taken out again of where they become possible.
     pub(crate) fn spoil(&mut self, junk: &mut Junk) {
-        assert!(self.found.offset[CHUNK..].iter().all(|&offset| offset == 0));
+        assert!(is_zero(&self.found.offset[CHUNK..]) && is_zero(self.path.long.as_flattened().as_flattened()));
         spoil(self, junk);
         self.found.offset[CHUNK..].fill(0);
+        self.path.long.as_flattened_mut().as_flattened_mut().fill(0);
     }
 }
 
@@ -63,7 +64,7 @@ fn some_prices(r: &mut Random) -> Box<Prices> {
     let mut len = |_| r.below(most + 1) as u8;
     let (litlen, offset) = (core::array::from_fn(&mut len), core::array::from_fn(&mut len));
     let mut prices = zeroed::<Prices>().unwrap();
-    prices.set(&Lengths { litlen, offset }, average as i32);
+    prices.set(&Lengths { litlen, offset }, average as u32);
     prices
 }
 
@@ -220,8 +221,8 @@ fn chunks_fit_into_the_window() {
     found.start(&LEVELS[1][2], input.len());
     for_all_cpus(|cpu| {
         for rest in (1..=2 * PIECE).step_by(if cfg!(miri) { 2 * PIECE } else { 1 }) {
-            let chunk = found.chunk(cpu, &LEVELS[1][2], &Segment::whole(&input), WINDOW - rest, 0);
-            assert_eq!(chunk.size, rest);
+            found.chunk(cpu, &LEVELS[1][2], &Segment::whole(&input), WINDOW - rest, 0);
+            assert_eq!(found.chunk.size, rest);
         }
     });
 }
@@ -240,7 +241,8 @@ fn candidates_are_matches() {
                 if from == find::FRONT {
                     found.start(&effort[2], len);
                 }
-                let (input, chunk) = (segment.input, found.chunk(cpu, &effort[from % 3], segment, from, 0));
+                found.chunk(cpu, &effort[from % 3], segment, from, 0);
+                let (input, chunk) = (segment.input, found.chunk);
                 for i in 0..chunk.end() {
                     let at = chunk.from + i;
                     let (offset, bytes, front) = (found.offset[i], found.len[i], found.front[i]);
@@ -274,15 +276,16 @@ fn steps_are_matches() {
         for_all_cpus(|cpu| {
             let mut r = Random::new(seed);
             for_all_chunks(seed, &input, |segment, from| {
-                let Middle { found, longs, priced, path, .. } = &mut *middle;
                 if from == find::FRONT {
-                    found.start(&effort[2], len);
+                    middle.found.start(&effort[2], len);
                 }
-                let (input, chunk) = (segment.input, &found.chunk(cpu, &effort[from % 3], segment, from, 0));
-                long::find(cpu, longs, found, chunk, input.len() - from);
-                let prices = some_prices(&mut r);
-                price::price(cpu, priced, found, &prices, chunk);
-                path::find(cpu, path, found, longs, priced, &prices);
+                middle.found.chunk(cpu, &effort[from % 3], segment, from, 0);
+                middle.prices = *some_prices(&mut r);
+                let (input, chunk) = (segment.input, middle.found.chunk);
+                long::find(cpu, &mut middle, input.len() - from);
+                price::price(cpu, &mut middle);
+                path::find(cpu, &mut middle);
+                let Middle { found, longs, path, .. } = &*middle;
                 for i in 0..chunk.size {
                     let (end, offset) = path.step(found, longs, i);
                     let place = format!("{from} + {i} to {end}, offset {offset} + 1, of {len}, {seed}");
@@ -312,11 +315,12 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
     };
     let (a, b, mask, small) = (list(0), list(1), list(2), list(3));
     let mut to = [0; CHUNK + 64];
-    let functions: [Two<S>; 13] = [
+    let functions: [Two<S>; 15] = [
         |cpu, a, _| cpu.look_up_16(cpu.table(b"What's in a name"), cpu.and(a, cpu.all(15))),
         |cpu, a, b| cpu.and(a, b),
         |cpu, a, b| cpu.or(a, b),
         |cpu, a, b| cpu.without(a, b),
+        |cpu, a, b| cpu.unless(cpu.negative(b), a),
         |cpu, a, b| cpu.max(a, b),
         |cpu, a, b| cpu.add(a, b),
         |cpu, a, b| cpu.plus(a, b),
@@ -326,6 +330,7 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
         |cpu, a, _| cpu.negative(a),
         |cpu, a, _| cpu.low_ones(a),
         |cpu, a, _| cpu.times_32(cpu.and(a, cpu.all(7))),
+        |cpu, a, _| cpu.top_3(a),
     ];
     for f in functions {
         for at in (0..256).step_by(S::N) {
@@ -333,6 +338,14 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
         }
         out.extend(&to[..256]);
     }
+    // The whole list, one byte later
+    let mut before = cpu.all(0);
+    for at in (0..256).step_by(S::N) {
+        let x = cpu.load(&a, at);
+        cpu.store(&mut to, at, cpu.behind(before, x));
+        before = x;
+    }
+    out.extend(&to[..256]);
     let table = core::array::from_fn(|i| (i * 5 + 3) as u8 % 128);
     for at in (0..256).step_by(S::N) {
         cpu.store(&mut to, at, cpu.choose(cpu.load(&mask, at), cpu.load(&a, at), cpu.load(&b, at)));
@@ -370,22 +383,22 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
         cpu.store(&mut to, at + 256, cpu.in_order(low));
         cpu.store(&mut to, at + 512, cpu.in_order(high));
         cpu.store_16(&mut to_16, at, cpu.twice(cpu.in_order(cpu.load(&mask, at))));
-        let (numbers, step) = (cpu.numbers(), cpu.all_16(at as u16));
-        cpu.store_16(&mut to_16, at + 256, numbers.map(|x| cpu.add_16(x, step)));
+        let numbers = [at, at + S::N / 2].map(|first| cpu.add_16(cpu.numbers(), cpu.all_16(first as u16)));
+        cpu.store_16(&mut to_16, at + 256, numbers);
         cpu.store_16(&mut to_16, at + 512, cpu.fours(&fours, at));
     }
     out.extend(&to[..768]);
     out.extend(to_16[..768].iter().flat_map(|x| x.to_le_bytes()));
     // Bytes as numbers
-    let mut half = [0; PIECE + 16];
+    let mut bytes = [0; 2 * PIECE + 32];
     for at in (0..256).step_by(S::N) {
-        cpu.store_half(&mut half, at / 2, cpu.load_bytes(a.first_chunk().unwrap(), at + 3));
+        cpu.store_bytes(&mut bytes, at, cpu.load_bytes(a.first_chunk().unwrap(), at + 3));
     }
-    for at in (0..64).step_by(S::N / 2) {
-        let last = cpu.load_half(&half, at + 3);
-        cpu.store_half(&mut half, at, last);
+    for at in (0..128).step_by(S::N) {
+        let last = cpu.load_bytes(&bytes, at + 6);
+        cpu.store_bytes(&mut bytes, at, last);
     }
-    out.extend(half[..128].iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(&bytes[..256]);
     // Comparisons
     for i in 0..100 {
         let part = |list: &[u8; CHUNK + 64], at: usize| -> [u8; 16] { *list[at..].first_chunk().unwrap() };
@@ -395,19 +408,19 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
         out.extend(same.to_le_bytes());
         out.extend(cpu.same_32(b[i..].first_chunk().unwrap(), b[2 * i..].first_chunk().unwrap()).to_le_bytes());
     }
-    let table = core::array::from_fn(|i| (i * 11) as u8 % 16);
-    cpu.look_up(&table, &a[..320], 77, &mut to[..320]);
+    let table: [[u8; 16]; 8] = core::array::from_fn(|i| core::array::from_fn(|j| (i * 77 + j * 11) as u8));
+    for at in (0..320).step_by(S::N) {
+        cpu.store(&mut to, at, cpu.look_up(table.each_ref().map(|part| cpu.table(part)), cpu.load(&a, at)));
+    }
     out.extend(&to[..320]);
     // Rows and columns
-    let [mut tile, mut back] = [[[0u8; LANES]; 16]; 2];
-    path::turn(cpu.into(), &mut tile, &a, 3, 64, 1024);
-    to[..512].copy_from_slice(tile.as_flattened());
-    path::turn(cpu.into(), &mut back, &to, 0, LANES, 16);
-    for lane in 0..LANES {
-        for i in 0..16 {
-            assert_eq!(tile[i][lane], a[lane * 64 + 3 + i]);
-            assert_eq!(back[lane % 16][lane / 16 * 16 + i], a[lane * 64 + 3 + i]);
-        }
+    let [mut rows, mut back] = [[[[[0; 16]; 16]; 16]; LANES / 16]; 2];
+    let chunk = Chunk::new(0, 0, CHUNK);
+    path::turn(cpu.into(), &chunk, path::turned(&a), &mut rows);
+    path::turn(cpu.into(), &chunk, &rows, &mut back);
+    assert!(&back == path::turned(&a));
+    for i in 0..CHUNK {
+        assert_eq!(rows[i / 4096][i % 16][i / 16 % 16][i / 256 % 16], a[i]);
     }
     out
 }
@@ -421,7 +434,10 @@ fn operations_are_the_same() {
         if let Some(cpu) = crate::cpu::Avx2::get() {
             assert!(operations(cpu, &mut Random::new(seed)) == want, "AVX2, {seed}");
         }
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+        #[cfg(any(
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
         assert!(operations(crate::cpu::Neon::get(), &mut Random::new(seed)) == want, "NEON, {seed}");
     }
 }

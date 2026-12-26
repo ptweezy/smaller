@@ -21,4 +21,9 @@ Everything after `load` works at once, without promises. Data goes in and comes 
 - If `zmash.wasm` is somewhere else, pass its address, its bytes or a `WebAssembly.Module` to `load`.
 - It takes up to 2 GB of data at once, if there is enough memory for the input and the output.
 
-It needs a browser from 2024 or newer, or Node.js 20.16.
+It needs a browser from 2024 or newer, or Node.js 20.16. The module uses WebAssembly's SIMD instructions, with which compression is up
+to twice as fast. For an engine that doesn't have them, there can be another one, which works with the same `zmash.js`:
+
+    cargo build --release -p zmash-wasm --target wasm32-unknown-unknown
+
+makes it in a checkout of the library, as `target/wasm32-unknown-unknown/release/zmash_wasm.wasm`.

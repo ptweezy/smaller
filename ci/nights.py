@@ -14,7 +14,7 @@ LEFT_OUT = {
     # systems/run.py
     **dict.fromkeys("vm-bsd vm-other vm-powerpc64 windows-mingw windows-arm64 linux-arm64 compilers-arm64".split(), BY_HAND),
     # emulators/platforms.txt
-    **dict.fromkeys("riscv arm64".split(), BY_HAND),
+    "riscv": BY_HAND,
     # performance/plan.py
     **dict.fromkeys("""compare-mac others-x86_64 others-x86_64-new others-aarch64 others-mac others-mac-x86_64 others-windows
         others-sizes-x86_64 others-sizes-aarch64""".split(), BY_HAND),

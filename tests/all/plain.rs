@@ -123,12 +123,12 @@ fn compression() {
 #[test]
 fn pieces() {
     all_cases(2 * subject::levels().count() as u64, |t| {
-        if small() && !t.case.is_multiple_of(3) {
-            return;
+        if small() && !t.case.is_multiple_of(6) {
+            return; // as in `compression`
         }
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = subject::StreamCompressor::new((t.case / 2) as u32, format) else { return };
-        let (plain, dictionary) = (data::any(&mut t.rng, 1000), data::any(&mut t.rng, 300));
+        let (plain, dictionary) = (data::any(&mut t.rng, if small() { 500 } else { 1000 }), data::any(&mut t.rng, 300));
         let cuts = Cuts { input: 400, output: 300, flush: 3 };
         let packed = compress(&mut c, &mut t.rng, cuts, &plain);
         let v = t.check(format, &packed.bytes, plain.len());
@@ -145,7 +145,8 @@ fn pieces() {
 }
 
 /// The same data gives the same stream on every computer with the same kind of match finders. They depend on the CPU: those for
-/// AVX2 and for NEON have the same output from level 4 on, and there are others for the rest.
+/// AVX2 and for NEON have the same output from level 4 on, and there are others without SIMD. Those find more on CPUs that have
+/// nothing else than on x86-64.
 #[test]
 fn fingerprints() {
     let _alone = alone();

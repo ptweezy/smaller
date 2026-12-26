@@ -43,10 +43,10 @@ static void test_memory(void)
 	zmash_compressor *first = zmash_compressor_new(1);
 	CHECK(zmash_compress(first, ZMASH_RAW, "a", 1, buffer, 100) == 3 && !memcmp(buffer, packed, 3));
 	zmash_compressor_free(first);
-	zmash_free_unused_memory();
 	zmash_decompressor *d = zmash_decompressor_new();
 	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK && out == 'a');
 	zmash_decompressor_free(d);
+	zmash_free_unused_memory();
 	CHECK(in_use <= 2);
 	in_use = 0;
 	/* With fewer allocations than needed, the result is NULL, and nothing gets lost. */
@@ -69,6 +69,8 @@ static void test_memory(void)
 	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK);
 	left = -1;
 	zmash_decompressor_free(d);
+	CHECK(in_use); /* What it had waits for the next one, and only that. */
+	zmash_free_unused_memory();
 	CHECK(!in_use);
 	zmash_stream_decompressor *s = NULL;
 	for (n = 0; !s; n++) {
@@ -87,6 +89,8 @@ static void test_memory(void)
 	CHECK(zmash_stream_decompress(s, packed, 2, &out, 1, NULL, NULL) == ZMASH_NEEDS_INPUT && out == 'a');
 	CHECK(zmash_stream_decompress(s, packed + 2, 1, NULL, 0, NULL, NULL) == ZMASH_DONE);
 	zmash_stream_decompressor_free(s);
+	CHECK(in_use);
+	zmash_free_unused_memory();
 	CHECK(!in_use);
 	for (int level = ZMASH_MIN_LEVEL; level <= ZMASH_MAX_LEVEL; level++) {
 		zmash_compressor *c = NULL;
@@ -124,8 +128,7 @@ static void test_memory(void)
 		CHECK(zmash_stream_compress(s, in, 4, buffer, 100, ZMASH_FINISH, NULL, NULL) == ZMASH_DONE);
 		zmash_compressor_free(c);
 		zmash_stream_compressor_free(s);
-		/* What they had waits for the next ones, and only that. */
-		CHECK(!in_use == !level);
+		CHECK(in_use); /* What they had waits for the next ones, and only that. */
 		zmash_free_unused_memory();
 		CHECK(!in_use);
 	}
@@ -344,7 +347,8 @@ static void test_empty_chunks(zmash_format f)
 int main(void)
 {
 	const zmash_format formats[] = { ZMASH_RAW, ZMASH_ZLIB, ZMASH_GZIP };
-	unsigned char packed[200], out[200];
+	/* What is behind a stream is input, too, so all bytes have a value. */
+	unsigned char packed[200] = { 0 }, out[200];
 
 	zmash_decompressor *d = zmash_decompressor_new();
 	zmash_stream_decompressor *s = zmash_stream_decompressor_new(ZMASH_RAW);

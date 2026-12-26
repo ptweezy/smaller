@@ -83,7 +83,19 @@ fn finish256(adler: u32, n: usize, x: __m256i) -> u32 {
     finish(adler, n, _mm_add_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x)))
 }
 
-const SIXTEEN: u64 = 0x1010_1010_1010_1010;
+/// The weight at `at` everywhere. From the table, it takes less room than a constant of the compiler.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn splat(at: usize) -> __m256i {
+    _mm256_set1_epi8(weights::<1>(at)[0] as i8)
+}
+
+/// Ones in 16 bits, from the last weight and the zero after it
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ones16() -> __m256i {
+    _mm256_set1_epi16(i16::from_le_bytes(*weights::<2>(63)))
+}
 
 /// The versions for AVX2 and AVX-VNNI. `dot` gives the products of 32 bytes and their weights in 32-bit lanes, `block` those of
 /// `k` bytes with weights that are `e` less than the bytes need, and their sum.
@@ -92,10 +104,15 @@ macro_rules! adler_ymm {
         $(#[$m])*
         pub(super) fn $name(adler: u32, data: &[u8]) -> u32 {
             let n = data.len();
+            // Compilers that don't see who calls this learn from it how large `r` can be.
+            if n < 16 {
+                return adler;
+            }
             let zero = _mm256_setzero_si256();
             // The first 16 to 64 bytes, so that whole vectors are left: their last 16, and before those up to 48 in chunks from 0,
-            // 16 and 32 on. The table has zeros for the bytes that are among the last 16, too.
-            let (Some(first), Some(end)) = (data.first_chunk::<16>(), data.last_chunk::<16>()) else { return adler };
+            // 16 and 32 on. What is among the last 16, too, gets a zero from `mask`. The weights of the others are 16 more than the
+            // numbers there, so they come from 16 places before them in the table.
+            let (first, end) = (data.first_chunk::<16>().unwrap(), data.last_chunk::<16>().unwrap());
             let mut rest: &[[u8; 32]] = &[];
             let (r, last) = match data.first_chunk::<64>() {
                 Some(b) if n > 64 => {
@@ -106,11 +123,14 @@ macro_rules! adler_ymm {
                 _ => (n - 16, end),
             };
             let at = |i: usize| data.get(i..).and_then(|d| d.first_chunk::<16>()).unwrap_or(last);
-            let w = table(&COUNTDOWN).0[64 - r..].first_chunk::<48>().unwrap();
-            let (x, y) = (_mm256_set_m128i(load128(at(16)), load128(first)), _mm256_set_m128i(load128(last), load128(at(32))));
-            let (v, w) = (load256(w.first_chunk::<32>().unwrap()), _mm256_set_m128i(load128(weights::<16>(48)), load128(w.last_chunk::<16>().unwrap())));
-            let (x, y) = (_mm256_sign_epi8(x, v), _mm256_sign_epi8(y, w));
-            let (v, w) = (_mm256_add_epi8(v, _mm256_set1_epi8(16)), _mm256_add_epi8(w, load256(const { &[SIXTEEN, SIXTEEN, 0, 0] })));
+            let t = &table(&COUNTDOWN).0;
+            let (mask, w) = (t[64 - r..].first_chunk::<48>().unwrap(), t[48 - r..].first_chunk::<48>().unwrap());
+            let x = _mm256_set_m128i(load128(at(16)), load128(first));
+            let x = _mm256_sign_epi8(x, load256(mask.first_chunk::<32>().unwrap()));
+            let y = _mm_sign_epi8(load128(at(32)), load128(mask.last_chunk::<16>().unwrap()));
+            let y = _mm256_set_m128i(load128(last), y);
+            let v = load256(w.first_chunk::<32>().unwrap());
+            let w = _mm256_set_m128i(load128(weights::<16>(48)), load128(w.last_chunk::<16>().unwrap()));
             let mut s1 = _mm256_add_epi32(_mm256_sad_epu8(x, zero), _mm256_sad_epu8(y, zero));
             let mut d = _mm256_add_epi32($dot(x, v), $dot(y, w));
             let (single, blocks) = rest.as_rchunks::<{ $k / 32 }>();
@@ -150,10 +170,10 @@ macro_rules! adler_ymm {
 adler_ymm! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
 /// Continues an Adler-32 with 16 bytes or more.
 adler_avx2, 64, 6, 0,
-|x, w| _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1)),
+|x, w| _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones16()),
 |x: &[[u8; 32]; 2]| {
     let (x0, x1) = (load256(&x[0]), load256(&x[1]));
-    let dot = |x, at| _mm256_madd_epi16(_mm256_maddubs_epi16(x, load256(weights::<32>(at))), _mm256_set1_epi16(1));
+    let dot = |x, at| _mm256_madd_epi16(_mm256_maddubs_epi16(x, load256(weights::<32>(at))), ones16());
     let bytes = |x| _mm256_sad_epu8(x, _mm256_setzero_si256());
     (_mm256_add_epi32(dot(x0, 0), dot(x1, 32)), _mm256_add_epi32(bytes(x0), bytes(x1)))
 } }
@@ -164,7 +184,7 @@ adler_vnni, 128, 7, 1,
 |x, w| _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x, w),
 |x: &[[u8; 32]; 4]| {
     let (x0, x1, x2, x3) = (load256(&x[0]), load256(&x[1]), load256(&x[2]), load256(&x[3]));
-    let (w0, w1, c, ones) = (load256(weights::<32>(1)), load256(weights::<32>(33)), _mm256_set1_epi8(64), _mm256_set1_epi8(1));
+    let (w0, w1, c, ones) = (load256(weights::<32>(1)), load256(weights::<32>(33)), splat(0), splat(63));
     let (zero, dot) = (_mm256_setzero_si256(), |d, x, w| _mm256_dpbusd_avx_epi32(d, x, w));
     let s = dot(dot(dot(_mm256_sad_epu8(x0, zero), x1, ones), x2, ones), x3, ones);
     let p = dot(dot(dot(dot(zero, x0, _mm256_add_epi8(w0, c)), x1, _mm256_add_epi8(w1, c)), x2, w0), x3, w1);

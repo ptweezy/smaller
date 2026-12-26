@@ -24,8 +24,8 @@ machine of GitHub.
 - **Which CPU the library sees**: it looks for special instructions when it starts. The test `cpu::features` compares what it
   finds with what Rust's standard library says, and `run.py` with the column `features` of the table.
 - **The same output**: `tests/portable.c` and the test `plain::fingerprints` print numbers for what the compressor makes. They
-  have to be the same on all platforms with the same kind of CPU: x86-64 with AVX2, 64-bit ARM with NEON, or anything else. The
-  last job of the workflow (`run.py --summary`) compares them.
+  have to be the same on all platforms with the same kind of CPU: x86-64 with AVX2, x86-64 without it, 64-bit ARM with NEON, or
+  anything else. The last job of the workflow (`run.py --summary`) compares them.
 
 ### Systems that aren't at hand
 

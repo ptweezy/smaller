@@ -1,6 +1,9 @@
 # Packages of the C library for all platforms that Rust can build for, except for Apple's and Windows, which are in bundles.yml.
 # It runs every night and before a release (everything.yml calls this), or by hand. ci/packages/run.py does the work, on your
 # own computer, too. If a platform fails, all others are still built and uploaded, and then the job fails.
+#
+# The tests run things from elsewhere, such as Alpine Linux. A workflow can keep those away from the packages until it has written
+# down their checksums: it calls this first with "test: false", and later with "reuse: true".
 name: Packages
 
 on:
@@ -10,6 +13,14 @@ on:
         description: Only the platforms whose names match this regular expression
         type: string
         default: ''
+      reuse:
+        description: The packages are artifacts of this run already, so they don't get built
+        type: boolean
+        default: false
+      test:
+        description: Test them, and don't only build them
+        type: boolean
+        default: true
       rust:
         description: Another version of Rust, to see which platforms it brings or breaks
         type: string
@@ -19,6 +30,16 @@ on:
       only:
         type: string
         default: ''
+      reuse:
+        type: boolean
+        default: false
+      test:
+        type: boolean
+        default: true
+    outputs:
+      packages:
+        description: 0 if "only" chooses none
+        value: ${{ jobs.build.outputs.packages }}
 
 permissions: {}
 
@@ -37,6 +58,7 @@ defaults:
 jobs:
   build:
     name: Build ${{ matrix.part }}
+    if: ${{ !inputs.reuse }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -46,7 +68,7 @@ jobs:
       matrix: # run.py needs about 7 seconds for a platform.
         part: ${{ fromJSON(inputs.only == '' && '["1/4", "2/4", "3/4", "4/4"]' || '["1/1"]') }}
     outputs:
-      packages: ${{ steps.build.outputs.packages }} # 0 if "only" chooses none
+      packages: ${{ steps.build.outputs.packages }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,7 +93,7 @@ jobs:
   test:
     name: Test
     needs: build
-    if: ${{ !cancelled() && (inputs.only == '' || needs.build.outputs.packages != '0') }}
+    if: ${{ !cancelled() && inputs.test && (inputs.only == '' || needs.build.outputs.packages != '0') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -106,7 +128,7 @@ jobs:
   same:
     name: Same bytes
     needs: build
-    if: ${{ !cancelled() && (inputs.only == '' || needs.build.outputs.packages != '0') }}
+    if: ${{ !cancelled() && inputs.test && (inputs.only == '' || needs.build.outputs.packages != '0') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     permissions:

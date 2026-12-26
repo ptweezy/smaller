@@ -1,7 +1,8 @@
 //! Tests of the fast levels: whole outputs, and each pass beside the plain one
+use super::super::Parts;
 use super::super::batches::REACH;
 use super::super::bits::BitWriter;
-use super::super::block::{HISTORY, Memory};
+use super::super::block::HISTORY;
 use super::super::tests::{Random, check, mixed_input, old_positions, random_case};
 use super::super::{ALONE, Compressor, compress_bound};
 use super::*;
@@ -85,7 +86,7 @@ fn like_plain() {
     let Some(cpu) = Avx2::get() else { return };
     let (mut fast, mut slow) = (zeroed::<FastAvx2>().unwrap(), zeroed::<FastAvx2>().unwrap());
     let (mut space, mut other) = (zeroed::<Space>().unwrap(), zeroed::<Found>().unwrap());
-    let mut scratch = Memory::default();
+    let mut scratch = Parts::new();
     for seed in 1..=seeds() {
         let input = match seed % 9 {
             // Matches as far away as possible, and a bit farther
@@ -102,13 +103,13 @@ fn like_plain() {
         let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
             // Some batches are looked up with other strings, whatever they are.
             let strings = [b.strings, b.strings, batches::THREE, batches::EVERY_OTHER][r.below(4)];
-            let b = &Batch { strings, ..*b };
-            let what = format!("seed {seed}, step {}, batch at {} of {}", step, b.base + b.from, input.len());
+            let b = &Batch { strings, step: if strings == 0 { b.step } else { 1 }, ..*b };
+            let what =
+                format!("seed {seed}, step {}, batch at {} of {}", step, b.base.wrapping_add(b.from), input.len());
             avx2::compare_with_plain(
                 cpu,
-                step,
                 b,
-                (WINDOW_SIZE + b.base) as u32,
+                (WINDOW_SIZE + 1).wrapping_add(b.base) as u32,
                 (&mut fast.table, &mut fast.lists, found),
                 (&mut slow.table, &mut slow.lists, &mut other),
                 &what,
@@ -116,7 +117,7 @@ fn like_plain() {
         };
         let mut out = BitWriter::new(&mut output);
         let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        batches::compress(step == 1, &mut stream, &mut space, &mut passes).unwrap();
+        batches::compress(step, &mut stream, &mut space, &mut passes).unwrap();
         let n = stream.finish();
         check(&output[..n], &input, &format!("seed {seed}"));
     }
@@ -245,7 +246,8 @@ fn mixed() {
     }
     let text = words(&mut r, times(1 << 20, 2000));
     let packed = t.test(&text, "words");
-    assert!(packed < text.len() * 3 / 5, "{packed}");
+    // In Miri, the text is so short that level 1 writes it with the static codes, which have 8 bits for each letter.
+    assert!(packed < text.len() * times(3, 4) / 5, "{packed}");
     let twice = noise(&mut r, times(30_000, 1000)).repeat(5);
     let packed = t.test(&twice, "noise again and again");
     assert!(packed < 32_000, "{packed}"); // DEFLATE needs 2 bytes for each 258 of such a match

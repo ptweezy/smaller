@@ -162,8 +162,9 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Appends the start of a stored block with so many bytes, which begin at the next whole byte.
+    #[inline(never)]
     pub(crate) fn put_stored(&mut self, last: bool, len: usize) {
-        let before = 3 + (self.size as u32 + 3).wrapping_neg() % 8;
+        let before = 3 + (self.size as u32).wrapping_add(3).wrapping_neg() % 8;
         let len = len as u16 as u64;
         self.put(last as u64 | (BLOCK_STORED as u64) << 1 | (len | (len ^ 0xffff) << 16) << before, before + 32);
     }
@@ -175,13 +176,9 @@ impl<'a> BitWriter<'a> {
         self.last >>= start * 8 - self.size;
         let end = start + bytes.len() as u64;
         self.size = end * 8;
-        if let Some(last) = bytes.last_chunk() {
-            self.last = u64::from_le_bytes(*last);
-        } else {
-            for &byte in core::hint::black_box(bytes) {
-                no_unrolling();
-                self.last = self.last >> 8 | (byte as u64) << 56;
-            }
+        for &byte in &bytes[bytes.len().saturating_sub(8)..] {
+            no_unrolling();
+            self.last = self.last >> 8 | (byte as u64) << 56;
         }
         if let Some(out) = self.out.get_mut(start as usize..end as usize) {
             out.copy_from_slice(bytes);
@@ -256,6 +253,16 @@ mod tests {
                 let got = |i: usize| if i < size { out[i / 8] >> (i % 8) & 1 } else { 0 };
                 assert!(want.iter().enumerate().all(|(i, &b)| got(i) == b), "{n} bits after {start}");
             }
+        }
+    }
+
+    /// A stored block behind more than 512 MB of output
+    #[test]
+    fn stored_far_behind() {
+        for size in (1u64 << 32) - 20..(1 << 32) + 20 {
+            let mut w = BitWriter { out: &mut [], size, last: 0 };
+            w.put_stored(false, 0);
+            assert_eq!(w.position(), (size + 3).next_multiple_of(8) + 32);
         }
     }
 }

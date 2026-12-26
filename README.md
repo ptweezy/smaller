@@ -17,9 +17,9 @@ A DEFLATE, zlib and gzip library in Rust.
 | Part | State |
 |---|---|
 | Decompression | Works for whole buffers and for streams in pieces, with preset dictionaries. On x86-64 CPUs with AVX2 and on 64-bit ARM, blocks of more than a few KB are decoded in ten places at once, except on small ARM cores like those of a Raspberry Pi 4 |
-| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 8. Level 0 stores the data, 1 to 3 are the fast ones, and 4 to 8 look at every position for smaller output. Levels for the smallest output come next |
+| Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 9. Level 0 stores the data, 1 to 3 are the fast ones, 4 to 8 look at every position for smaller output, and 9 makes the smallest output, however long that takes. Something between 8 and 9 comes next |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
-| Binary size | The library has 75 KB of code and tables on x86-64 and 59 KB on 64-bit ARM. With the levels that are still to come, it has to stay below 78 KB and 61 KB, which is what libdeflate has ([details](docs/design.md#the-library)). So all parts are being made smaller |
+| Binary size | The library has 76 KB of code and tables on x86-64 and 60 KB on 64-bit ARM. With one more level, it has to stay below 78 KB and 61 KB, which is what libdeflate has ([details](docs/design.md#the-library)). So all parts are being made smaller |
 
 [The results](RESULTS.md) show how it does beside the best other libraries on each CPU, and [what to improve next](RESULTS.md#what-to-improve-next). [The design](docs/design.md) explains how it works, with first measurements of each part, and what is planned.
 

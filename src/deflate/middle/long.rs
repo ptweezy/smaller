@@ -1,17 +1,22 @@
-//! Matches of 16 bytes and more
+//! Matches of 9 bytes and more
 //!
-//! Neighbouring positions of a long match mostly have the same candidate, but where a part of it was seen again later on,
-//! they have others. So wherever a candidate begins that could be long, this looks how far it really goes in both
-//! directions. Only one of them matters at each position: how good they are compared to each other depends on where they end
-//! and on their offsets, so it is the same everywhere. What is left is a list of matches, each of them for the positions
-//! from its start to that of the next one.
+//! For the candidate at each position, only 8 bytes get compared. The neighbouring positions of a longer match mostly have the same
+//! candidate, but where a part of it was seen again later on, they have others. So wherever a candidate begins that could be longer,
+//! this looks how far it really goes in both directions. Only one of them matters at each position: how good they are compared to
+//! each other depends on where they end and on their offsets, so it is the same everywhere. What is left is a list of matches, each
+//! of them for the positions from its start to that of the next one.
 use super::find::*;
 use super::path::TILE;
 use super::simd::*;
 use super::*;
 
+/// The least number of bytes in a match of the list
+const LEAST: usize = 9;
+/// Smaller chunks are worth more work. Most of them are short messages.
+const SMALL: usize = 1024;
 /// So many long matches in a chunk are enough: that's one for each 4 bytes.
 const MAX: usize = CHUNK / 4;
+/// A match that is possible in several segments counts once for each of them.
 const EVENTS: usize = 2 * MAX;
 
 /// Files need fewer steps of [`grow`] than this for a chunk. Without a limit, repeats with many changes would take ten times as
@@ -21,77 +26,54 @@ pub(super) const STEPS: usize = if cfg!(test) { CHUNK / 64 } else { CHUNK / 2 };
 zeroable! {
     /// The long matches of a chunk
     pub(super) struct Longs {
-        /// Where runs of positions begin that have the same candidate, which could be a long match
-        runs: [u16; CHUNK + 64],
-        /// The matches, as [`Long`]. In the end, they are the last ones up to `count`, and there's an empty one in front.
-        list: [u64; MAX],
-        first: usize,
-        count: usize,
-        /// The positions where they begin, and how many there are in front of each group of 64
-        starts: [u64; CHUNK / 64],
-        in_front: [u16; CHUNK / 64],
-        /// The last event of each tile + 1, and the one before each event
-        last: [u16; ROWS / TILE],
-        before: [u16; EVENTS],
-        events: [u64; EVENTS],
+        /// Whether a run of positions begins somewhere that have the same candidate, which could be a long match
+        starts: List<u8>,
+        /// Where these are
+        runs: Places,
+        /// The matches in the order in which they begin. Those of use come last, and behind them is one that never begins.
+        list: [Long; MAX],
+        events: [Event; EVENTS],
+        /// The last match for each offset, or for one of those that have the same lowest bits: its offset, and where it ends
+        newest: [[u8; 4]; 64],
+        /// The number of the last event in each tile + 1, or 0, for the segments of each register
+        last: [[u16; ROWS / TILE]; 2],
     }
 }
 
-/// A match of the bytes from `start` to `end` in the chunk, with its offset - 1
-#[derive(Clone, Copy)]
-struct Long {
-    start: usize,
-    end: usize,
-    offset: u16,
-}
-
-impl Long {
-    #[inline(always)]
-    fn pack(self) -> u64 {
-        self.start as u64 | (self.end as u64) << 16 | (self.offset as u64) << 32
-    }
-    #[inline(always)]
-    fn unpack(x: u64) -> Long {
-        Long { start: x as u16 as usize, end: (x >> 16) as u16 as usize, offset: (x >> 32) as u16 }
+zeroable! {
+    /// A match in the chunk, with its offset - 1, and a position where this is the candidate
+    #[derive(Clone, Copy)]
+    #[repr(align(8))]
+    pub(super) struct Long {
+        pub(super) start: u16,
+        pub(super) end: u16,
+        pub(super) offset: u16,
+        pub(super) found: u16,
     }
 }
 
-/// Going back through a segment, a long match becomes possible.
-pub(super) struct Event {
-    pub(super) row: u8,
-    pub(super) lane: u8,
-    /// In how many more rows in front of this one it's possible
-    pub(super) rows: u8,
-    /// Its end in the segment, or behind it
-    pub(super) end: u16,
-    /// Its offset - 1
-    pub(super) offset: u16,
-}
-
-impl Event {
-    #[inline(always)]
-    fn pack(self) -> u64 {
-        let Event { row, lane, rows, end, offset } = self;
-        row as u64 | (lane as u64) << 8 | (rows as u64) << 16 | (end as u64) << 32 | (offset as u64) << 48
-    }
-    #[inline(always)]
-    fn unpack(x: u64) -> Event {
-        Event {
-            row: x as u8,
-            lane: (x >> 8) as u8,
-            rows: (x >> 16) as u8,
-            end: (x >> 32) as u16,
-            offset: (x >> 48) as u16,
-        }
+zeroable! {
+    /// Going back through a segment, a long match becomes possible.
+    #[derive(Clone, Copy)]
+    #[repr(align(8))]
+    struct Event {
+        /// The last position where it's possible
+        last: u16,
+        /// Its number in the list
+        long: u16,
+        /// The number of the event before this one in the same tile + 1, or 0
+        before: u16,
     }
 }
 
 simd! {
     /// Finds the long matches of a chunk. `left` is how much of the input there is from its beginning on.
-    pub(super) fn find(cpu, longs: &mut Longs, found: &Found, chunk: &Chunk, left: usize) {
+    pub(super) fn find(cpu, work: &mut Middle, left: usize) {
+        let Middle { longs, found, .. } = work;
+        let chunk = &found.chunk;
         let count = longs.find_runs(cpu, found, chunk.end());
-        longs.extend(cpu, found, chunk.position, count, left.min(chunk.size + MAX_MATCH));
-        longs.schedule(chunk.size);
+        let count = longs.extend(cpu, found, chunk.position, count, left.min(chunk.size + MAX_MATCH));
+        longs.schedule(cpu, count, chunk.size);
     }
 }
 
@@ -99,8 +81,14 @@ simd! {
 /// on. `from` is the chunk's position in the stream. The match may not begin in front of `min`: its copy would begin before the
 /// stream, where the window still has bytes of another one.
 #[inline(always)]
-fn grow(cpu: impl Simd, window: &Window, from: usize, long: Long, [min, max]: [usize; 2]) -> (Long, bool) {
-    let Long { start, end, offset } = long;
+fn grow(
+    cpu: impl Simd,
+    window: &Window,
+    from: usize,
+    offset: u16,
+    [start, end]: [usize; 2],
+    [min, max]: [usize; 2],
+) -> ([usize; 2], bool) {
     let [before, after] = [start.wrapping_sub(32), end].map(|i| {
         let at = (from.wrapping_add(i) as u16).wrapping_add(FRONT as u16);
         cpu.same_32(bytes_at(window, at), bytes_at(window, at.wrapping_sub(offset).wrapping_sub(1)))
@@ -108,144 +96,128 @@ fn grow(cpu: impl Simd, window: &Window, from: usize, long: Long, [min, max]: [u
     let start = start.saturating_sub(before.leading_ones() as usize).max(min);
     let end = end + after.trailing_ones() as usize;
     let goes_on = (before == u32::MAX) & (start > min) | (after == u32::MAX) & (end < max);
-    (Long { start, end, offset }, goes_on)
+    ([start, end], goes_on)
 }
 
 impl Longs {
     /// Lists where runs of positions begin that have the same candidate, and returns how many there are. All those that could be
     /// part of a longer one are left out where they can't: a position only counts if the 8 bytes in front of it are the same,
-    /// too. If the next one has another match, nobody knows yet how far this one goes. Then 2 are enough: with less, there
-    /// would be many more runs, but only 0.1% less output.
+    /// too. If the next one has another match, nobody knows yet how far this one goes. Then 2 are enough, or none in a small chunk.
+    /// In all of them, that would take 10% longer for 0.5% less output.
     #[inline(always)]
     fn find_runs<S: Simd>(&mut self, cpu: S, found: &Found, end: usize) -> usize {
-        let (eight, all, need) = (cpu.all(8), cpu.all(255), cpu.all(0xc0));
-        let (mut starts, mut before) = ([0; CHUNK / 64], 0);
-        let starts = &mut starts[..end.min(CHUNK) / 64];
-        for (b, starts) in starts.iter_mut().enumerate() {
-            let [mut longs, mut sames] = [[all; 4]; 2];
-            for part in 0..64 / S::N {
-                let at = b * 64 + part * S::N;
-                let front = cpu.load(&found.front, at);
-                let (offset, next) = (cpu.load_16(&found.offset, at), cpu.load_16(&found.offset, at + 1));
-                let [same, _] = cpu.packed([cpu.equal_16(offset[0], next[0]), cpu.equal_16(offset[1], next[1])]);
-                let same = cpu.in_order(same);
-                let open = cpu.without(cpu.equal(cpu.max(front, need), front), same);
-                let open = cpu.and(open, cpu.equal(cpu.load(&found.len, at), eight));
-                longs[part] = cpu.or(cpu.equal(front, all), open);
-                sames[part] = same;
-            }
-            let long = cpu.bits(longs);
-            let goes_on = long & cpu.bits(sames);
-            *starts = long & !(goes_on << 1 | before);
-            before = goes_on >> 63;
+        let need = if found.chunk.size < SMALL { 0 } else { 0xc0 };
+        let (eight, all, need) = (cpu.all(8), cpu.all(255), cpu.all(need));
+        // Whether the next position belongs to the same run
+        let mut before = cpu.all(0);
+        for at in (0..end).step_by(S::N) {
+            let front = cpu.load(&found.front, at);
+            let (offset, next) = (cpu.load_16(&found.offset, at), cpu.load_16(&found.offset, at + 1));
+            let [same, _] = cpu.packed([cpu.equal_16(offset[0], next[0]), cpu.equal_16(offset[1], next[1])]);
+            let same = cpu.in_order(same);
+            let open = cpu.without(cpu.equal(cpu.max(front, need), front), same);
+            let open = cpu.and(open, cpu.equal(cpu.load(&found.len, at), eight));
+            let long = cpu.or(cpu.equal(front, all), open);
+            let goes_on = cpu.and(long, same);
+            cpu.store(&mut self.starts, at, cpu.without(long, cpu.behind(before, goes_on)));
+            before = goes_on;
         }
-        ones(cpu.into(), starts, 4, &mut self.runs)
+        places(cpu.into(), &self.starts, end, 4, &mut self.runs)
     }
 
     /// Finds out how far the matches of the runs go in both directions, but not behind `max`, and lists those that are better
-    /// than all before from where they begin on.
+    /// than all before from where they begin on. Returns how many there are.
     #[inline(always)]
-    fn extend<S: Simd>(&mut self, cpu: S, found: &Found, from: usize, count: usize, max: usize) {
-        // The last match for each offset, or for one of those that have the same lowest bits: where it ends, and its offset
-        let mut newest = [[0, u16::MAX]; 64];
+    fn extend<S: Simd>(&mut self, cpu: S, found: &Found, from: usize, count: usize, max: usize) -> usize {
+        // No match has the offset that they begin with.
+        set_bytes(self.newest.as_flattened_mut(), 255);
         let (mut all, mut best, mut steps) = (0, 0, 0);
-        for &start in &self.runs[..count] {
-            let start = start as usize % CHUNK;
-            let offset = found.offset[start];
-            let newest = &mut newest[offset as usize % 64];
-            let mut long = Long { start, end: start + found.len[start] as usize, offset };
+        for &run in &self.runs.list[..count] {
+            let run = run as usize % CHUNK;
+            let offset = found.offset[run];
+            let newest = &mut self.newest[offset as usize % 64];
+            let mut long = [run, run + found.len[run] as usize];
             let min = (offset as usize + 1).saturating_sub(from);
             loop {
                 let goes_on;
-                (long, goes_on) = grow(cpu, &found.window, from, long, [min, max]);
+                (long, goes_on) = grow(cpu, &found.window, from, offset, long, [min, max]);
                 steps += 1;
                 if !goes_on || steps > STEPS {
                     break;
                 }
-                if newest[1] == offset && newest[0] as usize >= start {
+                let last = u32::from_le_bytes(*newest);
+                if last as u16 == offset && (last >> 16) as usize >= run {
                     // This is only one more part of a match that is known already.
-                    long.end = newest[0] as usize;
+                    long[1] = (last >> 16) as usize;
                     break;
                 }
             }
-            *newest = [long.end as u16, offset];
-            let (start, end) = (long.start, long.end.min(max));
+            *newest = (offset as u32 | (long[1] as u32) << 16).to_le_bytes();
+            let (start, end) = (long[0], long[1].min(max));
             // Each byte is worth some bits, and each bit of the offset costs one, again for every 256 bytes or so.
             let bits = 16 - offset.leading_zeros() as usize;
-            let score = (1 << 16) + end * 3 - bits * (1 + end.saturating_sub(start) / 256);
-            let keep = (score > best) & (end >= start + LONG) & (all < MAX - 1);
-            self.list[all % MAX] = Long { start, end, offset }.pack();
+            let score = (1 << 16) + end * 5 - bits * (1 + end.saturating_sub(start) / 256);
+            let keep = (score > best) & (end >= start + LEAST) & (all < MAX - 1);
             best = if keep { score } else { best };
+            self.list[all % MAX] = Long { start: start as u16, end: end as u16, offset, found: run as u16 };
             all += keep as usize;
         }
-        self.count = all;
+        all
     }
 
     /// Keeps only the matches that begin in front of all later ones, and finds out for each tile what happens in it.
     #[inline(always)]
-    fn schedule(&mut self, size: usize) {
-        self.starts.fill(0);
-        self.last.fill(0);
-        let (mut first, mut next, mut events) = (self.count, size, 0);
-        for i in (0..self.count).rev() {
+    fn schedule<S: Simd>(&mut self, _: S, count: usize, size: usize) {
+        self.last = [[0; ROWS / TILE]; 2];
+        self.list[count % MAX].start = u16::MAX;
+        let (mut first, mut next, mut events) = (count, size, 0);
+        for i in (0..count).rev() {
             no_unrolling();
-            let packed = self.list[i % MAX];
-            let Long { start, end, offset } = Long::unpack(packed);
+            let long = self.list[i % MAX];
+            let start = long.start as usize;
             if start >= next {
                 continue;
             }
             first -= 1;
-            self.list[first % MAX] = packed;
-            self.starts[start / 64 % (CHUNK / 64)] |= 1 << (start % 64);
-            // It is possible up to here, where the next one is better or less than 16 bytes of it are left.
-            let to = next.min(end + 1 - LONG);
+            self.list[first % MAX] = long;
+            // It is possible up to here, where the next one is better, or too few bytes of it are left, or the tile begins in which
+            // it ends: there, nobody knows yet what the way from its end is worth.
+            let end = long.end as usize;
+            let mut to = next.min(end + 1 - LEAST).min(end / TILE * TILE);
             next = start;
-            let mut from = start;
-            while from < to && events < EVENTS {
+            while to > start {
                 no_unrolling();
-                let (lane, begin) = (from / ROWS, from / ROWS * ROWS);
-                let last = (to - 1).min(begin + ROWS - 1);
-                let row = last - begin;
-                let event = Event {
-                    row: row as u8,
-                    lane: lane as u8,
-                    rows: (last - from) as u8,
-                    end: (end - begin) as u16,
-                    offset,
-                };
-                let tile = &mut self.last[row / TILE % (ROWS / TILE)];
-                (self.events[events], self.before[events]) = (event.pack(), *tile);
+                let last = to - 1;
+                let tile = &mut self.last[last / (S::N * ROWS) % 2][last / TILE % (ROWS / TILE)];
+                self.events[events % EVENTS] = Event { last: last as u16, long: first as u16, before: *tile };
                 events += 1;
                 *tile = events as u16;
-                from = last + 1;
+                // The same again for the segment in front of this one
+                to = last / ROWS * ROWS;
             }
         }
-        self.first = first;
-        let mut sum = 0;
-        for (in_front, starts) in self.in_front.iter_mut().zip(&self.starts) {
-            no_unrolling();
-            *in_front = sum;
-            sum += starts.count_ones() as u16;
-        }
     }
 
-    /// Does something for whatever happens in a tile.
+    /// Does something for each match that becomes possible in a tile of the segments of a register: it gets the last position
+    /// where it is, the match, and its number.
     #[inline(always)]
-    pub(super) fn events(&self, tile: usize, mut f: impl FnMut(Event)) {
-        let mut next = self.last[tile] as usize;
+    pub(super) fn events(&self, part: usize, tile: usize, mut f: impl FnMut(usize, Long, u16)) {
+        let mut next = self.last[part % 2][tile] as usize;
         while next > 0 {
-            let i = (next - 1) % EVENTS;
-            f(Event::unpack(self.events[i]));
-            next = self.before[i] as usize;
+            let event = self.events[(next - 1) % EVENTS];
+            f(event.last as usize, self.list[event.long as usize % MAX], event.long);
+            next = event.before as usize;
         }
     }
 
-    /// Offset - 1 and end of the last long match that begins at a position or in front of it. If there is none, it can be anything.
+    /// The last match that begins at a position or in front of it, if that isn't one in front of match `i`
     #[inline(always)]
-    pub(super) fn last_from(&self, at: usize) -> (u16, usize) {
-        let (group, bit) = (at / 64 % (CHUNK / 64), at % 64);
-        let number = self.in_front[group] as usize + (self.starts[group] << (63 - bit)).count_ones() as usize;
-        let long = Long::unpack(self.list[(self.first + number).wrapping_sub(1) % MAX]);
-        (long.offset, long.end)
+    pub(super) fn last_from(&self, i: u16, at: usize) -> Long {
+        let mut i = i as usize;
+        while self.list[(i + 1) % MAX].start as usize <= at {
+            no_unrolling();
+            i += 1;
+        }
+        self.list[i % MAX]
     }
 }

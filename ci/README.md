@@ -86,17 +86,17 @@ can still be tested in a program for another one. Then the place of the test sta
 ## How the workflows fit together
 
 `everything.yml` calls the others in this order: `packages` and `bundles`, then a job that writes down the checksums of all
-files, then all tests, then a job that writes the notes. If something can't be built, it doesn't start the tests. The workflows
-that it calls keep to this:
+files, then all tests, then a job that writes the notes. If something can't be built, it doesn't start the tests. In a night, it
+still starts those that don't need the packages. The workflows that it calls keep to this:
 
 - They have the triggers `workflow_dispatch` and `workflow_call`, with the same inputs. `only` chooses jobs or platforms. If it
   chooses none, nothing runs, and that isn't an error. With `reuse`, the packages are artifacts of the same run.
 - They get no more rights than `contents: read`, and no secrets. A workflow that asks for more can't be called.
 - They have no `concurrency` that depends on `github.workflow`, because that is the name of the caller here. If the runs for a push
   should cancel each other, the group needs the event in its name, so that they don't cancel the ones of the night or a release.
-- Before the checksums, nothing runs that comes from outside, except for the tools of the machine, of Rust and of Linux
-  distributions. `packages` and `bundles` can't use a cache. The tests of `bundles` need programs from elsewhere, so this
-  workflow is called twice: first with `test: false`, and after the checksums with `reuse: true`.
+- Before the checksums, nothing runs that comes from outside, except for the tools of the machine, of Rust and of Ubuntu.
+  `packages` and `bundles` can't use a cache. Their tests need programs from elsewhere, so these two are called twice: first with
+  `test: false`, and after the checksums with `reuse: true`.
 - Artifacts have unique names that start with what is in them. They are uploaded with `overwrite: true`, because a job that is
   started again uploads them again:
 

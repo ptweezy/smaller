@@ -5,13 +5,14 @@ use crate::common::load64;
 /// So many bytes can be read behind the end of an input. Whoever stops at the last of them has gone past the end.
 pub(super) const PAD: usize = 32;
 /// Copies all of `bytes` to `buffer`, from byte `at` on, and puts [`PAD`] zeros behind them. Returns everything up to there, or `None` if
-/// there isn't enough room.
-#[inline(never)]
+/// there isn't enough room. (What a loop makes of bytes behind the end can get into the caller's buffer, so they must not be what is left
+/// of another stream.)
+#[inline(always)]
 pub(super) fn padded<'a>(buffer: &'a mut [u8], at: usize, bytes: &[u8]) -> Option<&'a [u8]> {
     let end = at + bytes.len();
     let all = buffer.get_mut(..end + PAD)?;
-    *all.last_chunk_mut()? = [0; PAD];
     all.get_mut(at..end)?.copy_from_slice(bytes);
+    *all.last_chunk_mut()? = [0; PAD];
     Some(all)
 }
 

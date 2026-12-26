@@ -2,13 +2,15 @@
 //! SIMD loads and stores that take arrays instead of pointers, large structures of zeros on the heap, which wait for the next
 //! user when nobody needs them any more, and tables that are made once for the whole program.
 #![allow(dead_code)]
-use crate::deflate::SPARES;
+use crate::common::no_unrolling;
+use crate::deflate::{Buffers, EngineParts, SPARES};
+use crate::inflate::{Decompressor, Few, Lanes};
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use alloc::boxed::Box;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
-use core::ptr::{null_mut, slice_from_raw_parts_mut};
+use core::ptr::null_mut;
 
 /// Types for which any bytes are a valid value, and which have no padding
 ///
@@ -23,18 +25,13 @@ macro_rules! plain {
         unsafe impl Zeroable for $t {
             #[cfg(test)]
             fn spoil(all: &mut [$t], junk: &mut Junk) {
-                // The first ones, and then the same again and again: Miri copies faster than it runs code.
-                let mut done = all.len().min(if cfg!(miri) { 50 } else { 5000 });
-                for x in &mut all[..done] {
+                let first = all.len().min(if cfg!(miri) { 50 } else { 5000 });
+                for x in &mut all[..first] {
                     let mut bytes = x.to_ne_bytes();
                     junk(&mut bytes);
                     *x = <$t>::from_ne_bytes(bytes);
                 }
-                while done < all.len() {
-                    let more = done.min(all.len() - done);
-                    all.copy_within(..more, done);
-                    done += more;
-                }
+                repeat(all, first);
             }
         }
     )*};
@@ -43,7 +40,8 @@ plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
 // SAFETY: arrays have no padding between their elements
 unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 
-/// Types for which zeros are a valid value. The macro `zeroable!` implements it for structures.
+/// Types for which zeros are a valid value, and of which a copy is as good as the original. The macro `zeroable!` implements it
+/// for structures.
 ///
 /// # Safety
 /// That has to be true.
@@ -81,30 +79,55 @@ pub(crate) fn spoil<T: Zeroable>(memory: &mut T, junk: &mut Junk) {
     T::spoil(core::slice::from_mut(memory), junk);
 }
 
-/// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that.
-/// `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
+/// Puts the first ones of these into the others, again and again: Miri copies faster than it runs code.
+#[cfg(test)]
+pub(crate) fn repeat<T: Zeroable>(all: &mut [T], first: usize) {
+    let (from, mut done) = (all.as_mut_ptr(), first);
+    while done < all.len() {
+        let more = done.min(all.len() - done);
+        // SAFETY: both parts are in the slice, one behind the other, and such types can be copied.
+        unsafe { from.copy_to_nonoverlapping(from.add(done), more) };
+        done += more;
+    }
+}
+/// Whether there is nothing in here. Miri compares large pieces of memory much faster than it runs code for each number.
+#[cfg(test)]
+pub(crate) fn is_zero<T: Zeroable + Clone + PartialEq + Default>(numbers: &[T]) -> bool {
+    *numbers == *std::vec![T::default(); numbers.len()]
+}
+
+/// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that. The last one may have a
+/// type that is a parameter. `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
 macro_rules! zeroable {
-    (@check $name:ident { $($f:ident: $t:ty),* $(,)? }) => {
-        const _: fn(&$name) = |s| {
-            fn zeroable<T: crate::mem::Zeroable>(_: &T) {}
-            let $name { $($f),* } = s; // This doesn't compile if a field is missing in the list.
-            $(zeroable($f);)* // This takes the real type of the field, whatever the list says.
+    (@check $name:ident $(<$p:ident>)? { $($f:ident: $t:ty),* $(,)? }) => {
+        const _: () = {
+            #[allow(dead_code)]
+            fn check$(<$p: crate::mem::Zeroable>)?(s: &$name$(<$p>)?) {
+                fn zeroable<T: crate::mem::Zeroable>(_: &T) {}
+                let $name { $($f),* } = s; // This doesn't compile if a field is missing in the list.
+                $(zeroable($f);)* // This takes the real type of the field, whatever the list says.
+            }
         };
         // SAFETY: zeros are valid for all fields.
         #[allow(unsafe_code)]
-        unsafe impl crate::mem::Zeroable for $name {
+        unsafe impl$(<$p: crate::mem::Zeroable>)? crate::mem::Zeroable for $name$(<$p>)? {
             #[cfg(test)]
-            fn spoil(all: &mut [$name], junk: &mut crate::mem::Junk) {
-                for $name { $($f),* } in all {
+            fn spoil(all: &mut [Self], junk: &mut crate::mem::Junk) {
+                let first = all.len().min(if cfg!(miri) { 5 } else { all.len() });
+                for $name { $($f),* } in &mut all[..first] {
                     $(crate::mem::spoil($f, junk);)*
                 }
+                crate::mem::repeat(all, first);
             }
         }
     };
-    ($(#[$m:meta])* $v:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
+    (
+        $(#[$m:meta])*
+        $v:vis struct $name:ident $(<$p:ident: ?Sized = $any:ty>)? { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }
+    ) => {
         $(#[$m])*
-        $v struct $name { $($(#[$fm])* $fv $f: $t),* }
-        zeroable! { @check $name { $($f: $t),* } }
+        $v struct $name$(<$p: ?Sized = $any>)? { $($(#[$fm])* $fv $f: $t),* }
+        zeroable! { @check $name$(<$p>)? { $($f: $t),* } }
     };
 }
 
@@ -117,24 +140,14 @@ pub(crate) fn zeroed<T: Zeroable>() -> Option<Box<T>> {
         if p.is_null() { None } else { Some(Box::from_raw(p)) }
     }
 }
-/// The same for so many bytes, at least one
-pub(crate) fn zeroed_bytes(len: usize) -> Option<Box<[u8]>> {
-    let layout = Layout::array::<u8>(len).ok().filter(|layout| layout.size() != 0)?;
-    // SAFETY: the memory has the size and alignment of the slice.
-    unsafe {
-        let p = zeros(layout);
-        if p.is_null() { None } else { Some(Box::from_raw(slice_from_raw_parts_mut(p, len))) }
-    }
-}
-/// Replaces a buffer by one of this size if it is shorter. What is in it stays at its start. `None` if memory runs out
+/// Moves the last `n` bytes in front of `end` to the start, so that there is room behind them.
 #[inline(never)]
-pub(crate) fn grow(buffer: &mut Box<[u8]>, size: usize) -> Option<&mut [u8]> {
-    if buffer.len() < size {
-        let mut new = zeroed_bytes(size)?;
-        new[..buffer.len()].copy_from_slice(buffer);
-        *buffer = new;
-    }
-    Some(buffer)
+pub(crate) fn keep(data: &mut [u8], end: &mut usize, n: usize) {
+    debug_assert!(n <= *end && *end <= data.len());
+    // This says the same in a way that can't fail, which takes less code.
+    let to = (*end).min(data.len());
+    data.copy_within(to.saturating_sub(n)..to, 0);
+    *end = n;
 }
 /// The part of both that is always the same
 ///
@@ -164,20 +177,55 @@ pub(crate) fn get<T: Zeroable>(memory: &mut Option<Box<T>>) -> Option<&mut T> {
 pub(crate) unsafe trait Reusable: Zeroable + Send + 'static {
     const NUMBER: usize;
 }
-/// `reused! { static SPARES: A = Type, B = Other }` makes the list of places for all such types, one for each of them.
+/// `reused! { static SPARES; struct One { a: Type, b: Other } struct Two { c: Third } }` makes the list of places for all such types, one for
+/// each of them, and these structs. Each struct gives back what is in it, but `struct Two in Other` leaves that to the type `Other`.
 macro_rules! reused {
-    ($(#[$m:meta])* static $all:ident: $($(#[$t:meta])* $name:ident = $type:ty),* $(,)?) => {
-        enum Number { $($(#[$t])* $name,)* All }
+    (@drop $all:ident $parts:ident in $whole:ident $($numbers:tt)*) => {};
+    (@drop $all:ident $parts:ident $($numbers:tt)*) => {
+        impl Drop for $parts {
+            #[inline(always)]
+            fn drop(&mut self) {
+                // The places in the order of the fields
+                const NUMBERS: &[usize] = &$($numbers)*;
+                let (first, last) = (NUMBERS[0], NUMBERS[NUMBERS.len() - 1]);
+                // SAFETY: this is a C struct, and each of its fields is the pointer of a box, or null.
+                #[allow(unsafe_code)]
+                unsafe { crate::mem::give_back(&$all[first..=last], core::ptr::from_mut(self).cast()) }
+            }
+        }
+    };
+    ($(#[$m:meta])* static $all:ident; $($(#[$s:meta])* struct $parts:ident $(in $whole:ident)? { $($(#[$t:meta])* $name:ident: $type:ty),* $(,)? })*) => {
+        #[allow(non_camel_case_types)]
+        enum Number { $($($(#[$t])* $name,)*)* All }
         $(#[$m])*
-        pub(crate) static $all: [crate::mem::Spare; Number::All as usize] = [$($(#[$t])* crate::mem::Spare::new::<$type>()),*];
+        pub(crate) static $all: [crate::mem::Spare; Number::All as usize] = [$($($(#[$t])* crate::mem::Spare::new::<$type>(),)*)*];
         $(
+            $(#[$s])*
+            #[repr(C)]
+            #[derive(Default)]
+            pub(crate) struct $parts { $($(#[$t])* pub(crate) $name: crate::mem::Part<$type>),* }
+            impl $parts {
+                pub(crate) const fn new() -> $parts {
+                    $parts { $($(#[$t])* $name: crate::mem::Part::new(None)),* }
+                }
+                /// Those that there are
+                #[cfg(test)]
+                #[allow(dead_code)] // Not every struct has a test that asks for them.
+                pub(crate) fn all(&mut self) -> impl Iterator<Item = &mut dyn crate::mem::AnyPart> {
+                    let all = [$($(#[$t])* self.$name.as_mut().map(|part| part as &mut dyn crate::mem::AnyPart)),*];
+                    all.into_iter().flatten()
+                }
+            }
+            reused!(@drop $all $parts $(in $whole)? [$($(#[$t])* { Number::$name as usize }),*]);
+        )*
+        $($(
             $(#[$t])*
             // SAFETY: that's how the list is made.
             #[allow(unsafe_code)]
             unsafe impl crate::mem::Reusable for $type {
                 const NUMBER: usize = Number::$name as usize;
             }
-        )*
+        )*)*
     };
 }
 
@@ -194,6 +242,7 @@ impl Spare {
 }
 
 /// A box for one of these types
+#[repr(transparent)]
 pub(crate) struct Reused<T: Reusable>(ManuallyDrop<Box<T>>);
 impl<T: Reusable> Reused<T> {
     /// It has zeros in it, or whatever its last user has left. `None` if memory runs out
@@ -213,12 +262,18 @@ impl<T: Reusable> Reused<T> {
         }
         memory.as_deref_mut()
     }
+    /// The same with less code, for what isn't needed for every message
+    #[inline(always)]
+    pub(crate) fn find(memory: &mut Option<Reused<T>>) -> Option<&mut T> {
+        // SAFETY: this is the pointer of a box, or null for `None`, and `fill` puts memory for a T there.
+        unsafe { fill(&mut *core::ptr::from_mut(memory).cast::<*mut u8>(), T::NUMBER).cast::<T>().as_mut() }
+    }
 }
 impl<T: Reusable> Drop for Reused<T> {
     #[inline(always)]
     fn drop(&mut self) {
         // SAFETY: nobody uses it after this, and it is memory for a T.
-        unsafe { give(T::NUMBER, Box::into_raw(ManuallyDrop::take(&mut self.0)).cast()) }
+        unsafe { put(&SPARES[T::NUMBER], Box::into_raw(ManuallyDrop::take(&mut self.0)).cast()) }
     }
 }
 impl<T: Reusable> Deref for Reused<T> {
@@ -237,14 +292,14 @@ impl<T: Reusable> DerefMut for Reused<T> {
 
 /// Tests want to know whose memory somebody has got.
 #[cfg(test)]
-pub(crate) trait Part {
+pub(crate) trait AnyPart {
     fn place(&self) -> usize;
     fn size(&self) -> usize;
     /// Makes it what new memory is.
     fn clear(&mut self);
 }
 #[cfg(test)]
-impl<T: Reusable> Part for Reused<T> {
+impl<T: Reusable> AnyPart for Reused<T> {
     fn place(&self) -> usize {
         core::ptr::from_ref::<T>(self).addr()
     }
@@ -264,37 +319,65 @@ fn take(number: usize) -> *mut u8 {
     // SAFETY: the size isn't 0.
     if p.is_null() { unsafe { zeros(*layout) } } else { p }
 }
-/// Lets memory wait in the place with this number.
+/// What is in this field of a struct with reused memory. If that is nothing, it gets what [`take`] finds first.
+#[inline(never)]
+fn fill(part: &mut *mut u8, number: usize) -> *mut u8 {
+    if part.is_null() {
+        *part = take(number);
+    }
+    *part
+}
+/// A field for one of these types. Whoever has it has to give back what is in it.
+pub(crate) type Part<T> = ManuallyDrop<Option<Reused<T>>>;
+/// Lets each of these parts wait in its place.
 ///
 /// # Safety
-/// Nobody uses it any more, and it has the layout of that place.
-#[inline(always)]
-unsafe fn give(number: usize, p: *mut u8) {
-    // SAFETY: what the caller promises
-    unsafe { put(number, p) };
+/// There are as many as places, nobody uses them any more, and each is null or has the layout of its place.
+#[inline(never)]
+pub(crate) unsafe fn give_back(places: &[Spare], parts: *const *mut u8) {
+    for (i, spare) in places.iter().enumerate() {
+        no_unrolling();
+        // SAFETY: what the caller promises
+        unsafe {
+            let part = *parts.add(i);
+            if !part.is_null() {
+                put(spare, part);
+            }
+        }
+    }
+}
+/// The parts of a decompressor are in two structs, one behind the other, and so are their places. So one call gives back all of them.
+impl Drop for Decompressor {
+    #[inline(always)]
+    fn drop(&mut self) {
+        const {
+            assert!(Decompressor::PARTS[0] == 0 && Decompressor::PARTS[1] == size_of::<Buffers>());
+            let parts = Lanes::NUMBER + 1 - Few::NUMBER;
+            assert!(size_of::<Buffers>() + size_of::<EngineParts>() == parts * size_of::<*mut u8>());
+        }
+        // SAFETY: these are C structs, and each of their fields is the pointer of a box, or null.
+        unsafe { give_back(&SPARES[Few::NUMBER..=Lanes::NUMBER], core::ptr::from_mut(self).cast()) }
+    }
 }
 /// Gives the system all memory that waits.
 pub(crate) fn free_unused() {
-    let mut number = 0;
-    // SAFETY: this puts nothing there.
-    while unsafe { put(number, null_mut()) } {
-        number += 1;
+    for spare in &SPARES {
+        no_unrolling();
+        // SAFETY: this is nobody's memory.
+        unsafe { put(spare, null_mut()) }
     }
 }
-/// Replaces what is in a place by this memory, or by nothing if it is null. What was there goes back to the system. Returns whether
-/// there is such a place.
+/// Replaces what is in a place by this memory, or by nothing if it is null. What was there goes back to the system.
 ///
 /// # Safety
 /// Nobody uses the memory any more, and it has the layout of that place.
-#[inline(never)]
-unsafe fn put(number: usize, p: *mut u8) -> bool {
-    let Some(Spare { place, layout }) = SPARES.get(number) else { return false };
+#[inline(always)]
+unsafe fn put(Spare { place, layout }: &Spare, p: *mut u8) {
     let last = exchange(place, p);
     if !last.is_null() {
         // SAFETY: whatever was in this place has its layout, and nobody else has it now.
         unsafe { dealloc(last, *layout) }
     }
-    true
 }
 
 /// Something that never changes, and that `make` makes out of zeros
@@ -458,7 +541,8 @@ impl<T: Constant> Once<T> {
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 /// SIMD vectors, which can be loaded from and stored to arrays of the same size at any address
 macro_rules! vectors {
@@ -487,6 +571,17 @@ mod vectors {
     vectors! { "avx": load256 store256 __m256i; }
     vectors! { "avx512f": load512 store512 __m512i; }
 
+    /// Asks for the cache line 4 KB after `a`, if the data `more` that follows `a` goes at least 1 KB further. By themselves, many CPUs
+    /// only fetch data ahead up to the end of a page of 4 KB. One line of 128 bytes is enough, as they fetch lines in pairs. If the data
+    /// ends earlier, this wouldn't pay: the requests would only hold up those for the first bytes. `HINT` says into which cache.
+    #[inline(always)]
+    pub(crate) fn fetch_ahead<const HINT: i32, T>(a: &T, more: &[T]) {
+        if size_of_val(more) >= 5120 {
+            // SAFETY: this reads nothing.
+            unsafe { _mm_prefetch::<HINT>(core::ptr::from_ref(a).cast::<i8>().wrapping_add(4096)) }
+        }
+    }
+
     /// A table that the compiler can't look into. From one that it knows, it makes a copy of each vector, and of each part of
     /// one that is needed, and these take more room than the table.
     #[inline(always)]
@@ -508,6 +603,14 @@ mod vectors {
     use super::Plain;
     use core::arch::aarch64::*;
     vectors! { "neon": load128 store128 uint8x16_t; load256 store256 uint8x16x2_t; load128_32 store128_32 uint32x4_t; load128_16 store128_16 uint16x8_t; }
+    vectors! { "neon": load64 store64 uint8x8_t; load64_16 store64_16 uint16x4_t; }
+    /// Stores number `ROW` of each of the four vectors, side by side.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(crate) fn store_row<const ROW: i32>(a: &mut [u8; 8], v: uint16x8x4_t) {
+        // SAFETY: these are 8 bytes, and they can be at any address.
+        unsafe { vst4q_lane_u16::<ROW>(a.as_mut_ptr().cast(), v) }
+    }
     /// A constant that comes from memory. The compiler makes one that it knows with several instructions.
     #[repr(align(16))]
     pub(crate) struct Fixed128(pub(crate) [u64; 2]);
@@ -536,6 +639,25 @@ mod vectors {
         }
     }
 
+    /// Asks for the cache line 512 bytes after the start of the block `a`, if the data `more` that follows `a` goes that far. If not, it
+    /// returns false.
+    #[cfg(not(target_vendor = "apple"))]
+    #[inline(always)]
+    pub(crate) fn fetch_ahead(a: &[u8; 32], more: &[u8]) -> bool {
+        let far = more.len() >= 512;
+        #[cfg(miri)]
+        let _ = a;
+        #[cfg(not(miri))]
+        if far {
+            // SAFETY: this reads nothing. With 32-bit pointers, the upper half of the register can be anything, but asking for data that
+            // isn't there does nothing.
+            unsafe {
+                core::arch::asm!("prfm pldl1keep, [{:x}, 512]", in(reg) a.as_ptr(), options(nostack, preserves_flags, readonly))
+            }
+        }
+        far
+    }
+
     /// A vector that begins with `x` and has zeros after it. It goes there with a store and a load, not with a move between
     /// registers.
     #[cfg(not(target_vendor = "apple"))]
@@ -547,9 +669,36 @@ mod vectors {
         vsetq_lane_u32::<0>(x, vdupq_n_u32(0))
     }
 }
+/// In WebAssembly, all vectors have the same type. What takes 64 bits is in the lower half of one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod vectors {
+    use super::Plain;
+    use core::arch::wasm32::*;
+    vectors! { "simd128": load128 store128 v128; load128_16 store128_16 v128; load128_32 store128_32 v128; }
+    #[inline(always)]
+    pub(crate) fn load64_16(a: &[u16; 4]) -> v128 {
+        // SAFETY: these are 8 bytes, and they can be at any address.
+        unsafe { v128_load64_zero(a.as_ptr().cast()) }
+    }
+    #[inline(always)]
+    pub(crate) fn store64<A: Plain>(a: &mut A, v: v128) {
+        const { assert!(size_of::<A>() == 8) };
+        // SAFETY: these are 8 bytes, and they can be at any address. Any bytes are fine for the type.
+        unsafe { v128_store64_lane::<0>(v, core::ptr::from_mut(a).cast()) }
+    }
+    /// Stores row `ROW` of 8. There are two of them in each vector.
+    #[inline(always)]
+    pub(crate) fn store_row<const ROW: usize>(a: &mut [u8; 8], rows: [v128; 4]) {
+        store64(
+            a,
+            if ROW.is_multiple_of(2) { rows[ROW / 2] } else { u64x2_shuffle::<1, 1>(rows[ROW / 2], rows[ROW / 2]) },
+        );
+    }
+}
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[allow(unused_imports)]
 pub(crate) use vectors::*;

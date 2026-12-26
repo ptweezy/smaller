@@ -247,7 +247,7 @@ fn random_records() {
             block = kind(&mut r, &mut memory).unwrap();
         }
         before[round as usize % 70000] = round as u8;
-        block.tables.more.longer = [0; 2].map(|_| r.below(4000) as u32);
+        block.tables.more.matches = [0; 3].map(|_| r.below(8000) as u32);
         // Where the output starts: near the start, near the window's size, or anywhere
         let at = match r.below(4) {
             0 => r.small(3000),

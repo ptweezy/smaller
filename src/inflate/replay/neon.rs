@@ -5,8 +5,8 @@ use crate::mem::*;
 use core::arch::aarch64::*;
 
 const G: usize = 8;
-/// From how many on, `Large::longer` are many
-const OFTEN: [u32; 2] = [(1 << 15) / 24, (1 << 15) / 16];
+/// From how many on, `Large::matches` of more than 16 bytes, and of more than 32, are many
+const OFTEN: [u32; 2] = [(1 << 16) / 24, (1 << 16) / 16];
 
 /// What a group does, without knowing where it starts: 16 bits per record
 #[derive(Clone, Copy)]
@@ -110,7 +110,10 @@ fn prepare(e: &[u32; G], c: &[u32; G], x: &[u32; G], copied: uint16x8_t) -> Grou
     let two = vbslq_u16(vtstq_u16(el, set(2 << 6)), eh, vsliq_n_u16::<8>(eh, xh));
     let text = [vzip1q_u16(two, xh), vzip2q_u16(two, xh)];
     let reach = vbicq_u16(offset, none);
-    Group { size, literals, offset, reach, text, special: too_long(size, literals, reach, copied) }
+    // One byte for each record, as in `too_long`, but bit 6 says whether its entry is `OPEN`.
+    let special = vcgtq_u16(size, vaddq_u16(literals, vminq_u16(reach, copied)));
+    let special = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(vbslq_u16(set(OPEN), el, special))));
+    Group { size, literals, offset, reach, text, special }
 }
 
 /// Finds offsets that may be too large in a group that starts at `begin`. (Without a match, the offset is one that may be too large
@@ -196,7 +199,6 @@ fn special(w: &mut Window, g: &Group, p: &Places) -> Option<usize> {
 /// See [`drive`]. The records of a group get copies of 16 bytes if no match among them is longer than `short[0]`, or of 32 if none is
 /// longer than `short[1]`, or else of 64.
 #[target_feature(enable = "neon")]
-#[inline(never)]
 fn work(t: &Large, short: [u32; 2], w: &mut Window, limit: usize, records: Records, at: &mut usize) -> usize {
     // Multiplying by this adds up numbers that are in one register. (There is no carry: all sums are below 2^16.)
     const EACH: u64 = 0x0001_0001_0001_0001;
@@ -214,10 +216,14 @@ fn work(t: &Large, short: [u32; 2], w: &mut Window, limit: usize, records: Recor
         // copy, and the CPU loses little time if it has guessed wrong.
         let mut next = group;
         if i < count {
-            if any_open(&e[i]) {
+            // Whether it has to be completed is found out together with the rest: a look of its own at the entries takes longer.
+            loop {
+                next = prepare(&e[i], &c[i], &x[i], short[0]);
+                if next.special & 0x4040_4040_4040_4040 == 0 {
+                    break;
+                }
                 complete(t, [&mut e[i], &mut c[i], &mut x[i]]);
             }
-            next = prepare(&e[i], &c[i], &x[i], short[0]);
         }
         let mut g = group;
         let sums = halves(g.size).map(|size| size.wrapping_mul(EACH));
@@ -262,6 +268,7 @@ fn work(t: &Large, short: [u32; 2], w: &mut Window, limit: usize, records: Recor
 
 simd_fn! { Neon = "neon"; pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> usize {
     // If there are many longer matches, the CPU can't guess which groups have some. Then all of them get the longer copies.
-    let short = [if t.longer[0] > OFTEN[0] { 0 } else { 16 }, if t.longer[1] > OFTEN[1] { 0 } else { 32 }];
+    let [_, more, most] = t.matches;
+    let short = [if more + most > OFTEN[0] { 0 } else { 16 }, if most > OFTEN[1] { 0 } else { 32 }];
     drive::<G>(records, out, |w, limit, records, at| work(t, short, w, limit, records, at))
 } }

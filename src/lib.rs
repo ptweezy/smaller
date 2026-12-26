@@ -22,9 +22,14 @@
 //! | 0 | Stores the data as it is |
 //! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each finds more than the one before |
 //! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
+//! | 9 | Finds the nearest match of every length for each position, and then looks for the cheapest way again and again. Its output is the smallest one, but it takes about 50 times as long as level 8, and some tenths of a millisecond even for a few bytes |
 //!
-//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does what
-//! CPUs without these instructions make at levels 4 to 8. All of them use faster code for small inputs.
+//! Level 9 makes the same output on every CPU, and levels 4 to 8 on every one with AVX2 or NEON, and in WebAssembly with SIMD. What
+//! levels 1 to 3 make depends on the CPU, and so does what CPUs without these instructions make at levels 4 to 8. Levels 1 to 8 use
+//! faster code for small inputs.
+//!
+//! Up to 4 KB, level 1 is for speed alone: such an input, or what a stream gets between two flushes, is mostly written with the
+//! codes that the format has for all data. With 1 KB, that is 2.5 times as fast as level 2, and the output is 20% larger.
 //!
 //! # Unsafe code
 //!

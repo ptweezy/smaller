@@ -73,12 +73,14 @@ fn everything_at_once() {
 
 #[test]
 fn large_streams() {
-    // Much more than the window, with pieces that are smaller or larger than that
+    // Much more than the window, with pieces that are smaller or larger than that. In Miri, it's a single block with a little more.
+    const SIZES: [usize; 7] = [64, 1000, 4096, 32768, 65536, 100_000, 1 << 20];
+    let (least, sizes, step) = if small() { (33_000, &SIZES[1..], 4) } else { (300_000, &SIZES[..], 1) };
     random_cases(if small() { 1 } else { 30 }, |t| {
         let format = t.rng.pick(&FORMATS);
-        let (least, most) = if small() { (40_000, 80_000) } else { (300_000, 3_000_000) };
         let s = loop {
-            let s = random::valid(&mut t.rng, most);
+            let r = &mut t.rng;
+            let s = if small() { random::large_block(r, 36_000) } else { random::valid(r, 3_000_000) };
             if s.out.len() > least {
                 break s;
             }
@@ -86,9 +88,8 @@ fn large_streams() {
         let stream = wrap(format, &s.bytes, &s.out);
         let v = t.judge(format, &stream, s.out.len());
         t.forget_streams(); // Their first windows are smaller.
-        const SIZES: [usize; 7] = [64, 1000, 4096, 32768, 65536, 100_000, 1 << 20];
-        for n in SIZES.into_iter().step_by(if small() { 5 } else { 1 }) {
-            let m = t.rng.pick(&SIZES);
+        for &n in sizes.iter().step_by(step) {
+            let m = t.rng.pick(sizes);
             t.check_in_pieces(format, &stream, s.out.len(), &v, [n, m].map(Cuts::Every));
             t.check_in_pieces(format, &stream, s.out.len(), &v, [n, m].map(Cuts::Random));
         }
@@ -240,9 +241,10 @@ fn one_after_the_other() {
     random_cases(200, |t| {
         let Some(mut d) = StreamDecompressor::new(Format::Raw) else { return };
         let (mut file, mut members) = (Vec::new(), Vec::new());
-        for _ in 0..10 {
+        for _ in 0..if small() { 3 } else { 10 } {
             let format = t.rng.pick(&FORMATS);
-            let max = t.rng.pick(&[0, 10, 300, 3000, if small() { 1000 } else { 100_000 }]);
+            let (large, max) = if small() { (500, 1000) } else { (3000, 100_000) };
+            let max = t.rng.pick(&[0, 10, 300, large, max]);
             let s = random::valid(&mut t.rng, max);
             file.extend(wrap(format, &s.bytes, &s.out));
             members.push((format, s.out, file.len()));
@@ -326,25 +328,51 @@ fn nothing_of_other_streams() {
                 let check = |r: &mut Rng, m: usize, run: &mut dyn FnMut(usize, &mut [u8]) -> Result<Progress, _>| {
                     let mut outputs = [vec![0; m], vec![0; m]];
                     let [a, b] = [0, 1].map(|i| run(i, &mut outputs[i]));
-                    assert_eq!(a, b, "it depends on the streams before");
+                    // How far a step of the decoder gets can depend on what is in the stream itself.
+                    assert!(!is_same || a == b, "it depends on the streams before: {a:?}, {b:?}");
                     assert!(!is_same || outputs[0] == outputs[1], "bytes of another stream behind the output");
                     // Sometimes, somebody gives up.
-                    a.ok().filter(|p| p.status != Status::Done && !r.one_in(100))
+                    let p = [a.ok()?, b.ok()?];
+                    (p.iter().all(|p| p.status != Status::Done) && !r.one_in(100)).then_some(p)
                 };
                 both.iter_mut().for_each(|d| d.reset(Format::Raw, None));
-                let (mut at, size) = (0, streams[0].bytes.len());
+                let (mut at, size) = ([0; 2], streams[0].bytes.len());
                 loop {
-                    let (to, m) = (size.min(at + 1 + r.skewed(size - at)), r.skewed(100_000));
-                    let p = check(r, m, &mut |i, out| both[i].decompress(&streams[i].bytes[at..to], out));
-                    let Some(p) = p.filter(|p| p.status == Status::NeedsOutput || at + p.read < size) else { break };
-                    at += p.read;
+                    let (n, m) = (1 + r.skewed(size - at[0]), r.skewed(100_000));
+                    let p = check(r, m, &mut |i, out| {
+                        both[i].decompress(&streams[i].bytes[at[i]..size.min(at[i] + n)], out)
+                    });
+                    let Some(p) = p else { break };
+                    (0..2).for_each(|i| at[i] += p[i].read);
+                    if (0..2).any(|i| p[i].status == Status::NeedsInput && at[i] == size) {
+                        break;
+                    }
                 }
-                // The same in one go
+                // The same in one go. If the end is missing, a decoder may go past it before it knows that.
                 let m = if r.one_in(3) { r.skewed(300_000) } else { streams[0].out.len() + r.skewed(3000) };
+                let to = size - if r.one_in(2) { r.skewed(size) } else { 0 };
                 check(r, m, &mut |i, out| {
-                    let done = whole[i].decompress(Format::Raw, &streams[i].bytes, out)?;
+                    let done = whole[i].decompress(Format::Raw, &streams[i].bytes[..to], out)?;
                     Ok(Progress { read: done.read, written: done.written, status: Status::Done })
                 });
+            }
+            // Usual data with something behind the stream, as in an archive. If there is much more room than needed, the decoder writes all
+            // of the output right there.
+            for _ in 0..if small() { 0 } else { 10 } {
+                let before = twins(r, 40_000);
+                let (level, n) = (r.pick(&[1, 6]), r.range(2000, 30_000));
+                let plain = data::any(r, n);
+                let mut stream = zmash::Compressor::new(level).unwrap().compress_to_vec(Format::Raw, &plain);
+                stream.extend([0x55; 300]);
+                let outputs = [0, 1].map(|i| {
+                    let d = &mut whole[i];
+                    assert!(d.decompress(Format::Raw, &before[i].bytes, &mut vec![0; before[i].out.len()]).is_ok());
+                    let mut out = vec![0; 100_000];
+                    assert_eq!(d.decompress(Format::Raw, &stream, &mut out).unwrap().written, n);
+                    out
+                });
+                assert!(outputs[0] == outputs[1], "bytes of another stream behind the output");
+                assert!(outputs[0].starts_with(&plain));
             }
         }
         subject::limit_features(!0);

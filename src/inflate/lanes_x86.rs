@@ -4,6 +4,7 @@ use super::lanes::{LANES, State};
 use super::step_bits::STEP_MAX;
 use super::store::{GROUP, PARTS, STRIDE, Store};
 use super::tables::*;
+use crate::common::part;
 pub(super) use crate::cpu::Avx2 as Cpu;
 use core::arch::asm;
 use core::hint::black_box;
@@ -154,13 +155,14 @@ impl<'a> Loop<'a> {
     pub(super) const WORKS: bool = true;
 
     /// Something that only exists if the CPU can run the loop. Miri can't run assembly.
+    #[inline(always)]
     pub(super) fn cpu() -> Option<Cpu> {
         if cfg!(miri) { None } else { Cpu::get() }
     }
 
     /// Steps start up to bit `last` of the input, and read 8 bytes there.
     pub(super) fn new(cpu: Cpu, input: &'a [u8], last: u32, _: &mut Window) -> Option<Loop<'a>> {
-        let input = &input[..last as usize / 8 + 8];
+        let input = part(input, ..last as usize / 8 + 8);
         // Bit addresses have to fit in 64 bits.
         (input.as_ptr().addr() as u64 >> 60 == 0).then_some(Loop { cpu, input, last })
     }

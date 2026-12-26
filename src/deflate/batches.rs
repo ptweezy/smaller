@@ -5,7 +5,7 @@ use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
 use super::table::Constants;
 use crate::common::*;
 #[cfg(test)]
-use crate::mem::{Junk, spoil};
+use crate::mem::{Junk, Zeroable, is_zero, spoil};
 
 /// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
 pub(super) type Window = [u8; (1 << 16) + 192];
@@ -16,6 +16,12 @@ pub(super) const REACH: usize = (1 << 16) - (2 << 10);
 const _: () = assert!(size_of::<Window>() - REACH == PADDING);
 /// No batch starts earlier in the stream. So the passes can always compare this many bytes in front of a place.
 pub(super) const FRONT: usize = HISTORY - WINDOW_SIZE;
+
+/// Up to this size, the first level writes a segment with the static codes. Making others would take longer than all the rest at 1 KB,
+/// and two thirds of that here. It has to fit into one batch of each finder.
+pub(super) const FEW: usize = 4096;
+/// Up to this size, it looks up every position, and otherwise one of 2.
+const ALL: usize = 384;
 
 /// Room for the matches of a batch. The lists are a bit longer, because 8 matches are written at once.
 pub(super) const MATCHES: usize = 8 << 10;
@@ -33,12 +39,21 @@ pub(super) struct Batch<'a> {
     /// 0, it's the next 4 bytes.
     #[allow(dead_code)] // The finders without SIMD don't need it.
     pub(super) strings: u32,
+    /// What a match costs, in eighths of a literal
+    #[allow(dead_code)]
+    pub(super) cost: u32,
+    /// They should look up one of so many positions.
+    #[allow(dead_code)]
+    pub(super) step: u32,
     /// The bits of a hash that count. The table has 2^14 entries, but a short message only gets one or two of them for each byte:
     /// that's enough for it, the others needn't get into the cache, and new memory for them would have to be cleared first.
     #[allow(dead_code)]
     pub(super) hash: u32,
     #[allow(dead_code)]
     pub(super) constants: &'a Constants,
+    /// The first place that matches can come from. The places in [`Found`] are counted from here.
+    #[allow(dead_code)]
+    pub(super) floor: usize,
 }
 
 /// The first 3 bytes. Instead of the fourth one, there is a 0, as shuffles put one there for a number above 127.
@@ -50,7 +65,8 @@ pub(super) const EVERY_OTHER: u32 = 0x0604_0200 ^ 0x0302_0100;
     test,
     any(
         all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )
 ))]
 impl Batch<'_> {
@@ -61,27 +77,23 @@ impl Batch<'_> {
     }
 }
 
-zeroable! {
-    /// The matches of a batch, with places in the window. The first entry stands for what is in front of the batch: it ends at 0
-    /// and has the offset of the last match, so that there always is one. For its start, the driver adds up how many bytes no batch
-    /// had because a match went on there. A finder that wants to know that sets it back to 0.
-    pub(super) struct Found {
-        /// How many there are, and so the number of the last one
-        pub(super) count: usize,
-        pub(super) start: [u32; MATCHES + 16],
-        pub(super) end: [u32; MATCHES + 16],
-        pub(super) offset: [u32; MATCHES + 16],
-    }
-}
+/// The matches of a batch, with places in the window. The first entry stands for what is in front of the batch: it ends at 0
+/// and has the offset of the last match, so that there always is one. For its start, the driver adds up how many bytes no batch
+/// had because a match went on there. A finder that wants to know that sets it back to 0.
+pub(super) type Found = Matches<[u32; 3 * ROOM]>;
+pub(super) const ROOM: usize = MATCHES + 1 + Matches::SLACK;
 zeroable! {
     /// Memory for [`compress`]
+    #[repr(C)] // What comes first needs less code.
     pub(super) struct Space {
-        pub(super) found: Found,
-        /// A copy of the end of the input, and how long the last one was. Behind that, there are only zeros.
-        copy: Window,
+        /// How long the last copy was
         used: usize,
-        /// For [`strings`]
+        /// What [`strings`] said about the last batch, and memory for it
+        kept: u32,
         places: [u8; 256],
+        pub(super) found: Found,
+        /// A copy of the end of the input. In front of it and behind it, there are only zeros.
+        copy: [u8; FRONT + size_of::<Window>()],
     }
 }
 
@@ -89,13 +101,15 @@ zeroable! {
 impl Space {
     /// Puts junk into all that an earlier stream may have changed.
     pub(super) fn spoil(&mut self, junk: &mut Junk) {
-        let Space { found, copy, used, places } = self;
-        assert!(found.end[0] == 0 && copy.iter().skip(*used).all(|&byte| byte == 0));
+        let Space { found, copy, used, places, kept } = self;
+        let (front, copy) = copy.split_at_mut(FRONT);
+        assert!(found.parts::<ROOM>()[1][0] == 0 && *front == [0; FRONT] && is_zero(&copy[*used..]));
         spoil(found, junk);
-        spoil(copy, junk);
+        Zeroable::spoil(copy, junk);
         spoil(used, junk);
         spoil(places, junk);
-        found.end[0] = 0;
+        spoil(kept, junk);
+        found.parts::<ROOM>()[1][0] = 0;
         *used %= copy.len() + 1;
         copy[*used..].fill(0);
     }
@@ -106,81 +120,104 @@ impl Space {
 /// `passes` goes through one batch of up to 16 KB, and returns where it ends. It puts its matches into the list, in their
 /// order. None may start in front of the batch. If the last one goes on behind it, then the next batch starts there.
 ///
-/// If it looks up `all` positions anyway, tables of numbers take less time than for the others, so it looks for them with more care.
-#[inline(never)]
+/// They should look up one of `step` positions. With 1, tables of numbers take less time than for the others, so this looks for them with
+/// more care. 0 is for passes that decide this themselves, and whose window has to begin with the input.
+// 64-bit ARM has enough registers for it within its caller, where it takes fewer bytes.
+#[cfg_attr(not(target_arch = "aarch64"), inline(never))]
 pub(super) fn compress(
-    all: bool,
+    step: usize,
     stream: &mut Stream,
     space: &mut Space,
     passes: &mut dyn FnMut(&Batch, &mut Found, &mut Stream) -> usize,
 ) -> Result<(), NoSpace> {
-    let Segment { input, from, .. } = stream.segment;
-    let Space { found, copy, used, places } = space;
+    let Segment { input, from, last, .. } = stream.segment;
+    let Space { found, copy, used, places, kept } = space;
+    let whole = (from == 0) & last;
+    let new = input.len() - from;
     let mut copied = input.len() + 1; // where the part of the input in `copy` starts
-    let mut at = from.max(FRONT).min(input.len());
+    // The window of a short input begins with the zeros in front of its copy. So the passes can look up its first bytes, too.
+    let ahead = if (new <= FEW) & whole & (step != 0) { FRONT } else { 0 };
+    let mut step = if stream.few { 1 + (new > ALL) as usize } else { step };
+    let mut at = from.max(FRONT - ahead).min(input.len());
     if from == 0 {
-        found.offset[0] = 1;
+        (found.parts::<ROOM>()[2][0], *kept) = (1, 0);
     }
-    // Eight bytes in 1..128 look like text. For small ones, looking for a table would take 2 to 3% of the time.
+    // Eight bytes in 1..128 look like text, but not behind a table, whose rows can have letters, too. For small texts, looking for a table
+    // would take 2 to 3% of the time.
     if let Some(&bytes) = input.get(at..).and_then(|rest| rest.first_chunk()) {
         let bytes = u64::from_le_bytes(bytes);
-        if (bytes.wrapping_sub(!0 / 255) | bytes) & (!0 / 255 << 7) == 0 {
+        if ((bytes.wrapping_sub(!0 / 255) | bytes) & (!0 / 255 << 7) == 0) & (*kept == 0) | stream.few {
             stream.table = 0;
+        }
+        // Capital letters, such as those of a sequence of DNA. Matches are short there, so every position counts.
+        if stream.few & (bytes & (!0 / 255 * 0xe0) == !0 / 255 * 0x40) {
+            step = 1;
         }
     }
     loop {
         let Segment { input, padded, base: before, .. } = stream.segment;
-        let (mut start, last) = (at, found.offset[0]);
+        // The static codes that a segment with few tokens gets have long ones for all literals.
+        let price = if stream.few { 0 } else { price(input, at) };
+        let (mut start, last) = (at, found.parts::<ROOM>()[2][0]);
         found.count = 0;
+        // The last match may have been cut at the end of a window or segment. The passes might not find it again, because
+        // they don't know what is inside of long ones. In a new stream, the encoder also gets the bytes in front of `FRONT`.
+        let more = if at == 0 { 0 } else { equal(input, at + (BLOCK_MAX - FRONT), at, last as usize) };
         if input.len() - at < 8 {
             at = input.len(); // The passes would look up more behind the end than in front of it.
+        } else if more >= if stream.few { 64 } else { MIN_MATCH } {
+            // This is a batch of its own, and a segment with few tokens can only have one.
+            stream.few = false;
+            found.count = 1;
+            let [start, end, offset] = found.parts::<ROOM>();
+            start[0] = start[0].wrapping_add(more as u32);
+            (start[1], end[1], offset[1]) = (0, more as u32, last);
         } else {
-            // The last match may have been cut at the end of a window or segment. The passes might not find it again, because
-            // they don't know what is inside of long ones. In a new stream, the encoder also gets the bytes in front of `FRONT`.
-            let more = equal(input, at + (BLOCK_MAX - FRONT), at, last as usize);
-            if more >= MIN_MATCH {
-                found.count = 1;
-                found.start[0] = found.start[0].wrapping_add(more as u32);
-                (found.start[1], found.end[1], found.offset[1]) = (0, more as u32, last);
-            } else {
-                start = at.saturating_sub(HISTORY).min(input.len().saturating_sub(REACH));
-                let window = match padded[start..].first_chunk() {
-                    Some(window) => window,
-                    None => {
-                        // One copy is enough for the last few batches.
-                        if copied != start {
-                            copied = start;
-                            let rest = &padded[start..];
-                            copy[..rest.len()].copy_from_slice(rest);
-                            // The passes may look at all of it, but that must not make a difference.
-                            if let Some(old) = copy.get_mut(rest.len()..*used) {
-                                old.fill(0);
-                            }
-                            *used = rest.len();
+            start = at.saturating_sub(HISTORY).min(input.len().saturating_sub(REACH));
+            let window = match part(padded, start..).first_chunk() {
+                Some(window) if ahead == 0 => window,
+                _ => {
+                    // One copy is enough for the last few batches.
+                    if copied != start {
+                        copied = start;
+                        let (rest, copy) = (&input[start..], &mut copy[FRONT..]);
+                        part_mut(copy, ..rest.len()).copy_from_slice(rest);
+                        // The passes may look at all of it, but that must not make a difference.
+                        if let Some(old) = copy.get_mut(rest.len()..*used) {
+                            old.fill(0);
                         }
-                        &*copy
+                        *used = rest.len();
                     }
-                };
-                let (from, limit) = (at - start, REACH.min(input.len() - start));
-                let care = all as usize * stream.table as usize;
-                let strings = if stream.table == 0 { 0 } else { strings(window, from, places, care) };
-                if strings == 0 {
-                    stream.table = 0;
+                    copy[FRONT - ahead..].first_chunk().unwrap()
                 }
-                let constants = stream.constants;
-                let whole = stream.segment.from == 0 && stream.segment.last;
-                let hash = !0 >> if whole { (limit as u32).leading_zeros().saturating_sub(18) } else { 0 };
-                let batch = Batch { window, base: before + start, from, limit, strings, hash, constants };
-                at = start + passes(&batch, found, stream);
+            };
+            // Where the window begins
+            let origin = start.wrapping_sub(ahead);
+            let (from, limit) = (at.wrapping_sub(origin), REACH.min(input.len().wrapping_sub(origin)));
+            let care = (step == 1) as usize * stream.table as usize;
+            let strings = if stream.table == 0 { 0 } else { strings(window, [from, limit], places, care) };
+            *kept = strings;
+            if strings == 0 {
+                stream.table = 0;
             }
+            let constants = stream.constants;
+            let hash = !0 >> if whole { (limit as u32).leading_zeros().saturating_sub(18) } else { 0 };
+            let base = before.wrapping_add(origin);
+            let step = if strings == 0 { step } else { 1 };
+            // 29 is more than 2 literals cost. In tables of numbers, literals cost more, so a match costs one less of them. (There, a match
+            // of 2 bytes with a near offset may seem to be worth it. Nobody writes it down then.)
+            const _: () = assert!(THREE >> 28 == 8 && EVERY_OTHER >> 28 == 0);
+            let (cost, step) = (29 + price - (strings >> 28), step as u32);
+            let batch = Batch { window, base, from, limit, strings, cost, step, hash, constants, floor: ahead };
+            at = origin.wrapping_add(passes(&batch, found, stream));
         }
-        let Found { count, start: starts, end: ends, offset: offsets } = &mut *found;
-        let last = *count % MATCHES;
+        (found.base, found.count) = (start, found.count % MATCHES);
+        let last = found.count;
+        let [_, ends, offsets] = found.parts::<ROOM>();
         offsets[0] = offsets[last];
         at = at.max(start + ends[last] as usize);
-        let matches = Matches { base: start, count: last, start: &starts[1..], end: &ends[1..], offset: &offsets[1..] };
-        prof!(encode, stream.add(at, &matches))?;
-        if at == stream.segment.input.len() || stream.long {
+        prof!(encode, stream.add(at, found))?;
+        if (at == stream.segment.input.len()) | stream.long | stream.few {
             return Ok(());
         }
     }
@@ -190,15 +227,21 @@ pub(super) fn compress(
 /// them come again, but many of 3 bytes do, with another byte behind them, and mostly some records of the same size away. So this counts
 /// how many are as far away as the last one that did, or a multiple of 8 bytes, and takes off those that aren't. The more `care`, the
 /// more it looks at, and the less it asks for. 2 is for data that hardly gets smaller, such as samples of 16 bits or the code of programs:
-/// there, a multiple of 2 is enough, and it takes off nothing. 3 is for the start of a segment, where every distance counts. Text in ASCII
-/// never does. In text with
-/// 16 bits for each letter, 4 bytes are only 2 letters, so there it takes every other byte.
+/// there, a multiple of 2 is enough, and it takes off nothing. 3 is for the start of a segment, where every distance counts.
+///
+/// Letters that aren't in ASCII often have 2 or 3 bytes, and most of them begin with the same ones. So with care, text would look like a
+/// table. But nearly every table has both bytes from 128 on and control characters, and no text does. Those from 8 to 15 don't count,
+/// because tabs and the ends of lines are among them. In text with 16 bits for each letter, 4 bytes are only 2 letters, so there it
+/// takes every other byte.
 ///
 /// It doesn't matter what is in the list of `places` before: each string gets there before it can come again.
 #[inline(never)]
-fn strings(window: &Window, from: usize, places: &mut [u8; 256], care: usize) -> u32 {
-    let (mut count, mut distance, mut wide, mut all) = (care as i32, 0, 0, (care as u32).wrapping_sub(2));
-    for i in 0..128 + 64 * care {
+fn strings(window: &Window, [from, limit]: [usize; 2], places: &mut [u8; 256], care: usize) -> u32 {
+    let other = care as i32 / 2 - 1;
+    // Which bytes there are: one bit for each 8 values. Without care, all of them count as there.
+    let (mut count, mut distance, mut wide, mut values) = (care as i32, 0, 0, other as u32);
+    // No string goes on behind the end. There are only zeros, and those would count as control characters.
+    for i in 0..(128 + 64 * care).min(limit - from - 3) {
         no_unrolling();
         let load = |i: usize| load32(window, (from + i) as u16 as usize);
         let string = load(i);
@@ -206,54 +249,59 @@ fn strings(window: &Window, from: usize, places: &mut [u8; 256], care: usize) ->
         wide += (string.wrapping_sub(0x0020_0020) & 0xff80_ff80 == 0) as i32;
         let hash = (string << 8).wrapping_mul(0x9e37_79b1) >> 24;
         let old = core::mem::replace(&mut places[hash as usize], i as u8) as usize;
-        all |= string;
+        values |= 1 << (string >> 27);
         let differs = string ^ load(old);
         if differs != 0 && differs << 8 == 0 && old < i {
             let before = core::mem::replace(&mut distance, i - old);
-            count += if distance == before || distance & 7 >> care == 0 { 1 } else { care as i32 / 2 - 1 };
+            count += if distance == before || distance & 7 >> care == 0 { 1 } else { other };
         }
     }
     if wide > 52 {
         EVERY_OTHER
-    } else if count > 5 {
-        all & THREE
+    } else if count > 5 && values & 0b1101 != 0 && values >> 16 != 0 {
+        THREE
     } else {
         0
     }
 }
 
-/// What a match costs in a batch, in eighths of a literal, from a sample of its bytes. If the batch has fewer than `size`, that would
-/// say too little.
-#[cfg(any(
-    all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
-))]
-#[inline(always)]
-pub(super) fn cost(b: &Batch, size: usize) -> u8 {
-    // That's always enough for 2 literals, so all matches that are worth it have 3 bytes or more.
-    const LEAST: i32 = 29;
-    // If there are only a few different bytes, literals have short codes, and a match costs as much as more of them: with `n`
-    // different ones, this minus `n`.
-    const FEW: i32 = 55;
-    let to = b.limit.min(b.from + size);
-    let mut seen = if to - b.from < size { !0u64 } else { 0 };
-    let (mut i, mut runs) = (b.from, 0);
-    loop {
-        no_unrolling();
-        let [byte, next] = [i, i + 1].map(|i| b.window[i as u16 as usize]);
-        // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
-        seen |= 1 << (byte & 63);
-        runs += (byte == next) as i32;
-        i += size / 128 | 1; // This is odd, so that it sees all columns of a table.
-        if i >= to {
-            // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
-            let mostly_runs = cfg!(target_arch = "aarch64") && runs > 64;
-            let cost = if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) };
-            // In tables of numbers, literals cost more, so a match costs one less of them.
-            const _: () = assert!(THREE >> 28 == 8 && EVERY_OTHER >> 28 == 0);
-            return (cost - (b.strings >> 28) as i32) as u8;
+/// How much more a match costs in the batch at `at` than in most, in eighths of a literal: if there are only a few different bytes, literals
+/// have short codes, and a match costs as much as more of them. In less than 1000 bytes, a sample would tell too little.
+fn price(input: &[u8], at: usize) -> u32 {
+    let size = (input.len().wrapping_sub(at) as u32).min(1 << 14);
+    if size < 1000 {
+        return 0;
+    }
+    let most = 16 + (size * 3 >> 13);
+    // With less than 4 different ones, there are only a few long matches, which get the static codes in a small batch. So this counts
+    // from -4 on.
+    let (mut number, mut seen, mut place) = (!3u32, 0u64, 1u32);
+    while let Some(bytes) =
+        input.get(at + (place as u64 * (size - 8) as u64 >> 32) as usize..).and_then(<[u8]>::first_chunk)
+    {
+        let mut bytes = u64::from_le_bytes(*bytes);
+        // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
+        if cfg!(not(target_arch = "x86_64")) && bytes == bytes.rotate_left(8) {
+            number = number.wrapping_add(4);
+        }
+        loop {
+            no_unrolling();
+            // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
+            number = number.wrapping_add((seen >> (bytes & 63) & 1 == 0) as u32);
+            seen |= 1 << (bytes & 63);
+            bytes >>= 8;
+            if bytes == 0 {
+                break;
+            }
+        }
+        // This jumps around, to 14 places. With the same distance between them, all could be in the same few columns of a table.
+        const JUMP: u32 = 0x9e37_79b1;
+        place = place.wrapping_mul(JUMP);
+        if place == JUMP.wrapping_pow(14) || number as i32 >= most as i32 {
+            break;
         }
     }
+    most.saturating_sub(number)
 }
 
 /// How many bytes from `at` on, but in front of the place `limit`, are the same as those that begin `offset` bytes earlier
@@ -270,7 +318,7 @@ pub(super) fn equal(bytes: &[u8], limit: usize, at: usize, offset: usize) -> usi
             end += 16;
         }
     }
-    while end < limit && bytes[end] == bytes[end.wrapping_sub(offset)] {
+    while end < limit && bytes.get(end) == bytes.get(end.wrapping_sub(offset)) {
         no_unrolling();
         end += 1;
     }

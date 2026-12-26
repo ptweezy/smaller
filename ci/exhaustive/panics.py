@@ -6,7 +6,8 @@ one of Rust's panic functions, which would end the program. This finds these cal
 written in, with the lines, and which function of the C interface gets there. panics.txt says why no input does.
 
 It works on Linux, with objdump and addr2line, also those of LLVM. LIBRARY has to be built with line numbers, which don't change the code
-(CARGO_PROFILE_RELEASE_DEBUG=1). Without it, this builds one.
+(CARGO_PROFILE_RELEASE_DEBUG=1), and with the feature "places" of zmash. Without that, all checks of a function that go through
+src/common.rs share one call, which doesn't say where they are. Without LIBRARY, this builds one.
 """
 import collections, os, pathlib, re, subprocess, sys
 
@@ -40,7 +41,8 @@ def calls(library):
 
 
 def written_in(library, addresses):
-    """For each address, the innermost function of our own that this code comes from: (function, file, line), or None"""
+    """For each address, the innermost function of our own that this code comes from: (function, file, line), or None. Those in
+    src/common.rs only stand for whoever calls them."""
     text = output("addr2line", "-e", library, "-a", "-f", "-i", "-C", *addresses)
     for part in re.split(r"^0x[0-9a-f]+\n", text, flags=re.M)[1:]:
         lines = part.splitlines()
@@ -49,6 +51,8 @@ def written_in(library, addresses):
             file = file.removeprefix(f"{ROOT}/")
             # For a few instructions, the compiler doesn't know the line, and calls the file "zmash.21f6b4e0df57e02c-cgu.0".
             unknown = not file.endswith(".rs")
+            if "zmash::common::" in function or file == "src/common.rs":
+                continue
             if file.startswith(("src/", "capi/src/")) or unknown and re.match(r"<?(?:\(\) as )?zmash", function):
                 yield short(function), "?" if unknown else file, "?" if unknown or line == "0" else line
                 break
@@ -96,8 +100,8 @@ def main():
         sys.exit(__doc__)
     library = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/panics/release/libzmash.so"
     if len(sys.argv) == 1:
-        subprocess.run(["cargo", "build", "-q", "--release", "-p", "zmash-capi", "--target-dir", "target/panics"], cwd=ROOT, check=True,
-                       env={**os.environ, "CARGO_PROFILE_RELEASE_DEBUG": "1"})
+        subprocess.run(["cargo", "build", "-q", "--release", "-p", "zmash-capi", "--features", "zmash_rs/places", "--target-dir",
+                        "target/panics"], cwd=ROOT, check=True, env={**os.environ, "CARGO_PROFILE_RELEASE_DEBUG": "1"})
     found = calls(library)
     panics, by, known = places(library, found), entrances(found), reasons()
     functions = {}

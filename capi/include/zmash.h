@@ -53,24 +53,37 @@ typedef enum {
 typedef struct zmash_compressor zmash_compressor;
 
 #define ZMASH_MIN_LEVEL 0
-#define ZMASH_MAX_LEVEL 8
+#define ZMASH_MAX_LEVEL 9
 
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is small
  * and costs next to nothing. It gets its memory when it first needs it, and
- * keeps it for the next buffers: up to 1.1 MB at levels 1 to 3, and 1.6 MB from
- * level 4 on. After zmash_compressor_free(), that memory waits for the next one.
+ * keeps it for the next buffers: up to 1.1 MB at levels 1 to 3, and 1.6 MB at
+ * levels 4 to 8. Level 9 asks for 57 MB at once, and uses 20 to 100 bytes of that
+ * for each one of the input. After zmash_compressor_free(), that of the other
+ * levels waits for the next one.
  *
- * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Levels 4 to 8
- * make smaller output, which is the same on every CPU with AVX2 or NEON. */
+ * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Up to 4 KB at
+ * once, level 1 is for speed alone: with 1 KB, it is 2.5 times as fast as level
+ * 2, and its output is 20% larger. Levels 4 to 8 make smaller output, which is
+ * the same on every CPU with AVX2 or NEON. Level 9 makes the smallest output, the
+ * same on every CPU, and takes about 50 times as long as level 8, and some tenths
+ * of a millisecond even for a few bytes. */
 ZMASH_API zmash_compressor *zmash_compressor_new(int level);
 ZMASH_API void zmash_compressor_free(zmash_compressor *c);
 
-/* Gives back the memory that waits for the next compressor. It is never more than
- * a single one needs: at most 1.2 MB after levels 1 to 3, and 1.6 MB after
- * levels 4 to 8. If a program uses all levels, it's 2.1 MB, as they share some
- * of it. The next compressors have to get new memory after this. It is for
- * programs that don't compress any more or have little memory, and for those that
- * are about to unload the library. Any thread can call it at any time. */
+/* Gives back the memory that waits for the next compressor or decompressor. It is
+ * never more than a single one needs: at most 1.2 MB after levels 1 to 3, 1.6 MB
+ * after levels 4 to 8, and 0.7 MB after level 9. If a program uses all levels, it's
+ * 2.1 MB, as they share some of it. Streams have 0.3 MB more. Decompressors leave
+ * up to 0.4 MB, or 0.6 MB on 64-bit ARM. The next ones have to get new memory after
+ * this. It is for programs that need none of them any more or have little memory,
+ * and for those that are about to unload the library. Any thread can call it at any
+ * time.
+ *
+ * Two tables with 44 KB in all, which everything here shares, stay until the program
+ * ends, even if the library is unloaded, and if it is loaded again, it makes new ones.
+ * Memory checkers may call them and the memory that waits "possibly lost", because the
+ * library has pointers into these blocks, not to where they begin. */
 ZMASH_API void zmash_free_unused_memory(void);
 
 /* Returns the compressed size, or 0 if it would be more than out_size. That
@@ -100,7 +113,9 @@ typedef enum {
 } zmash_flush;
 
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is
- * small, like a new zmash_compressor. */
+ * small, like a new zmash_compressor. It gets as much memory as that one, and
+ * 0.3 MB more. After zmash_stream_compressor_free(), the same waits for the next
+ * one as with that one, and those 0.3 MB. */
 ZMASH_API zmash_stream_compressor *zmash_stream_compressor_new(int level, zmash_format format);
 ZMASH_API void zmash_stream_compressor_free(zmash_stream_compressor *c);
 
@@ -110,8 +125,11 @@ ZMASH_API void zmash_stream_compressor_free(zmash_stream_compressor *c);
  * 'dictionary' is NULL with a size of 0, or a preset dictionary: data that the
  * stream refers to as if it came before its start. Whoever decompresses it needs
  * the same one.
- * Only its last 32 KB count, and what is needed most should be at the end. Gzip
- * streams can't have a dictionary, so there, it isn't used.
+ * Only its last 32 KB count, and what is needed most should be at the end. For
+ * messages of up to 256 bytes, levels 2 and 3 hardly find what is farther away
+ * from there than 8 KB. The other levels do, but from level 4 on, these messages
+ * take 2 to 6 times as long behind more than 8 KB. Gzip streams can't have a
+ * dictionary, so there, it isn't used.
  */
 ZMASH_API void zmash_stream_compressor_reset(zmash_stream_compressor *c, zmash_format format,
 					     const void *dictionary, size_t dictionary_size);
@@ -160,8 +178,9 @@ ZMASH_API size_t zmash_stream_compress_bound(const zmash_stream_compressor *c, s
 typedef struct zmash_decompressor zmash_decompressor;
 
 /* Returns NULL if memory runs out. A new one is small and costs next to nothing.
- * It gets up to 20 KB when it first needs them, and for larger blocks up to
- * 260 KB more, or 430 KB on 64-bit ARM. */
+ * It gets its memory when it first needs it, and keeps it for the next buffers:
+ * up to 22 KB for small ones, and up to 0.4 MB for others, or 0.6 MB on 64-bit
+ * ARM. After zmash_decompressor_free(), that memory waits for the next one. */
 ZMASH_API zmash_decompressor *zmash_decompressor_new(void);
 ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
 
@@ -185,10 +204,10 @@ ZMASH_API zmash_status zmash_decompress(zmash_decompressor *d, zmash_format form
 typedef struct zmash_stream_decompressor zmash_stream_decompressor;
 
 /* Returns NULL if memory runs out. A new one is small and costs next to nothing.
- * It gets more when it first needs that, and keeps it for the next streams:
- * 5 to 55 KB for small ones, up to 180 KB for others, and 410 KB if there are
- * blocks of more than about 8 KB. On 64-bit ARM, these are up to 75 KB, 200 KB
- * and 580 KB. */
+ * It gets its memory when it first needs it, and keeps it for the next streams:
+ * up to 22 KB for small ones, and up to 0.4 MB for others, or 0.6 MB on 64-bit
+ * ARM. After zmash_stream_decompressor_free(), that memory waits for the next
+ * one. */
 ZMASH_API zmash_stream_decompressor *zmash_stream_decompressor_new(zmash_format format);
 ZMASH_API void zmash_stream_decompressor_free(zmash_stream_decompressor *d);
 
@@ -213,7 +232,9 @@ ZMASH_API void zmash_stream_decompressor_reset(zmash_stream_decompressor *d, zma
  *   stands for has been written. If there is no more, the stream has been cut
  *   off.
  * - ZMASH_NEEDS_OUTPUT: there is more to write. Call it again with what is left
- *   of 'in', which can be nothing, and with new room.
+ *   of 'in', which can be nothing, and with new room. This also comes back, even if
+ *   there is room left, when a mistake follows what has been written: the next call
+ *   says so.
  * - ZMASH_DONE: the stream has ended, and its checksum is right. What is left of
  *   'in' isn't part of it.
  * - ZMASH_BAD_DATA: the stream is invalid. All output in front of the mistake

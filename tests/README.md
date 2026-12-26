@@ -89,8 +89,8 @@ On Apple's CPUs, the compiler may use everything that an M1 has, so there is onl
 `RUSTFLAGS` instead, the compiler settings in `.cargo/config.toml` would be missing.
 
 `cargo test --release fingerprints -- --nocapture` prints numbers that have to be the same on every computer with
-the same kind of match finders: those for AVX2, for NEON, or for all other CPUs. The levels from 4 on make the same output with
-AVX2 and NEON.
+the same kind of match finders: those for AVX2, for x86-64 without AVX2, for NEON, or for all other CPUs. The levels from 4 on make
+the same output with AVX2 and NEON.
 
 `tests/miri.sh` looks for undefined behaviour, also on simulated big-endian and 32-bit computers. With 4 cores, it takes about
 21 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 12 for each of the others. Every match

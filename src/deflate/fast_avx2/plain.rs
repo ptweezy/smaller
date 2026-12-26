@@ -111,7 +111,7 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         for row in (0..rows).filter(|row| lists.chosen[row / 8][lane] >> (row % 8) & 1 != 0) {
             let i = lane * rows + row;
             let (at, both, offset) = (lists.start[AHEAD + i] + 1, lists.both[i], lists.offset[i]);
-            let start = done.max((at + both % 8) as i32);
+            let start = done.max((at + both % 8) as i32).max((offset as usize + b.floor) as i32);
             let mut end = (at + both / 2048) as usize;
             long += (both / 2048 == 31 && end < b.limit) as usize; // Otherwise it may be behind the end of the segment.
             loop {
@@ -125,9 +125,9 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
             done = done.max(end.min(b.limit) as i32);
             if done >= start + MIN_MATCH as i32 {
                 found.count += 1;
-                found.start[found.count] = start as u32;
-                found.end[found.count] = done as u32;
-                found.offset[found.count] = offset as u32;
+                let (i, [starts, ends, offsets]) = (found.count, found.parts::<ROOM>());
+                let [from, to] = [start, done].map(|at| (at - b.floor as i32) as u32);
+                (starts[i], ends[i], offsets[i]) = (from, to, offset as u32);
             }
         }
     }

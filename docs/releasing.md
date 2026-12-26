@@ -111,11 +111,12 @@ version can't be used again.
 
 ## The nightly run
 
-`nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It starts at 9:23 UTC if the main branch has
-changed since the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's
-machines change. `ci/release/night.py` decides, and its summary says why. `ci/nights.py` lists what the nights leave out for now, and
-why. The rest are about 60 jobs with 11 hours of work. A night takes about two hours, and at most 8 of the 20 machines that an
-account gets at once for all of its repositories. The others are there for what is pushed meanwhile.
+`nightly.yml` does the same as a rehearsal, with more work for the exhaustive tests. It runs if the main branch has changed since
+the last night that passed, and on Sundays in any case, because every night has new random numbers and GitHub's machines change. It
+is due at 2:41 UTC, but GitHub often starts such runs six hours late or more. `ci/release/night.py` decides, and its summary says
+why. `ci/nights.py` lists what the nights leave out for now, and why. The rest are about 60 jobs with 11 hours of work. A night
+takes about two hours, and at most 9 of the 20 machines that an account gets at once for all of its repositories. The others are
+there for what is pushed meanwhile.
 
 If it fails, GitHub sends a mail, but only to one person: the one who has last changed the line with `cron` in `nightly.yml`, or has
 switched the workflow on again. This person has to have mails for workflows switched on (see above). Everybody else sees a red cross
@@ -143,7 +144,7 @@ poisoned one, a test could say that all is well when it isn't. It can't change a
 **Something of somebody else.** Our workflows only use actions of GitHub itself (`actions/...`), each pinned to a commit, so that nobody
 can exchange it afterwards. But many tests run things that come from elsewhere: images of other systems, compilers, engines for
 JavaScript. So they only start after the checksums of all packages are written down. Before that, nothing runs but our own code and
-what comes from Rust, Ubuntu and Alpine Linux.
+what comes from Rust and Ubuntu.
 
 **A test that changes the packages.** Every job of a run can delete artifacts of the same run and put others in their place. But no
 job can change the output of another one. So the job "Checksums" takes the checksum of all checksums as its output, called the seal,

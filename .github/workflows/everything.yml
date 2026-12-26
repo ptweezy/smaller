@@ -2,11 +2,13 @@
 # release.yml and nightly.yml call this, so every night is a rehearsal of a release. It can't publish anything.
 #
 # The order is there for safety. No test starts before all packages are built and have their checksums, because some tests run
-# code of other people. docs/releasing.md says more about it.
+# code of other people. docs/releasing.md says more about it. If a package can't be built, a release stops there. A night still
+# runs the tests that don't need any, to find as much as possible.
 #
 # The long tests wait for the short ones, however those end. An account gets 20 machines at once for all of its repositories, and
-# a night takes at most 8 of them. So each workflow has a limit for its own jobs then, "max-parallel": 3 for the exhaustive tests,
-# 2 for the systems, 2 for the emulators, and 1 each for the performance and the bundles. A release takes what it can get.
+# a night takes at most 9 of them. So each workflow has a limit for its own jobs then, "max-parallel": 3 for the exhaustive tests,
+# 2 for the systems, 2 for the emulators, and 1 each for the performance and the bundles, whose tests go on beside the others. A
+# release takes what it can get.
 name: Everything
 
 on:
@@ -45,6 +47,7 @@ jobs:
     uses: $/.github/workflows/packages.yml
     with:
       only: ${{ inputs.only }}
+      test: false # Their tests run programs that come from elsewhere, so they are further down.
 
   bundles:
     name: Bundles
@@ -54,7 +57,7 @@ jobs:
     uses: $/.github/workflows/bundles.yml
     with:
       only: ${{ inputs.only }}
-      test: false # Its tests run programs that come from elsewhere, so they are further down.
+      test: false
 
   # From here on, nobody can change a package without being noticed.
   files:
@@ -100,13 +103,16 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  test:
-    name: Tests
-    needs: files
-    if: ${{ !failure() && !cancelled() && inputs.only == '' }}
+  package-tests:
+    name: Tests of the packages
+    needs: [packages, files]
+    if: ${{ !failure() && !cancelled() && (inputs.only == '' || needs.packages.outputs.packages != '0') }}
     permissions:
       contents: read
-    uses: $/.github/workflows/test.yml
+    uses: $/.github/workflows/packages.yml
+    with:
+      only: ${{ inputs.only }}
+      reuse: true
 
   bundle-tests:
     name: Tests of the bundles
@@ -119,9 +125,17 @@ jobs:
       only: ${{ inputs.only }}
       reuse: true
 
+  test:
+    name: Tests
+    needs: [files, package-tests]
+    if: ${{ !cancelled() && inputs.only == '' && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
+    permissions:
+      contents: read
+    uses: $/.github/workflows/test.yml
+
   emulators:
     name: Emulators
-    needs: [files, test, bundle-tests]
+    needs: [files, package-tests, test]
     if: ${{ !cancelled() && needs.files.result == 'success' }}
     permissions:
       contents: read
@@ -132,7 +146,7 @@ jobs:
 
   systems:
     name: Systems
-    needs: [files, test, bundle-tests]
+    needs: [files, package-tests, test]
     if: ${{ !cancelled() && needs.files.result == 'success' }}
     permissions:
       contents: read
@@ -143,8 +157,8 @@ jobs:
 
   exhaustive:
     name: Exhaustive tests
-    needs: [files, test, bundle-tests]
-    if: ${{ !cancelled() && needs.files.result == 'success' }}
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
     permissions:
       contents: read
     uses: $/.github/workflows/exhaustive.yml
@@ -155,8 +169,8 @@ jobs:
 
   performance:
     name: Performance
-    needs: [files, test, bundle-tests]
-    if: ${{ !cancelled() && needs.files.result == 'success' }}
+    needs: [files, package-tests, test]
+    if: ${{ !cancelled() && (needs.files.result == 'success' || github.workflow == 'Nightly') }}
     permissions:
       contents: read
     uses: $/.github/workflows/performance.yml
@@ -166,7 +180,7 @@ jobs:
   # The files, the text, and the list of platforms with what was tested on each, as a release would have them
   notes:
     name: Notes
-    needs: [files, test, bundle-tests, emulators, systems, exhaustive, performance]
+    needs: [files, package-tests, bundle-tests, test, emulators, systems, exhaustive, performance]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

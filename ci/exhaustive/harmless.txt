@@ -12,11 +12,57 @@ src/inflate/tables.rs  num += 1;  (no. 2)  ->  (nothing)
 src/inflate/single.rs  if at > limit {  (no. 1)  ->  if true || (at > limit) {
 src/inflate/single.rs  if at > limit {  (no. 2)  ->  if true || (at > limit) {
 
+# The decoder only takes longer: it goes back farther near the end of the input, starts with less of it, tries the lanes at the wrong time or
+# with worse guesses, uses the tables for short blocks too long, or doesn't know that literals can come several at once.
+src/inflate/mod.rs  if is_end && !ASKS {  ->  if !ASKS {
+src/inflate/mod.rs  s.near = s.data.len();  ->  (nothing)
+src/inflate/mod.rs  p.sum_up(out.data, out.at); // while it is still in the cache  ->  (nothing)
+src/inflate/mod.rs  out.max = max.min(out.at + STATIC_MAX);
+src/inflate/mod.rs  let is_short = out.max == max || result != Err(NoSpace);  ->  let is_short = result != Err(NoSpace);
+src/inflate/input.rs  self.before = (at, pos);  ->  (nothing)
+src/inflate/input.rs  Input { data, pos, end: 8 * len as u64, more, near: (len + 1).max(8), before: (0, 0) }  ->  Input { data, pos, end: 8 * len as u64, more, near: (len + 1), before: (0, 0) }
+src/inflate/header.rs  self.end_bits = 16 + 14; // It is always 7, which says nothing. This stands for a long block, and is unlike all others.  ->  (nothing)
+src/inflate/header.rs  self.end_bits = n as u32;  ->  (nothing)
+src/inflate/tables.rs  self.is_static = true;  ->  (nothing)
+src/inflate/tables.rs  bits += all;  ->  (nothing)
+src/inflate/lanes.rs  self.symbols = self.last.0;  ->  (nothing)
+src/inflate/lanes.rs  self.size = 0;  ->  (nothing)
+src/inflate/lanes.rs  let symbols = self.size.min(1 << 21) * 1024 / self.symbol_bits.max(1) as u64;  ->  let symbols = self.size * 1024 / self.symbol_bits.max(1) as u64;
+src/inflate/lanes.rs  let least = if has_ended && useful < USEFUL_MIN { 2 } else { 8 };  ->  let least = if has_ended { 2 } else { 8 };
+src/inflate/lanes.rs  && t.lanes_fit  ->  (nothing)
+src/inflate/lanes.rs  if self.pause > 0 || out.at > out.max || out.data.len() < size_of::<replay::Window>() {  ->  if out.at > out.max || out.data.len() < size_of::<replay::Window>() {
+src/inflate/lanes.rs  self.helped = (r.helped << 12) / r.steps.max(1);  ->  (nothing)
+src/inflate/lanes.rs  let part = left / (LANES as u32 + 1).saturating_sub(r.num).max(2);  ->  let part = left / (LANES as u32 + 1).wrapping_sub(r.num).max(2);
+src/inflate/tables.rs  is_mixed &= share < (1 << 16) / 40 * 39;  ->  (nothing)
+src/inflate/tables.rs  fill(literals, codes.litlen());  ->  (nothing)
+
+# The loop leaves more to the function that takes one step after the other.
+src/inflate/single.rs  if offset.wrapping_sub(1) >= to {  ->  if true || (offset.wrapping_sub(1) >= to) {
+src/inflate/single.rs  if end == at {  ->  if true || (end == at) {
+src/inflate/single.rs  let right = if C::REPEATS { offset.max(16) } else { offset };  ->  let right = if C::REPEATS { offset.min(16) } else { offset };
+
+# What the lanes find only counts where it fits to what comes before. Otherwise, somebody else decodes that part.
+src/inflate/lanes.rs  self.write_down(1 << lane);  ->  (nothing)
+src/inflate/lanes.rs  let end = (begin + way).min(last - BATCH_MIN * STEP_MAX);  ->  let end = (begin + way);
+src/inflate/lanes.rs  self.busy &= !(1 << k);  ->  (nothing)
+src/inflate/lanes.rs  self.busy &= !(1 << lane);  ->  (nothing)
+src/inflate/store.rs  while i < steps.end && pos < to {  ->  while i < steps.end {
+
+# The decoder gets a larger buffer than it needs, or uses more of it.
+src/inflate/mod.rs  let [tail, own] = self.buffers.get(!is_small && !has_room).ok_or(NoMemory)?;  ->  let [tail, own] = self.buffers.get(!is_small ).ok_or(NoMemory)?;
+src/inflate/mod.rs  if is_large && many.is_none() {  ->  if many.is_none() {
+src/inflate/stream.rs  let is_small = *window_end == 0 && (1..=TAIL).contains(input_end);  ->  let is_small = (1..=TAIL).contains(input_end);
+src/inflate/stream.rs  if left == 0 || *input_end + n + PAD > data.len() {  ->  if *input_end + n + PAD > data.len() {
+# There are never both of them.
+src/inflate/mod.rs  if is_large && many.is_none() {  ->  if is_large {
+
+# The offset is never larger here. The compiler doesn't know that.
+src/inflate/copy.rs  let n = offset.min(16);  ->  let n = offset;
+
 # The next step notices the end of the input, too, and nobody looks at what is behind it.
 src/inflate/mod.rs  if s.pos + 3 > s.end {  ->  if s.pos + 2 > s.end {
 
 # Other sizes of tables and pieces are just as right, and so are other borders between two ways.
-src/inflate/tables.rs  pub(super) const SHORT_MATCH: usize = 32;  ->  pub(super) const SHORT_MATCH: usize = 31;
 src/inflate/tables.rs  const SMALL_BITS: usize = 11;  ->  const SMALL_BITS: usize = 10;
 src/inflate/tables.rs  places: [u32; 512],  ->  places: [u32; 513],
 src/inflate/tables.rs  let low: [u32; 16] = *table.first_chunk().unwrap();  ->  let low: [u32; 17] = *table.first_chunk().unwrap();
@@ -37,6 +83,15 @@ src/inflate/tables.rs  let mut num_lengths = 0;  ->  let mut num_lengths = 1;
 src/inflate/tables.rs  let mut v = 0; // the next code, as the highest of 16 bits  (no. 2)  ->  let mut v = 1; // the next code, as the highest of 16 bits
 src/inflate/header.rs  next += (63 - (left & 63) as usize) >> 3;  ->  next += (63 - (left & 62) as usize) >> 3;
 
+# When nothing is left to hand out, the other rounds do nothing.
+src/deflate/codes.rs  while next != 0 && left != 0 {  ->  while next != 0 {
+
+# No level has 0 tries.
+src/deflate/repeats.rs  let step = (32 / tries.max(1)) as usize;  ->  let step = (32 / tries) as usize;
+
+# The window of the last batch may begin later, with zeros behind the end of the input. All that matches can refer to is still there.
+src/deflate/batches.rs  start = at.saturating_sub(HISTORY).min(input.len().saturating_sub(REACH));  ->  start = at.saturating_sub(HISTORY);
+
 # The machine code does the same, because `None` is a null pointer there.
 src/mem.rs  if p.is_null() { None } else { Some(Box::from_raw(p)) }  ->  if false && (p.is_null()) { None } else { Some(Box::from_raw(p)) }
 
@@ -48,9 +103,3 @@ src/deflate/stream.rs  Finish = 4,
 
 # A hint for the compiler
 src/common.rs  if !b {  ->  if true || (!b) {
-
-# Only other CPUs or systems than those of these tests notice it.
-src/cpu.rs  let avx2 = bmi2 && ymm && all(b7, &[5]);  ->  let avx2 = bmi2 || ymm && all(b7, &[5]);
-src/cpu.rs  let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };  ->  let saved = if all(l1.ecx, &[26, 28]) { unsafe { xcr0() } } else { 0 };
-src/cpu.rs  let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };  ->  let saved = if true || (all(l1.ecx, &[27, 28])) { unsafe { xcr0() } } else { 0 };
-src/cpu.rs  let vpclmul = avx2 && pclmul && all(c7, &[10]);  ->  let vpclmul = avx2 && pclmul && all(c7, &[9]);

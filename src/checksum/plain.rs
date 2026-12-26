@@ -1,4 +1,4 @@
-//! CRC-32 and Adler-32 without SIMD, for CPUs that have none of the instructions that the other modules use
+//! CRC-32 and Adler-32 in plain Rust, for CPUs that have none of the instructions that the other modules use
 #![cfg_attr(
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
     allow(dead_code) // see `crc_small`
@@ -13,6 +13,16 @@ pub(super) const POLY: u32 = 0xedb8_8320;
 /// Whether nearly all CPUs that run this library have a faster way for the CRC-32: those with an x86-64 have had one since
 /// 2010 or 2011. There, only what is small is used here. On 64-bit ARM, nobody comes here who can find out about a faster one.
 const RARE: bool = cfg!(all(target_arch = "x86_64", target_feature = "sse2"));
+
+/// Whether the CPU surely has SIMD instructions. Nothing here is made for these ones, but the compiler finds a use for them in loops
+/// over arrays.
+const VECTORS: bool = cfg!(any(
+    target_feature = "sse2",
+    target_feature = "simd128",
+    target_feature = "lsx",
+    target_feature = "vector",
+    all(target_arch = "powerpc64", target_endian = "little"),
+));
 
 /// `nibble(j)[v]` is the CRC from the state 0 of the word that has `v` in bits 4 j to 4 j + 3: that word times x^32
 /// mod P, one bit at a time.
@@ -86,7 +96,7 @@ pub(super) fn crc(crc: u32, data: &[u8]) -> u32 {
     !match data.len() {
         // `fold` needs one word more than it keeps.
         0..48 => words(s, data),
-        1024.. if !RARE => far(s, data),
+        1024.. if !RARE => far::<{ if VECTORS { 16 } else { WORD_BYTES } }>(s, data),
         _ => fold(s, data),
     }
 }
@@ -134,47 +144,60 @@ fn fold(s: u32, data: &[u8]) -> u32 {
 /// The distances of `carry`. The same with x^8 for x is a multiple of P as well, for whole bytes.
 const TAPS: [usize; 4] = [145, 183, 211, 300];
 
-/// The words of [`far`]: as wide as the registers, so that CPUs with 32-bit ones don't need two for each
+/// As wide as the registers, so that CPUs with 32-bit ones don't need two for each word
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
 type Word = u64;
 #[cfg(not(any(target_pointer_width = "64", target_family = "wasm")))]
 type Word = u32;
-const BYTES: usize = Word::BITS as usize / 8;
+pub(super) const WORD_BYTES: usize = size_of::<Word>();
 
-/// The bytes that [`far`] keeps for [`fold`]: as many as the farthest tap, in whole words
-const KEEP: usize = 300usize.div_ceil(BYTES) * BYTES;
-/// The words that [`far`] folds before it moves the last `KEEP` bytes to the start of its buffer
-const BLOCK: usize = 128;
+/// Changes `x` to the exclusive or of both, a word at a time.
+#[inline(always)]
+fn xor<const N: usize>(x: &mut [u8; N], y: &[u8; N]) {
+    for (x, y) in x.as_chunks_mut().0.iter_mut().zip(y.as_chunks().0) {
+        *x = (Word::from_ne_bytes(*x) ^ Word::from_ne_bytes(*y)).to_ne_bytes();
+    }
+}
+
+/// The bytes that [`far`] keeps for [`fold`]: at least as many as the farthest tap
+const KEEP: usize = 304;
+/// The bytes that [`far`] folds before it moves the last `KEEP` ones to the start of its buffer
+const BLOCK: usize = 1024;
 
 /// Like [`fold`], but with the taps of x^2400 + x^1240 + x^936 + x^712 + 1, the multiple of P from x^8 for x. They are
 /// whole bytes apart, so that loads from the folded bytes before a word need no shifts. They are kept in a buffer.
+///
+/// It takes N bytes at once: a word, or 16 if the compiler makes a vector of them. All taps are farther away than that.
 #[inline(never)]
-pub(super) fn far(s: u32, data: &[u8]) -> u32 {
-    let (message, rest) = data.as_chunks::<BYTES>();
-    let Some((folded, kept)) = message.split_last_chunk::<{ KEEP / BYTES }>() else { return fold(s, data) };
-    let mut h = [0u8; KEEP + BLOCK * BYTES];
+pub(super) fn far<const N: usize>(s: u32, data: &[u8]) -> u32 {
+    let (message, rest) = data.as_chunks::<N>();
+    let Some(count) = message.len().checked_sub(KEEP / N) else { return fold(s, data) };
+    let (folded, kept) = message.split_at(count);
+    let mut h = [0u8; KEEP + BLOCK];
     // The state goes into the first word of the message, which is the only one that takes these bytes.
     h[KEEP - 300..][..4].copy_from_slice(&s.to_le_bytes());
-    let tap = |h: &[u8; KEEP + BLOCK * BYTES], p: usize| {
-        TAPS.map(|d| Word::from_le_bytes(*h[p - d..].first_chunk().unwrap())).into_iter().fold(0, |a, b| a ^ b)
+    let next = |h: &[u8; KEEP + BLOCK], p: usize, x: &[u8; N]| {
+        let mut x = *x;
+        TAPS.iter().for_each(|d| xor(&mut x, h[p - d..].first_chunk().unwrap()));
+        x
     };
-    for block in folded.chunks(BLOCK) {
-        for (t, x) in (0..BLOCK).zip(block) {
-            let p = KEEP + BYTES * t;
-            let w = Word::from_le_bytes(*x) ^ tap(&h, p);
-            h[p..][..BYTES].copy_from_slice(&w.to_le_bytes());
+    for block in folded.chunks(BLOCK / N) {
+        for (t, x) in (0..BLOCK / N).zip(block) {
+            let p = KEEP + N * t;
+            let x = next(&h, p, x);
+            h[p..][..N].copy_from_slice(&x);
         }
-        let end = KEEP + BYTES * block.len();
+        let end = KEEP + N * block.len();
         h.copy_within(end - KEEP..end, 0);
     }
-    // The kept words carry nothing, as in `fold`.
-    let mut out = [[0; BYTES]; KEEP / BYTES];
-    for (t, (x, o)) in kept.iter().zip(&mut out).enumerate() {
-        let p = KEEP + BYTES * t;
-        *o = (Word::from_le_bytes(*x) ^ tap(&h, p)).to_le_bytes();
-        h[p..][..BYTES].fill(0);
+    // The kept bytes carry nothing, as in `fold`.
+    let mut out = [0; KEEP];
+    for (t, (x, o)) in kept.iter().zip(out.as_chunks_mut().0).enumerate() {
+        let p = KEEP + N * t;
+        *o = next(&h, p, x);
+        h[p..][..N].fill(0);
     }
-    words(fold(0, out.as_flattened()), rest)
+    words(fold(0, &out), rest)
 }
 
 /// The modulus of Adler-32
@@ -291,7 +314,7 @@ pub(super) fn adler_short(adler: u32, data: &[u8]) -> u32 {
 /// Continues an Adler-32. The blocks of eight words have a length that the compiler knows, so that it can unroll the
 /// loop over their words, and the words after the last block go through the same function.
 #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
-pub(super) fn adler(adler: u32, data: &[u8]) -> u32 {
+pub(super) fn adler_words(adler: u32, data: &[u8]) -> u32 {
     let (mut a, mut b) = (adler & 0xffff, adler >> 16);
     let (blocks, rest) = data.as_chunks::<64>();
     for chunk in blocks.chunks(CHUNK / 64) {
@@ -378,4 +401,47 @@ mod narrow {
     }
 }
 #[cfg(not(any(target_pointer_width = "64", target_family = "wasm")))]
-pub(super) use narrow::{adler, adler as adler_short};
+pub(super) use narrow::{adler as adler_short, adler as adler_words};
+
+/// Continues an Adler-32 in rows of 16 bytes, which the compiler makes SIMD instructions of. The bytes of each column add up in 16
+/// bits, and so do these sums, before each row. That's enough for 22 rows. In the end, the sums of the columns are like one more row,
+/// and those before the rows count 16 times.
+///
+/// The odd bytes are the first row, with zeros in front of them. So nothing has a tail.
+pub(super) fn adler_columns(adler: u32, data: &[u8]) -> u32 {
+    const N: usize = 16;
+    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
+    let (odd, mut rows) = data.as_rchunks::<N>();
+    let (mut sums, mut n) = ([0u16; N], odd.len());
+    for (s, &x) in sums.iter_mut().rev().zip(odd.iter().rev()) {
+        *s = x as u16;
+        no_unrolling();
+    }
+    loop {
+        let (now, more) = rows.split_at(rows.len().min(21));
+        let mut before = [0u16; N];
+        for row in now {
+            for ((s, all), &x) in sums.iter_mut().zip(&mut before).zip(row) {
+                *all += *s;
+                *s += x as u16;
+            }
+        }
+        // This leaves out the row that is added next. With fewer bytes than that, it is a negative number.
+        b = b.wrapping_add(((n + N * now.len()).wrapping_sub(N) as u32).wrapping_mul(a));
+        for (&s, &all) in sums.iter().zip(&before) {
+            a += s as u32;
+            b = b.wrapping_add(a + N as u32 * all as u32);
+            no_unrolling();
+        }
+        (a, b) = (a % MOD, b % MOD);
+        if more.is_empty() {
+            return b << 16 | a;
+        }
+        (rows, sums, n) = (more, [0; N], 0);
+    }
+}
+
+/// Continues an Adler-32 in the best plain way.
+pub(super) fn adler(adler: u32, data: &[u8]) -> u32 {
+    if VECTORS { adler_columns(adler, data) } else { adler_words(adler, data) }
+}

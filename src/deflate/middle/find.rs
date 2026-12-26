@@ -1,9 +1,10 @@
 //! Candidates for matches: where the same bytes were last, and how many of them are the same
 use super::simd::*;
 use super::*;
+use crate::cpu::hidden;
 use core::hint::black_box;
 
-/// Each hash value can be an index.
+/// Each hash value can be an index. Tables with fewer entries save little time and miss many matches.
 const ENTRIES: usize = 1 << 16;
 /// The look-ups are done for so many positions at a time.
 pub(super) const PIECE: usize = 1024;
@@ -19,8 +20,6 @@ pub(super) type List<T> = [T; CHUNK + 64];
 pub(super) type Fours = [u64; PIECE / 4];
 /// The bytes of a piece, and those behind it. Few of these get used, but their number is a power of 2 without the last ones.
 pub(super) type Bytes = [u8; 2 * PIECE + 32];
-/// Something about every other position of a piece, and of some behind it
-pub(super) type Half = [u16; PIECE + 16];
 
 zeroable! {
     /// The input, and what is known about each position of a chunk
@@ -28,12 +27,14 @@ zeroable! {
         /// The bytes of the window begin at [`FRONT`]. In front of them are its last ones once more, and behind them its
         /// first ones.
         pub(super) window: Window,
-        /// More entries than this one are of no use for this stream, as a power of 2.
+        /// The chunk that all this is about
+        pub(super) chunk: Chunk,
+        /// So many entries of each table are enough for this stream, as a power of 2.
         enough: u32,
         /// Where in the window the same bytes were last, for each hash value. Each round has its own table.
         tables: [[u16; ENTRIES]; 4],
-        /// The hash values, for even and for odd positions
-        hash: [Half; 2],
+        /// The hash values for even and for odd positions, two bytes each, and those of long strings
+        hash: [[Bytes; 2]; 2],
         /// Where the same bytes were last
         last: Fours,
         /// Which of the bytes there are the same, from [`FRONT`] bytes in front of the position on
@@ -50,15 +51,15 @@ zeroable! {
 
 impl Found {
     /// Before the first chunk of a stream with so many bytes
-    #[inline(never)]
+    // 64-bit ARM has enough registers for it within its caller, where it takes fewer bytes.
+    #[cfg_attr(not(target_arch = "aarch64"), inline(never))]
     pub(super) fn start(&mut self, rounds: &Rounds, len: usize) {
-        self.enough = len.max(128).ilog2() + 1;
+        self.enough = (len.max(128).ilog2() + 1).min(16);
         // The compiler doesn't have to know that there are only four.
         for number in 0..black_box(4) {
             no_unrolling();
-            let (used, bits) = rounds[number % 4];
-            if used > 0 {
-                self.tables[number % 4][..(1 << self.enough.min(bits as u32)).min(ENTRIES)].fill(NOTHING);
+            if rounds[number % 4] > 0 {
+                self.tables[number % 4][..(1 << self.enough).min(ENTRIES)].fill(NOTHING);
             }
         }
     }
@@ -66,16 +67,17 @@ impl Found {
     /// Finds candidates for the next chunk of the input, which begins at `from`. If it's all in front of `useful`, it only gets
     /// into the window.
     #[inline(never)]
-    pub(super) fn chunk(&mut self, cpu: Cpu, rounds: &Rounds, segment: &Segment, from: usize, useful: usize) -> Chunk {
+    pub(super) fn chunk(&mut self, cpu: Cpu, rounds: &Rounds, segment: &Segment, from: usize, useful: usize) {
         let input = segment.input;
         let chunk = Chunk::new(from, segment.base + from, input.len() - from);
+        self.chunk = chunk;
         // The bytes in front of it are read, too, and those behind it.
         let first = chunk.position % WINDOW;
-        let bytes = &input[from - FRONT..input.len().min(from + chunk.size + AHEAD)];
-        let (new, rest) = self.window[first..].split_at_mut(bytes.len());
-        new.copy_from_slice(bytes);
+        let bytes = input.get(from - FRONT..input.len().min(from + chunk.size + AHEAD)).unwrap();
         // Behind the end of the input are only zeros for the rest of the chunk.
-        rest[..ROWS + 64].fill(0);
+        let end = first + bytes.len();
+        set_bytes(self.window.get_mut(end..end + ROWS + 64).unwrap(), 0);
+        self.window.get_mut(first..end).unwrap().copy_from_slice(bytes);
         // Bytes can be read across the window's end, wherever they begin.
         if first < AHEAD {
             self.window.copy_within(FRONT..FRONT + AHEAD, FRONT + WINDOW);
@@ -84,28 +86,23 @@ impl Found {
             self.window.copy_within(WINDOW..WINDOW + FRONT + AHEAD, 0);
         }
         if from + chunk.size <= useful {
-            return chunk;
+            return;
         }
         // The last position gets compared with the one behind it, so that one belongs to them, too.
         let size = (chunk.end() + 1).min(CHUNK);
         for to in (0..size).step_by(PIECE) {
             let (at, count) = (first + to, (size - to).min(PIECE));
-            for (number, &(used, bits)) in rounds.iter().enumerate() {
+            for (number, &used) in rounds.iter().enumerate() {
                 no_unrolling();
                 if used == 0 {
                     break;
                 }
-                let (long, bits) = (used == LONG_STRING, self.enough.min(bits as u32));
-                if long {
-                    prof!(hash, long_hashes(cpu, self, count, bits));
-                } else {
-                    prof!(hash, hashes(cpu, self, at, count, used, bits));
-                }
-                prof!(look_up, look_up(cpu, self, number, at, count));
+                let long = used == LONG_STRING;
+                prof!(hash, hashes(cpu, self, at, count, used));
+                prof!(look_up, look_up(cpu, self, number, long, at, count));
                 prof!(offsets, matches(cpu, self, number > 0, long, at, to, count));
             }
         }
-        chunk
     }
 
     /// Whether these bytes of the chunk at this position really are the same as those in front of them
@@ -121,40 +118,31 @@ impl Found {
     }
 }
 
-simd! {
-    /// Where in a table the 3 to 7 bytes at each position belong: the highest bits of a sum of products. If there are 7, one of
-    /// them doesn't count.
-    fn hashes(cpu, found: &mut Found, first: usize, count: usize, used: u8, bits: u32) {
-        let bytes = found.window[FRONT + first..].first_chunk().unwrap();
-        let [a, b, c] = [0x7a35, 0xb2ad, if used > 4 { 0x91e7 } else { 0 }].map(|x| cpu.all_16(x));
-        let (second, third) = (used as usize / 4 + 1, used as usize - 2);
-        // `long_hashes` needs a few more.
-        for at in (0..count + 4 * STEP).step_by(S::N) {
-            // Every two bytes are a number already, for every other position.
-            for (odd, hash) in found.hash.iter_mut().enumerate() {
-                let word = |n: usize| cpu.load_bytes(bytes, at + odd + n);
-                let sum = cpu.add_16(cpu.times_16(word(0), a), cpu.times_16(word(second), b));
-                let sum = cpu.add_16(sum, cpu.times_16(word(third), c));
-                cpu.store_half(hash, at / 2, cpu.shifted_16(sum, 16 - bits));
-            }
-        }
-    }
-}
-
-/// This many bytes stand for a round with about 18 of them, right after one with 6 or 7.
+/// This many bytes stand for a round with about 18 of them, right after one with 6 or 7. The candidates of short strings are near, but
+/// often there's a longer match farther away, above all in records with the same few names and numbers.
 pub(super) const LONG_STRING: u8 = 18;
 /// Its hash values come from those of positions that are twice as many bytes from each other.
 const STEP: usize = 3;
 
 simd! {
-    /// Makes hash values for long strings out of those that the last round had. The candidates of short strings are near, but
-    /// often there's a longer match farther away, above all in records with the same few names and numbers.
-    fn long_hashes(cpu, found: &mut Found, count: usize, bits: u32) {
-        let factors = [0x7a35, 0xb2ad, 0x91e7].map(|x| cpu.all_16(x));
-        for hash in &mut found.hash {
-            for at in (0..count.div_ceil(2)).step_by(S::N / 2) {
-                let [a, b, c] = [0, 1, 2].map(|n| cpu.times_16(cpu.load_half(hash, at + n * STEP), factors[n]));
-                cpu.store_half(hash, at, cpu.shifted_16(cpu.add_16(cpu.add_16(a, b), c), 16 - bits));
+    /// Where in a table the 3 to 7 bytes at each position belong: the highest bits of a sum of products. If there are 7, one of
+    /// them doesn't count. For long strings, the same comes out of three hash values that the last round had.
+    fn hashes(cpu, found: &mut Found, first: usize, count: usize, used: u8) {
+        let Found { window, enough, hash: [short, long], .. } = found;
+        let [a, b, c] = [0x7a35, 0xb2ad, if used > 4 { 0x91e7 } else { 0 }].map(|x| cpu.all_16(x));
+        let is_long = used == LONG_STRING;
+        let (second, third) = if is_long { (2 * STEP, 4 * STEP) } else { (used as usize / 4 + 1, (used as usize).wrapping_sub(2) % 8) };
+        for i in 0..hidden(2) {
+            let odd = i % 2;
+            let bytes = window[FRONT + first % WINDOW + odd..].first_chunk().unwrap();
+            let (from, to): (&Bytes, _) = if is_long { (&short[odd], &mut long[odd]) } else { (bytes, &mut short[odd]) };
+            // Long strings need a few more.
+            for at in (0..count + 4 * STEP).step_by(S::N) {
+                // Every two bytes are a number already, for every other position.
+                let word = |n: usize| cpu.load_bytes(from, at + n);
+                let sum = cpu.add_16(cpu.times_16(word(0), a), cpu.times_16(word(second), b));
+                let sum = cpu.add_16(sum, cpu.times_16(word(third), c));
+                cpu.store_bytes(to, at, cpu.shifted_16(sum, 16 - *enough));
             }
         }
     }
@@ -180,18 +168,23 @@ fn four([a, b, c, d]: [u16; 4]) -> u64 {
 
 simd! {
     /// Finds where in the window each hash value was last, and compares the bytes. The table remembers the last position.
-    fn look_up(cpu, found: &mut Found, number: usize, first: usize, count: usize) {
-        let Found { window, tables, hash: [even, odd], last, equal, .. } = found;
-        let (window, bytes) = (&*window, window[first..].first_chunk().unwrap());
+    fn look_up(cpu, found: &mut Found, number: usize, long: bool, first: usize, count: usize) {
+        let Found { window, tables, hash, last, equal, .. } = found;
+        let (window, bytes) = (&*window, window[first % WINDOW..].first_chunk().unwrap());
+        let hash = &hash[long as usize];
         let table: &mut [u16; ENTRIES] = tables[number % 4].first_chunk_mut().unwrap();
         for i in 0..count.div_ceil(4).min(PIECE / 4) {
             let at = (first + 4 * i) as u16;
-            let mut replace = |hash: u16, n: u16| core::mem::replace(&mut table[hash as usize], at.wrapping_add(n));
-            let (a, b) = (replace(even[2 * i], 0), replace(odd[2 * i], 1));
-            let (c, d) = (replace(even[2 * i + 1], 2), replace(odd[2 * i + 1], 3));
-            last[i] = four([a, b, c, d]);
+            macro_rules! take {
+                ($n:literal) => {{
+                    let hash = u16::from_le_bytes(*hash[$n % 2][4 * i + $n / 2 * 2..].first_chunk().unwrap());
+                    core::mem::replace(&mut table[hash as usize], at.wrapping_add($n))
+                }};
+            }
+            let places = [take!(0), take!(1), take!(2), take!(3)];
+            last[i] = four(places);
             let own = [0, 1, 2, 3].map(|n| own_bytes(bytes, 4 * i + n));
-            equal[i] = cpu.same(own, [a, b, c, d].map(|at| bytes_at(window, at)));
+            equal[i] = cpu.same(own, places.map(|at| bytes_at(window, at)));
         }
     }
 }
@@ -202,13 +195,15 @@ simd! {
     fn matches(cpu, found: &mut Found, known: bool, long: bool, first: usize, to: usize, count: usize) {
         let Found { last, equal, offset: offsets, len: lens, front: fronts, .. } = found;
         // The positions - 1 make offsets - 1.
-        let (first, [low, high]) = (cpu.all_16((first as u16).wrapping_sub(1)), cpu.numbers());
-        let mut at = [cpu.add_16(first, low), cpu.add_16(first, high)];
-        let (step, two, long) = (cpu.all_16(S::N as u16), cpu.all(MIN_MATCH as u8 - 1), cpu.all(long as u8));
+        let mut at = cpu.add_16(cpu.all_16((first as u16).wrapping_sub(1)), cpu.numbers());
+        let (half, two, long) = (cpu.all_16(S::N as u16 / 2), cpu.all(MIN_MATCH as u8 - 1), cpu.all(long as u8));
         for i in (0..count).step_by(S::N) {
             let (position, equal) = (cpu.fours(last, i), cpu.fours(equal, i));
-            let offset = [cpu.sub_16(at[0], position[0]), cpu.sub_16(at[1], position[1])];
-            at = [cpu.add_16(at[0], step), cpu.add_16(at[1], step)];
+            let mut offset = position;
+            for x in &mut offset {
+                *x = cpu.sub_16(at, *x);
+                at = cpu.add_16(at, half);
+            }
             // Nothing is the same if it is too far away.
             let equal = [cpu.if_small_16(equal[0], offset[0]), cpu.if_small_16(equal[1], offset[1])];
             let ([front, bytes], to) = (cpu.packed(equal), to + i);

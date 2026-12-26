@@ -80,7 +80,7 @@ def read_table():
     return [Platform(job, number, times[name] > 1, name, *columns) for number, (job, name, *columns) in enumerate(found)], tools
 
 
-def run(p, command, minutes=10, **env):
+def run(p, command, minutes=10, again=False, **env):
     """Runs this with its output in the platform's log, and returns the output. Raises Failed if it fails."""
     shown = " ".join([f"{k}={shlex.quote(v)}" for k, v in env.items()] + [shlex.quote(c) for c in command])
     with open(p.log, "a+", errors="replace") as log:
@@ -103,6 +103,9 @@ def run(p, command, minutes=10, **env):
         output = log.read()
         if (seconds := time.time() - begin) > 5:
             log.write(f"({seconds:.0f} s)\n")
+    # Now and then, QEMU ends itself with this when a 32-bit program gets and gives back a lot of memory. So that gets another try.
+    if code != 0 and not again and "page_find_range_empty: Assertion" in output:
+        return run(p, command, minutes, True, **env)
     if code != 0:
         raise Failed(f"{shown}\n  {'exit code ' if isinstance(code, int) else ''}{code}")
     return output
@@ -183,9 +186,9 @@ def where(p):
 
 
 def kind(p):
-    """The library has three ways to look for matches, and each has an output of its own. Returns which one this platform gets."""
-    if p.name.startswith("aarch64") and not re.search("_be|softfloat", p.name):
-        return "with NEON"
+    """The library has four ways to look for matches, and each has an output of its own. Returns which one this platform gets."""
+    if p.name.startswith("aarch64") and not re.search("_be|softfloat", p.name) or "-Ctarget-feature=+simd128" in p.flags:
+        return "with NEON"  # WebAssembly's SIMD is nearly the same.
     # Those without an operating system are built without SSE2, and in SGX, programs can't ask what the CPU can do.
     if p.name.startswith("x86_64") and p.tests != "bare" and "sgx" not in p.name:
         if p.sees is None:  # The tests haven't said it, so this is a program for this computer.
@@ -193,7 +196,7 @@ def kind(p):
                 p.sees = f.read().upper()
         if "AVX2" in p.sees.split():
             return "with AVX2"
-    return "without AVX2 and NEON"
+    return "with x86-64, but no AVX2" if p.name.startswith("x86_64") else "without x86-64 and NEON"
 
 
 def this_cpu():
