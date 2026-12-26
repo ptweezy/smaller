@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/bench-data
-          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
       - name: Test data and other libraries
         if: inputs.bench && steps.cache.outputs.cache-hit != 'true'
         run: bench/setup.sh ~/bench-data

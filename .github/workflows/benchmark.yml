@@ -50,7 +50,7 @@ jobs:
         with:
           path: ~/bench-data
           # the same as in run.yml, which saves it
-          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
       - name: Test data and other libraries
         if: steps.cache.outputs.cache-hit != 'true'
         run: bench/setup.sh ~/bench-data

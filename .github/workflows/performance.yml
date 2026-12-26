@@ -93,8 +93,8 @@ jobs:
         with:
           path: ~/bench-data
           # the same as in run.yml and benchmark.yml
-          key: bench-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
-          restore-keys: bench-${{ matrix.machine }}-
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-${{ hashFiles('bench/setup.sh', 'bench/corpus.py', 'bench/build_libraries.sh', 'bench/*.h', 'bench/bench.c', 'bench/adapters/*', 'bench/libraries-rs/**') }}
+          restore-keys: bench-${{ runner.arch }}-${{ matrix.machine }}-
       - name: Test data and zlib
         if: steps.cache.outputs.cache-hit != 'true'
         run: bench/setup.sh ~/bench-data
@@ -164,8 +164,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/bench-data
-          key: bench-${{ matrix.machine }}-newest # There is none with this name, so it is always an older one.
-          restore-keys: bench-${{ matrix.machine }}-
+          key: bench-${{ runner.arch }}-${{ matrix.machine }}-newest # There is none with this name, so it is always an older one.
+          restore-keys: bench-${{ runner.arch }}-${{ matrix.machine }}-
       - name: Measure
         env:
           NAME: ${{ matrix.name }}
