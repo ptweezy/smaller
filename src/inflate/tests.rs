@@ -45,11 +45,22 @@ impl Decompressor {
     }
 }
 
-/// What a decompressor has done before doesn't change what it does next, whether the stream is right or wrong.
+/// What a decompressor has done before doesn't change what it does next, whether the stream is right or wrong. SEEDS=100000 is for
+/// more of them than usual.
 #[test]
 fn old_memory() {
+    let seeds = std::env::var("SEEDS").map_or(if cfg!(miri) { 4 } else { 3000 }, |s| s.parse().unwrap());
+    let threads = if cfg!(miri) { 1 } else { 8 };
+    std::thread::scope(|scope| {
+        for first in 0..threads {
+            scope.spawn(move || old_memory_for((first..seeds).step_by(threads as usize)));
+        }
+    });
+}
+
+fn old_memory_for(seeds: impl Iterator<Item = u64>) {
     let mut old = Decompressor::new();
-    for seed in 0..if cfg!(miri) { 4 } else { 3000 } {
+    for seed in seeds {
         let mut r = Rng::new(seed);
         let most = if cfg!(miri) { 300 } else { 1 << r.range(5, 18) };
         let s = match r.below(5) {

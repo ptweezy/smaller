@@ -354,7 +354,7 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         let most = _mm_max_epu16(_mm_max_epu16(most, _mm_bslli_si128::<8>(most)), done);
         let start = _mm_max_epu16(load128(part::<_, 8, _>(starts, i, AHEAD)), _mm_alignr_epi8::<14>(most, done));
         done = _mm_shuffle_epi8(most, all16(0x0f0e));
-        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_add_epi16(start, all16(MIN_MATCH))), end);
+        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_adds_epu16(start, all16(MIN_MATCH))), end);
         let set = _mm_movemask_epi8(_mm_packs_epi16(good, good)) as u8;
         let order = load128(&order[set as usize]);
         let put = |list: &mut [u32; MATCHES + 16], v| {

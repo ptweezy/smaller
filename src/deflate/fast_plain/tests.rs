@@ -145,7 +145,7 @@ fn borders() {
     let mut r = Random(8);
     let mut t = Tester::new();
     for round in 0..times(300, 1) {
-        let mut input = noise(&mut r, times(140_000, BATCH + 1000));
+        let mut input = noise(&mut r, times(140_000, 4000));
         let borders = [batches::FRONT, ALONE, batches::FRONT + BATCH, WINDOW_SIZE, PLACES, 2 * PLACES, input.len()];
         for _ in 0..6 {
             let len = 3 + r.size(600);

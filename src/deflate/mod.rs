@@ -246,11 +246,12 @@ impl Compressor {
     /// new one.
     #[cfg(test)]
     fn spoil(&mut self, junk: &mut Junk) {
-        let Compressor { level, small, finder, repeats, long, memory, constants: _, seen, ready, start } = self;
+        let Compressor { level, small, finder, repeats, long, least, memory, constants: _, seen, ready, start } = self;
         spoil(seen, junk);
         spoil(ready, junk);
         spoil(start, junk);
         spoil(long, junk);
+        spoil(least, junk);
         memory.spoil(junk);
         get(small).unwrap().spoil(junk);
         get(repeats).unwrap().spoil(junk);
@@ -260,7 +261,7 @@ impl Compressor {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
             Finder::FastArm(finder, _) => finder.spoil(junk),
             Finder::FastPlain(finder, _) => finder.spoil(junk),
-            Finder::Middle(_, finder, _) => spoil(&mut **finder, junk),
+            Finder::Middle(_, finder, _) => finder.spoil(junk),
             Finder::MiddlePlain(finder, _) => finder.spoil(junk),
         }
     }
