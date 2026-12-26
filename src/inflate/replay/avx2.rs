@@ -6,32 +6,14 @@ use core::arch::x86_64::*;
 
 const G: usize = 16;
 
-/// What the records of a group do, in the order 0, 8, 1, 9, 2, 10 ... 7, 15: this way, two vectors of 32-bit numbers, for records 0
-/// to 7 and 8 to 15, can be split into 16-bit numbers and put together at the least cost.
-#[repr(C, align(64))]
-struct List {
-    /// Where the literals go, where the match goes, and where it comes from
-    start: [u16; G],
-    to: [u16; G],
-    from: [u16; G],
-    text: [u32; G],
-    /// How long the match is, and how far back, or 0 if there is no match, or if that is in front of all output
-    len: [u16; G],
-    offset: [u16; G],
-    /// Not 0 if a record needs more than one copy of 32 bytes, or something else
-    special: u32,
-}
+/// A list, and whether a record needs more than one copy of 32 bytes, or something else (then this isn't 0). The records are in the order
+/// 0, 8, 1, 9, 2, 10 ... 7, 15: this way, two vectors of 32-bit numbers, for records 0 to 7 and 8 to 15, can be split into 16-bit
+/// numbers and put together at the least cost.
+type Group = (List<G>, u32);
 
 /// Where record k is in a list
 const fn place(k: usize) -> usize {
     (2 * k + k / 8) % G
-}
-
-macro_rules! features {
-    ($($f:item)*) => {$(
-        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-        $f
-    )*};
 }
 
 features! {
@@ -52,7 +34,7 @@ features! {
 
     /// Finds out what the records of a group do, whose output starts at `at`. Returns how many bytes that is.
     #[inline]
-    fn prepare(offset_x: &[u64; 256], e: &[u32; G], c: &[u32; G], at: u32, l: &mut List) -> u32 {
+    fn prepare(offset_x: &[u64; 256], e: &[u32; G], c: &[u32; G], at: u32, (l, special): &mut Group) -> u32 {
         #[rustfmt::skip]
         let second = _mm256_setr_epi8(
             1, -1, -1, -1, 5, -1, -1, -1, 9, -1, -1, -1, 13, -1, -1, -1,
@@ -116,7 +98,7 @@ features! {
         // `below` if the offset is too large, and for something that is no match (its size is 3).
         let len = _mm256_sub_epi16(size, literals);
         let most = _mm256_min_epu16(_mm256_min_epu16(offset, below), set(32));
-        l.special = _mm256_movemask_epi8(_mm256_cmpgt_epi16(len, most)) as u32;
+        *special = _mm256_movemask_epi8(_mm256_cmpgt_epi16(len, most)) as u32;
 
         // Another literal goes behind the one or two of the entry. If there is one, the entry has 0 in the second one's place. (What
         // is behind the last one doesn't matter.)
@@ -143,17 +125,11 @@ features! {
         (bits & 0x1111_1111) as u64 | ((bits >> 2 & 0x1111_1111) as u64) << 32
     }
 
-    /// See [`copy_rest`]. (It is a function of its own because two places need it.)
-    #[inline(never)]
-    fn rest(w: &mut Window, to: usize, from: usize) -> Option<()> {
-        copy_rest(w, to, from)
-    }
-
     /// Copies what is behind the first 64 bytes of the matches that need more than two copies of 32 bytes. Then the usual copies can
     /// follow: those of the records in front of a long match don't reach that far, and those behind it overwrite what this writes too
     /// much. Returns `None` if that isn't possible, because a match needs what the group writes itself, or a record is something else.
     #[inline]
-    fn ends(w: &mut Window, l: &List) -> Option<()> {
+    fn ends(w: &mut Window, l: &List<G>) -> Option<()> {
         let (to, len, offset, begin) = (load256(&l.to), load256(&l.len), load256(&l.offset), set(l.start[0] as u32));
         let twice = _mm256_adds_epu16(offset, _mm256_andnot_si256(set(31), offset));
         let long = _mm256_cmpgt_epi16(len, _mm256_min_epu16(twice, set(64)));
@@ -167,7 +143,7 @@ features! {
         let mut long = each(long);
         while long != 0 {
             let i = place(long.trailing_zeros() as usize / 4);
-            rest(w, l.to[i] as usize, l.from[i] as usize)?;
+            copy_rest(w, l.to[i] as usize, l.from[i] as usize)?;
             long &= long - 1;
         }
         Some(())
@@ -175,7 +151,7 @@ features! {
 
     /// Writes the output of a group, and copies 32 bytes for every record. Returns how many records are done.
     #[inline]
-    fn write(w: &mut Window, l: &List) -> Option<usize> {
+    fn write(w: &mut Window, l: &List<G>) -> Option<usize> {
         for half in 0..2 {
             no_unrolling();
             macro_rules! write {
@@ -193,7 +169,7 @@ features! {
 
     /// The same with 64 bytes
     #[inline]
-    fn write_more(w: &mut Window, l: &List) -> Option<usize> {
+    fn write_more(w: &mut Window, l: &List<G>) -> Option<usize> {
         for k in 0..G {
             no_unrolling();
             let i = place(k);
@@ -209,30 +185,19 @@ features! {
 
     /// Writes the output of a group for which that isn't possible. Returns how many records are done.
     #[inline(never)]
-    fn special(w: &mut Window, l: &List) -> Option<usize> {
+    fn special(w: &mut Window, l: &List<G>) -> Option<usize> {
         let (len, offset, zero) = (load256(&l.len), load256(&l.offset), _mm256_setzero_si256());
-        let longer = _mm256_cmpgt_epi16(len, set(16));
         let other = _mm256_and_si256(_mm256_cmpeq_epi16(offset, zero), _mm256_cmpgt_epi16(len, zero));
-        let piece = |k: usize| {
-            let i = place(k);
-            let [start, to, len, offset] = [&l.start, &l.to, &l.len, &l.offset].map(|v| v[i] as usize);
-            Piece { text: l.text[i], start, to, len, offset }
-        };
         let count = each(other).trailing_zeros() as usize / 4;
-        let shuffle = |mut bytes: [u8; 16], by: &[u8; 16]| {
-            let v = _mm_shuffle_epi8(load128(&bytes), load128(by));
-            store128(&mut bytes, v);
-            bytes
-        };
-        let short = _mm256_testz_si256(longer, longer) != 0;
-        one_by_one(w, count, short, piece, shuffle, |w, to, from| rest(w, to, from))
+        let longer = _mm256_cmpgt_epi16(len, set(16));
+        one_by_one(w, l, place, count, _mm256_testz_si256(longer, longer) != 0)
     }
 
     /// See [`drive`]. A group with a match of more than 32 bytes gets copies of 64.
     #[inline(never)]
     fn work(
         offset_x: &[u64; 256],
-        lists: &mut [List; 2],
+        lists: &mut [Group; 2],
         w: &mut Window,
         limit: usize,
         records: &Records,
@@ -251,17 +216,17 @@ features! {
                 if end > limit {
                     return n;
                 }
-                let done = if now.special == 0 {
-                    write(w, now)
-                } else if ends(w, now).is_some() {
-                    write_more(w, now)
+                let done = if now.1 == 0 {
+                    write(w, &now.0)
+                } else if ends(w, &now.0).is_some() {
+                    write_more(w, &now.0)
                 } else {
-                    special(w, now)
+                    special(w, &now.0)
                 };
                 let done = done.unwrap_or(0);
                 n += done;
                 if done != G {
-                    *at = now.start[place(done)] as usize;
+                    *at = now.0.start[place(done)] as usize;
                     return n;
                 }
                 *at = end;
@@ -276,16 +241,7 @@ features! {
 }
 
 simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt"; pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> (usize, End) {
-    const NEW: List = List {
-        start: [0; G],
-        to: [0; G],
-        from: [0; G],
-        text: [0; G],
-        len: [0; G],
-        offset: [0; G],
-        special: 0,
-    };
     // (Clearing them together takes less code.)
-    let (lists, few) = &mut ([NEW; 2], [[0; G]; PARTS]);
+    let (lists, few) = &mut ([const { (List::NEW, 0) }; 2], [[0; G]; PARTS]);
     drive(records, out, few, |w, limit, records, at| work(&t.offset_x, lists, w, limit, records, at))
 } }

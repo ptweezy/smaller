@@ -16,7 +16,23 @@ macro_rules! plain {
         // SAFETY: numbers
         unsafe impl Plain for $t {}
         // SAFETY: any bytes are valid
-        unsafe impl Zeroable for $t {}
+        unsafe impl Zeroable for $t {
+            #[cfg(test)]
+            fn spoil(all: &mut [$t], junk: &mut Junk) {
+                // The first ones, and then the same again and again: Miri copies faster than it runs code.
+                let mut done = all.len().min(if cfg!(miri) { 50 } else { 5000 });
+                for x in &mut all[..done] {
+                    let mut bytes = x.to_ne_bytes();
+                    junk(&mut bytes);
+                    *x = <$t>::from_ne_bytes(bytes);
+                }
+                while done < all.len() {
+                    let more = done.min(all.len() - done);
+                    all.copy_within(..more, done);
+                    done += more;
+                }
+            }
+        }
     )*};
 }
 plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
@@ -27,11 +43,39 @@ unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 ///
 /// # Safety
 /// That has to be true.
-pub(crate) unsafe trait Zeroable {}
+pub(crate) unsafe trait Zeroable: Sized {
+    /// Puts junk everywhere, but only valid values.
+    #[cfg(test)]
+    fn spoil(all: &mut [Self], junk: &mut Junk);
+}
 // SAFETY: zeros are valid for each element.
-unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {
+    #[cfg(test)]
+    fn spoil(all: &mut [[T; N]], junk: &mut Junk) {
+        T::spoil(all.as_flattened_mut(), junk);
+    }
+}
 // SAFETY: false
-unsafe impl Zeroable for bool {}
+unsafe impl Zeroable for bool {
+    #[cfg(test)]
+    fn spoil(all: &mut [bool], junk: &mut Junk) {
+        for x in all {
+            let mut byte = [0];
+            junk(&mut byte);
+            *x = byte[0] % 2 != 0;
+        }
+    }
+}
+
+/// Unit tests change what earlier inputs have left in memory, because nothing may depend on it. This writes the bytes for one
+/// number after the other.
+#[cfg(test)]
+pub(crate) type Junk<'a> = dyn FnMut(&mut [u8]) + 'a;
+/// Puts junk into all of this. Whoever has memory with something in it that has to stay does more than that.
+#[cfg(test)]
+pub(crate) fn spoil<T: Zeroable>(memory: &mut T, junk: &mut Junk) {
+    T::spoil(core::slice::from_mut(memory), junk);
+}
 
 /// `zeroable! { struct ... }` defines a structure that [`zeroed`] can make, if all of its fields allow that.
 /// `zeroable! { @check Name { field: type, ... } }` does the same for one that is already defined.
@@ -44,7 +88,14 @@ macro_rules! zeroable {
         };
         // SAFETY: zeros are valid for all fields.
         #[allow(unsafe_code)]
-        unsafe impl crate::mem::Zeroable for $name {}
+        unsafe impl crate::mem::Zeroable for $name {
+            #[cfg(test)]
+            fn spoil(all: &mut [$name], junk: &mut crate::mem::Junk) {
+                for $name { $($f),* } in all {
+                    $(crate::mem::spoil($f, junk);)*
+                }
+            }
+        }
     };
     ($(#[$m:meta])* $v:vis struct $name:ident { $($(#[$fm:meta])* $fv:vis $f:ident: $t:ty),* $(,)? }) => {
         $(#[$m])*

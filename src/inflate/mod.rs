@@ -1,15 +1,21 @@
 //! Decompression: the formats around the compressed data, and the blocks in it
-use crate::Format;
-use crate::checksum::{checksum, crc32};
+//!
+//! The decoder can stop wherever the input or the room for the output ends, and go on from there later: in front of a
+//! stream's header, a block's header, a symbol or the trailer, or inside of a stored block. [`Place`] is what it has to
+//! remember then, together with the tables. Decompression in one go ([`Decompressor`]) and in pieces
+//! ([`StreamDecompressor`]) use the same code. The first one only has everything in view, so that the end of the input or of
+//! the output is an error instead of a reason to wait.
+use crate::checksum::{adler32, crc32};
 use crate::common::*;
-use crate::mem::{Own, get, own};
+use crate::mem::{Own, get, grow, own};
+use crate::{Format, Progress, Status};
 use DecompressError::{BadData, NoMemory, NoSpace, Truncated};
 use alloc::boxed::Box;
 use core::mem::replace;
 use input::{Input, TAIL_MAX, TAIL_PAD};
 use lanes::{Lanes, Parallel};
 use single::Output;
-use tables::{Large, STATIC, Small, Source, View};
+use tables::{Large, STATIC, Small, View};
 
 /// `lanes_fn! { fn name(...) { ... } }` defines a function for the CPUs that the lanes work on. In front of its parameters, it
 /// has another one: `cpu` of the loop.
@@ -32,6 +38,24 @@ macro_rules! lanes_fn {
     };
 }
 
+/// The functions in `features! { ... }` can only be called by others that need the same features of the CPU, such as those of `lanes_fn!`.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+macro_rules! features {
+    ($($f:item)*) => {$(
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt"))]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        $f
+    )*};
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+mod copy;
 mod header;
 mod input;
 mod lanes;
@@ -40,24 +64,33 @@ mod lanes_plain;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)] // the loop in assembly
 mod lanes_x86;
+#[cfg(feature = "std")]
+mod reader;
 mod replay;
 mod scan;
 mod single;
 mod step_bits;
 mod store;
+mod stream;
 mod tables;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "std")]
+pub use reader::DecompressReader;
+pub use stream::StreamDecompressor;
 
 /// Why decompression failed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecompressError {
-    /// The input is invalid, its checksum is wrong, or it needs a preset dictionary, which isn't supported.
+    /// The input is invalid, its checksum is wrong, or it needs a preset dictionary that it didn't get.
     BadData,
     /// The input ends before the stream does. This is also what comes out if the last few bits, or the header of a block that isn't
     /// complete, are already wrong: more input would show that.
     Truncated,
     /// The output buffer is too small.
     NoSpace,
-    /// There isn't enough memory. A [`Decompressor`] gets what it needs when it first needs it.
+    /// There isn't enough memory. A [`Decompressor`] and a [`StreamDecompressor`] get what they need when they first need it.
     NoMemory,
 }
 
@@ -72,6 +105,20 @@ impl core::fmt::Display for DecompressError {
     }
 }
 impl core::error::Error for DecompressError {}
+
+#[cfg(feature = "std")]
+impl From<DecompressError> for std::io::Error {
+    fn from(e: DecompressError) -> std::io::Error {
+        use std::io::ErrorKind::*;
+        let kind = match e {
+            DecompressError::BadData => InvalidData,
+            DecompressError::Truncated => UnexpectedEof,
+            DecompressError::NoSpace => WriteZero,
+            DecompressError::NoMemory => return OutOfMemory.into(), // with no more memory for this
+        };
+        std::io::Error::new(kind, e)
+    }
+}
 
 /// What [`Decompressor::decompress`] has done
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,20 +135,8 @@ pub struct Decompressed {
 /// for larger blocks up to 260 KB more, or 430 KB on 64-bit ARM. Without those, it works, too, just not as fast.
 #[derive(Default)]
 pub struct Decompressor {
-    memory: Memory,
+    engine: Engine,
     buffers: Option<Box<Buffers>>,
-    /// This isn't the first call.
-    used: bool,
-}
-/// For blocks with codes of their own
-#[derive(Default)]
-struct Memory {
-    small: Option<Box<Small>>,
-    /// For blocks of more than about 1 KB
-    large: Option<Box<Large>>,
-    lanes: Option<Box<Lanes>>,
-    /// See [`Own`].
-    static_tables: Own<Small>,
 }
 zeroable! {
     struct Buffers {
@@ -117,11 +152,7 @@ const SMALL_OUTPUT: usize = 2048;
 impl Decompressor {
     /// This doesn't allocate anything yet.
     pub const fn new() -> Decompressor {
-        Decompressor {
-            memory: Memory { small: None, large: None, lanes: None, static_tables: own() },
-            buffers: None,
-            used: false,
-        }
+        Decompressor { engine: Engine::new(), buffers: None }
     }
 
     /// Decompresses one stream (for gzip: one member) from the start of `input`. What is in `output` behind the bytes that
@@ -132,127 +163,287 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<Decompressed, DecompressError> {
-        let header = match format {
-            Format::Raw => 0,
-            Format::Zlib => zlib_header(input)?,
-            Format::Gzip => gzip_header(input)?,
-        };
-        let (read, written) = self.inflate(&input[header..], output)?;
-        let trailer = &input[header + read..];
-        let sum = checksum(format, &output[..written]);
-        let size = match format {
-            Format::Raw => 0,
-            Format::Zlib => {
-                let t: &[u8; 4] = trailer.first_chunk().ok_or(Truncated)?;
-                if u32::from_be_bytes(*t) != sum {
-                    return Err(BadData);
-                }
-                4
-            }
-            Format::Gzip => {
-                let t: &[u8; 8] = trailer.first_chunk().ok_or(Truncated)?;
-                if u64::from_le_bytes(*t) != sum as u64 | (written as u64) << 32 {
-                    return Err(BadData);
-                }
-                8
-            }
-        };
-        Ok(Decompressed { read: header + read + size, written })
-    }
-
-    /// Decodes DEFLATE data. Returns the number of bytes read and written.
-    fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
-        let max = out.len();
-        let is_first = !replace(&mut self.used, true);
+        let is_first = self.buffers.is_none();
+        let max = output.len();
+        let is_small = max <= SMALL_OUTPUT;
         let Buffers { tail, small } = get(&mut self.buffers).ok_or(NoMemory)?;
         let mut s = Input::new(input, tail);
-        let is_small = max <= SMALL_OUTPUT;
-        let mut o = Output { data: if is_small { &mut *small } else { &mut *out }, at: 0, max };
-        blocks(&mut self.memory, is_first, &mut s, &mut o)?;
-        let at = o.at;
+        let mut out = Output { data: if is_small { &mut *small } else { &mut *output }, at: 0, max };
+        self.engine.run(&mut Place::new(format, is_first), &mut s, &mut out)?;
+        let (read, written) = (s.used(), out.at);
         if is_small {
-            out[..at].copy_from_slice(&small[..at]);
+            output[..written].copy_from_slice(&small[..written]);
         }
-        Ok((s.used(), at))
+        Ok(Decompressed { read, written })
     }
 }
 
-/// Checks a zlib header and returns its size.
-fn zlib_header(input: &[u8]) -> Result<usize, DecompressError> {
-    let &[a, b] = input.first_chunk().ok_or(Truncated)?;
-    // Bit 5 of the second byte: needs a preset dictionary
-    let ok = u16::from_be_bytes([a, b]).is_multiple_of(31) && a & 15 == 8 && a >> 4 <= 7 && b & 0x20 == 0;
-    if ok { Ok(2) } else { Err(BadData) }
+/// What comes next in a stream
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// Its header
+    Header,
+    /// The header of a block, after the optional fields of a gzip header that are left
+    Block,
+    /// The rest of a stored block
+    Stored,
+    /// The rest of a static block
+    Static,
+    /// The first symbol of a dynamic block, or of the rest of a long static one: its codes are there, but not its tables.
+    Codes,
+    /// The rest of such a block
+    Symbols,
+    /// What is behind the last block
+    Trailer,
 }
 
-/// Checks a gzip header and returns its size.
-fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
-    let head: &[u8; 10] = input.first_chunk().ok_or(Truncated)?;
-    let flags = head[3];
-    if head[..3] != [0x1f, 0x8b, 8] || flags & 0xe0 != 0 {
-        return Err(BadData);
+/// Where in a stream the decoder is, and what it has to know there about the part before
+struct Place {
+    format: Format,
+    stage: Stage,
+    /// This block is the last one.
+    is_last: bool,
+    /// What is still to come of a gzip header, from the lowest bit on: the two bytes with the size of the extra field, its other bytes, name,
+    /// comment, CRC
+    fields: u8,
+    /// Bytes that are left of a stored block, or of the gzip header's extra field
+    left: usize,
+    /// Whether to decode in lanes
+    parallel: Parallel,
+    /// The checksum of the output so far. Before that, of the gzip header
+    sum: u32,
+    /// The size of the output so far, as far as gzip counts it
+    size: u32,
+    /// These two are only for the output up to here.
+    summed: usize,
+    /// The Adler-32 of the preset dictionary, if there is one in front of the output of a zlib stream
+    dictionary: Option<u32>,
+}
+
+impl Place {
+    /// In front of a stream, which can be the first one
+    const fn new(format: Format, is_first: bool) -> Place {
+        Place {
+            format,
+            stage: Stage::Header,
+            is_last: false,
+            fields: 0,
+            left: 0,
+            parallel: Parallel::new(is_first),
+            sum: 0,
+            size: 0,
+            summed: 0,
+            dictionary: None,
+        }
     }
-    let mut rest = &input[10..];
-    if flags & 4 != 0 {
-        // extra field
-        let (n, r) = rest.split_first_chunk().ok_or(Truncated)?;
-        rest = r.get(u16::from_le_bytes(*n) as usize..).ok_or(Truncated)?;
+
+    /// Adds all output that is new to the checksum: what is in `data` up to `end`.
+    #[inline(never)]
+    fn sum_up(&mut self, data: &[u8], end: usize) {
+        let new = data.get(self.summed..end).unwrap_or_default();
+        self.sum = match self.format {
+            Format::Raw => 0,
+            Format::Zlib => adler32(self.sum, new),
+            Format::Gzip => crc32(self.sum, new),
+        };
+        self.size = self.size.wrapping_add(new.len() as u32);
+        self.summed = end;
     }
-    // Both the name and the comment end with a zero.
-    let mut texts = (flags >> 3 & 1) + (flags >> 4 & 1);
-    while texts != 0 {
-        let (&b, r) = rest.split_first().ok_or(Truncated)?;
-        rest = r;
-        texts -= (b == 0) as u8;
-    }
-    if flags & 2 != 0 {
-        // CRC-16 of the header
-        let (crc, r) = rest.split_first_chunk().ok_or(Truncated)?;
-        if u16::from_le_bytes(*crc) != crc32(0, &input[..input.len() - rest.len()]) as u16 {
+
+    /// Reads the header of a zlib or gzip stream, without its optional fields.
+    fn header(&mut self, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+        if self.format == Format::Gzip {
+            // It starts at a whole byte.
+            let head: Option<&[u8; 10]> = s.data.get((s.pos >> 3) as usize..).and_then(|rest| rest.first_chunk());
+            let (Some(head), true) = (head, s.pos + 80 <= s.end) else { return Err(Truncated) };
+            let flags = head[3];
+            if head[..3] != [0x1f, 0x8b, 8] || flags & 0xe0 != 0 {
+                return Err(BadData);
+            }
+            if flags & !1 != 0 {
+                self.sum = crc32(0, head);
+                self.fields = (flags >> 2 & 1) * 3 | flags & 0x18 | (flags & 2) << 4;
+            }
+            s.pos += 80;
+            return Ok(());
+        }
+        let start = s.pos;
+        let [a, b] = s.take()?;
+        if !u16::from_be_bytes([a, b]).is_multiple_of(31) || a & 0x8f != 8 {
             return Err(BadData);
         }
-        rest = r;
+        if b & 0x20 != 0 {
+            // It needs a preset dictionary.
+            let ours = self.dictionary.ok_or(BadData)?;
+            if u32::from_be_bytes(s.take().inspect_err(|_| s.pos = start)?) != ours {
+                return Err(BadData);
+            }
+        } else if self.dictionary.take().is_some() {
+            // Then nothing in the stream may refer to the one that is there. This starts again without it.
+            (s.pos, out.at, self.summed) = (start, 0, 0);
+            return Err(NoSpace);
+        }
+        self.sum = 1;
+        Ok(())
     }
-    Ok(input.len() - rest.len())
+
+    /// Goes past the optional fields of a gzip header. They can be longer than what is there at a time.
+    #[cold]
+    #[inline(never)]
+    fn fields(&mut self, s: &mut Input) -> Result<(), DecompressError> {
+        while self.fields != 0 {
+            let field = self.fields & self.fields.wrapping_neg();
+            if field == 32 {
+                if u16::from_le_bytes(s.take()?) != self.sum as u16 {
+                    return Err(BadData);
+                }
+                break;
+            }
+            let [byte] = s.take()?;
+            self.sum = crc32(self.sum, &[byte]);
+            let is_over = match field {
+                1 => {
+                    self.left = byte as usize;
+                    true
+                }
+                2 => {
+                    self.left += (byte as usize) << 8;
+                    self.fields |= ((self.left != 0) as u8) << 2;
+                    true
+                }
+                4 => {
+                    self.left -= 1;
+                    self.left == 0
+                }
+                _ => byte == 0, // The name and the comment end with a zero.
+            };
+            if is_over {
+                self.fields -= field;
+            }
+        }
+        (self.fields, self.sum) = (0, 0);
+        Ok(())
+    }
+
+    /// Copies what is there of a stored block, as far as there is room.
+    fn stored(&mut self, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+        let (from, room) = (s.bytes(), out.data.get_mut(out.at..out.max).unwrap_or_default());
+        let n = self.left.min(from.len()).min(room.len());
+        room[..n].copy_from_slice(&from[..n]);
+        out.at += n;
+        s.pos += 8 * n as u64;
+        self.left -= n;
+        match self.left {
+            0 => Ok(()),
+            _ if n == from.len() => Err(Truncated),
+            _ => Err(NoSpace),
+        }
+    }
+
+    /// Checks what comes behind the last block.
+    fn trailer(&mut self, s: &mut Input, out: &Output) -> Result<(), DecompressError> {
+        if self.format == Format::Raw {
+            return Ok(());
+        }
+        self.sum_up(out.data, out.at);
+        let is_right = if self.format == Format::Gzip {
+            u64::from_le_bytes(s.take()?) == self.sum as u64 | (self.size as u64) << 32
+        } else {
+            u32::from_be_bytes(s.take()?) == self.sum
+        };
+        if is_right { Ok(()) } else { Err(BadData) }
+    }
 }
 
-/// Decodes all blocks.
-fn blocks(memory: &mut Memory, is_first: bool, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
-    let Memory { small, large, lanes, static_tables } = memory;
-    let mut parallel = Parallel::new(lanes, is_first);
-    loop {
-        s.enter_tail();
+/// The decoder's own memory, as soon as it needs it
+#[derive(Default)]
+struct Engine {
+    /// For blocks with codes of their own. While it is inside of one, these are its tables.
+    small: Option<Box<Small>>,
+    /// For blocks of more than about 1 KB
+    large: Option<Box<Large>>,
+    lanes: Option<Box<Lanes>>,
+    /// See [`Own`].
+    static_tables: Own<Small>,
+}
+
+impl Engine {
+    const fn new() -> Engine {
+        Engine { small: None, large: None, lanes: None, static_tables: own() }
+    }
+
+    /// Goes on from `p` as far as the input and the room for output allow. `Truncated` and `NoSpace` say that one of them is
+    /// used up. If this is a piece of the input, it can go on later with more of it, and with more room.
+    fn run(&mut self, p: &mut Place, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+        if p.stage == Stage::Header {
+            if p.format != Format::Raw {
+                p.header(s, out)?;
+            }
+            p.stage = Stage::Block;
+        }
+        if p.fields != 0 {
+            p.fields(s)?;
+        }
+        while p.stage != Stage::Trailer {
+            if p.stage == Stage::Block {
+                let start = s.pos;
+                p.stage = self.block(p, s).inspect_err(|_| s.pos = start)?;
+            }
+            self.symbols(p, s, out)?;
+            if out.at - p.summed >= 32768 {
+                p.sum_up(out.data, out.at); // while it is still in the cache
+            }
+            p.stage = if p.is_last { Stage::Trailer } else { Stage::Block };
+        }
+        p.trailer(s, out)
+    }
+
+    /// Reads a block's header.
+    fn block(&mut self, p: &mut Place, s: &mut Input) -> Result<Stage, DecompressError> {
+        let b = s.peek() as u32;
         if s.pos + 3 > s.end {
             return Err(Truncated);
         }
-        let b = s.peek() as u32;
         s.pos += 3;
+        p.is_last = b & 1 != 0;
         match b >> 1 & 3 {
-            BLOCK_STORED => stored(s, out)?,
-            BLOCK_STATIC => {
-                let t = STATIC.get(static_tables).ok_or(NoMemory)?;
-                if !prof!(single, decode_static(t.static_view(), s, out))? {
-                    parallel.block(Source::Static(t), large, b & 1 != 0, s, out)?;
-                }
+            BLOCK_STORED => {
+                let size = u32::from_le_bytes(s.take()?);
+                p.left = size as u16 as usize;
+                if size >> 16 == !size & 0xffff { Ok(Stage::Stored) } else { Err(BadData) }
             }
+            BLOCK_STATIC => Ok(Stage::Static),
             BLOCK_DYNAMIC => {
-                let t = get(small).ok_or(NoMemory)?;
+                let t = get(&mut self.small).ok_or(NoMemory)?;
                 // The table can have this space, because the other one that it belongs to comes later.
                 let space = t.litlen.first_chunk_mut().unwrap();
                 let ok = prof!(header, t.codes.read(space, s.data, &mut s.pos, 286));
                 if s.pos > s.end {
                     return Err(Truncated);
                 }
-                if !ok {
-                    return Err(BadData);
-                }
-                parallel.block(Source::Own(t), large, b & 1 != 0, s, out)?;
+                if ok { Ok(Stage::Codes) } else { Err(BadData) }
             }
-            _ => return Err(BadData),
+            _ => Err(BadData),
         }
-        if b & 1 != 0 {
-            return Ok(());
+    }
+
+    /// Decodes a block whose header has been read.
+    fn symbols(&mut self, p: &mut Place, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+        if p.stage == Stage::Stored {
+            return p.stored(s, out);
         }
+        if p.stage == Stage::Static {
+            let t = STATIC.get(&mut self.static_tables).ok_or(NoMemory)?;
+            if prof!(single, decode_static(t.view(None), s, out))? {
+                return Ok(());
+            }
+            get(&mut self.small).ok_or(NoMemory)?.set_static();
+            p.stage = Stage::Codes;
+        }
+        let is_new = replace(&mut p.stage, Stage::Symbols) == Stage::Codes;
+        let Engine { small, large, lanes, .. } = self;
+        let t = get(small).ok_or(NoMemory)?;
+        p.parallel.block(lanes, t, large, is_new, p.is_last, s, out)
     }
 }
 
@@ -275,20 +466,4 @@ fn decode_static(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decom
         result = single::decode(t, s, out);
     }
     result.map(|()| true)
-}
-
-fn stored(s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
-    let start = s.pos.div_ceil(8) as usize;
-    let data = &s.data[..(s.end >> 3) as usize];
-    let ([a, b, c, d], rest) = data.get(start..).unwrap_or(&[]).split_first_chunk().ok_or(Truncated)?;
-    let len = u16::from_le_bytes([*a, *b]);
-    if len != !u16::from_le_bytes([*c, *d]) {
-        return Err(BadData);
-    }
-    let len = len as usize;
-    let from = rest.get(..len).ok_or(Truncated)?;
-    out.data[..out.max].get_mut(out.at..out.at + len).ok_or(NoSpace)?.copy_from_slice(from);
-    out.at += len;
-    s.pos = (start + 4 + len) as u64 * 8;
-    Ok(())
 }

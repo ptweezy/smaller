@@ -47,11 +47,6 @@ pub(crate) const fn length_slot(x: usize) -> (usize, u32) {
 pub(crate) static PRECODE_PLACE: [u8; 32] =
     [3, 17, 15, 13, 11, 9, 7, 5, 4, 6, 8, 10, 12, 14, 16, 18, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// The extra bits of each length symbol, from 257 on
-#[allow(dead_code)] // for the high levels
-pub(crate) const LENGTH_EXTRA: [u8; NUM_LENGTH] =
-    [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-
 /// For each length from 3 to 34, minus 3: its symbol minus 257
 pub(crate) static LENGTH_SLOT: [u8; 32] = {
     let (mut slots, mut len) = ([0; 32], 0);

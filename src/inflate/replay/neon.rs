@@ -158,7 +158,8 @@ fn write<const SIZE: usize>(w: &mut Window, text: [uint16x8_t; 2], p: Places) ->
 #[target_feature(enable = "neon")]
 #[inline]
 fn ends(w: &mut Window, g: Group, p: Places, begin: u64, mut long: u64) -> Option<()> {
-    let end = vaddq_u16(vector(p.from), vsubq_u16(g.size, g.literals));
+    let len = vsubq_u16(g.size, g.literals);
+    let end = vaddq_u16(vector(p.from), len);
     if long & bytes(vorrq_u16(vcgtq_u16(end, set(begin as u32)), vceqzq_u16(g.reach))) != 0 {
         return None;
     }
@@ -179,24 +180,17 @@ fn special(w: &mut Window, g: &Group, p: &Places) -> Option<usize> {
     // The first matches of the output can come from their own group, so what counts is where each one is.
     let reach = vbicq_u16(g.reach, vcgtq_u16(g.reach, vector(p.to)));
     let other = bytes(vandq_u16(vceqzq_u16(reach), vtstq_u16(len, len)));
-    let mut text = [[0; 4]; 2];
-    store128_32(&mut text[0], vreinterpretq_u32_u16(g.text[0]));
-    store128_32(&mut text[1], vreinterpretq_u32_u16(g.text[1]));
-    let short = bytes(vcgtq_u16(len, set(16))) == 0;
-    let (len, reach) = (whole(halves(len)), whole(halves(reach)));
-    let piece = |k| Piece {
-        text: text.as_flattened()[k % G],
-        start: pick(p.start, k),
-        to: pick(p.to, k),
-        len: pick(len, k),
-        offset: pick(reach, k),
-    };
-    let shuffle = |mut bytes: [u8; 16], by: &[u8; 16]| {
-        let v = vqtbl1q_u8(load128(&bytes), load128(by));
-        store128(&mut bytes, v);
-        bytes
-    };
-    one_by_one(w, other.trailing_zeros() as usize / 8, short, piece, shuffle, copy_rest)
+    let mut l = List::<G>::NEW;
+    for (to, v) in l.text.as_chunks_mut::<4>().0.iter_mut().zip(g.text) {
+        store128_32(to, vreinterpretq_u32_u16(v));
+    }
+    // (`p.from` isn't right for those: see `at_the_start`.)
+    let from = vsubq_u16(vector(p.to), g.offset);
+    let all = [vector(p.start), vector(p.to), from, len, reach];
+    for (to, v) in [&mut l.start, &mut l.to, &mut l.from, &mut l.len, &mut l.offset].into_iter().zip(all) {
+        store128_16(to, v);
+    }
+    one_by_one(w, &l, |k| k, other.trailing_zeros() as usize / 8, vmaxvq_u16(len) <= 16)
 }
 
 /// See [`drive`]. The records of a group get copies of 16 bytes if no match among them is longer than `short[0]`, or of 32 if none is

@@ -6,6 +6,8 @@ use super::tables::*;
 use super::tokens::{ENTRY, HEAD, OFFSETS};
 use super::write::write;
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 use core::hint::black_box;
 
 /// More than there can be tokens, and a power of two, so that indices can't be too large
@@ -18,7 +20,7 @@ zeroable! {
         sent: [usize; 3],
         /// How often each symbol of the precode comes: the lengths themselves, and 16 to 18, which repeat a length
         counts: [u32; 32],
-        code: Code,
+        pub(crate) code: Code,
         /// The lengths of the precode's codewords as they are sent
         precode_lens: u64,
         /// The symbol where tokens have the number of an entry, and its extra bits where they have those of an offset
@@ -28,6 +30,13 @@ zeroable! {
 }
 
 impl Header {
+    /// Puts junk into all that earlier blocks may have changed. Nobody writes the second and third token.
+    #[cfg(test)]
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        spoil(self, junk);
+        self.tokens[1..HEAD].fill([0; 4]);
+    }
+
     /// Prepares the header for two codes, and returns its size in bits, without the 3 bits that every block starts with.
     pub(crate) fn make(&mut self, runs: &mut Runs, litlen: &Code, offset: &Code) -> u64 {
         black_box(&mut self.counts[..]).fill(0);

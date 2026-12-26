@@ -1,5 +1,6 @@
 //! The records that the lanes leave: where they are, completing those that the tables can't resolve, and finding out how
 //! much of the input they stand for.
+use super::input::peek;
 use super::lanes::{LANES, State};
 use super::replay::Records;
 use super::scan::{count_same, open_ones};
@@ -48,16 +49,16 @@ fn match_record(literals: u32, text: u32, len: u32, offset: u32, bits: u32) -> R
 #[cold]
 #[inline(never)]
 fn finish(t: &Tables, b: u64) -> Record {
-    let Ok(s) = t.step(b) else { return plain_record(UNKNOWN, 0, 1) };
-    let (bits, literals) = (s.bits, s.num_literals as u32);
-    let text = u16::from_le_bytes(s.literals) as u32 & ((1 << (8 * literals)) - 1);
-    if s.end {
-        plain_record(END_OF_BLOCK, 0, bits)
-    } else if s.len == 0 {
+    let s = t.step(b);
+    if s.len == 0 {
         // No short code starts like a long one, so with this rest, there isn't another literal in the record.
-        plain_record(literals << 6 | NO_OFFSET | text << 16 | bits << 9, b as u32, bits)
+        plain_record(s.entry, b as u32, s.bits)
+    } else if s.offset == 0 {
+        plain_record(UNKNOWN, 0, 1)
     } else {
-        match_record(literals, text, (s.len - MIN_MATCH) as u32, s.offset as u32, bits)
+        // There is no second literal in front of a match.
+        let text = s.entry >> 16 & 0xff;
+        match_record(s.num_literals as u32, text, (s.len - MIN_MATCH) as u32, s.offset as u32, s.bits)
     }
 }
 
@@ -68,9 +69,6 @@ fn finished_bits(record: Record) -> u32 {
 
 /// The usual form of a record whose entry is [`OPEN`]
 fn usual(t: &Tables, [e, rest, x]: Record) -> Record {
-    if e & NO_OFFSET != 0 {
-        return [t.long_literal(e, rest), rest, x];
-    }
     // The missing extra bits of the length come first behind the entry.
     let (missing, known) = (e >> 16 & 7, e >> 19 & 7);
     let behind = if HAS_X { rest >> LITLEN_BITS } else { rest };
@@ -86,11 +84,6 @@ fn step_bits(t: &Tables, [e, rest, x]: Record) -> u32 {
     if HAS_X { x & 0xff } else { t.step_bits[(e & ROW) as usize | rest as u8 as usize] as u32 }
 }
 
-/// The input from bit `pos` on
-pub(super) fn peek(data: &[u8], pos: u32) -> u64 {
-    load64(data, (pos >> 3) as usize) >> (pos & 7)
-}
-
 lanes_fn! {
     /// Helps lane k, which got stuck in the last `n` steps, a multiple of 8: takes the step that the tables can't resolve.
     /// Returns whether that was the end of a block.
@@ -102,7 +95,7 @@ lanes_fn! {
         let part = |i: usize| &parts[i][last - n as usize..last];
         let num = count_same(part(0), part(1), e, rest);
 
-        let b = peek(data, lanes.pos[k]);
+        let b = peek(data, lanes.pos[k] as u64);
         let record = finish(t, b);
         store.set(k, last - num as usize, record);
         lanes.step[k] -= num - 1;
