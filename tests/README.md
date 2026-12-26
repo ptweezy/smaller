@@ -72,8 +72,9 @@ AVX2 and NEON.
 20 minutes for x86-64, where the code for each kind of CPU has a round of its own, and 3 to 4 for each of the others.
 `tests/i686.sh` runs all tests as a 32-bit program. Both include the unit tests in `src/`.
 
-Miri knows no assembly, and not all of AVX-512, so the loop that decodes in ten places at once and CRC-32 with AVX-512 don't
-run in it. Valgrind finds decisions that depend on memory without a value in assembly, too, but it doesn't know AVX-512 either.
-What checks that CRC-32 are the tests with memory around the input that can't be read. For Valgrind:
+Some unsafe code never runs in Miri: the loop that decodes in ten places at once, which is assembly, the code for 64-bit ARM, the
+questions to the CPU about its features, and the C interface. The other tests run all of that on real CPUs, with inputs and
+outputs next to memory that can't be used (for the C interface, set `LIBRARY`). Valgrind finds decisions that depend on memory
+without a value, in assembly, too, but it doesn't know AVX-512:
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="valgrind -q --error-exitcode=9 --trace-children=yes" SMALL=1 JOBS=8 cargo test
 --release --test all -- --skip small_stack --skip big::`

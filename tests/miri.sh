@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 # miri.sh [TARGET...] - runs the small tests in Miri, which finds undefined behaviour and can stand in for other computers:
-# x86-64, a big-endian one and a 32-bit one by default. It needs nightly Rust with the components miri and rust-src.
-# Miri doesn't know enough of NEON for 64-bit ARM.
+# by default for an x86-64, a big-endian and a 32-bit one, whatever this one is. (Not for one with a 64-bit ARM CPU: most tests
+# would stop at a NEON instruction that Miri doesn't know.) It needs nightly Rust with the components miri and rust-src.
 # Miri only uses one core, so each test gets a process of its own, and JOBS=4 of them run at a time (default: one per core).
 # One that takes more than MINUTES=10 has failed. It should do less work in Miri: see small() in tests/util/harness.rs.
 # Another way to choose tests: ONLY=plain::copies miri.sh s390x-unknown-linux-gnu
-# In Miri, a program can't ask what the CPU can do. So for x86-64, there is a round for each kind of code that has loads and
-# stores of its own. FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt is a single round with these CPU features.
+# In Miri, a program can't ask what the CPU can do. So for x86-64, there are several rounds, until each function for certain CPUs
+# has had its turn. FEATURES=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt is a single round with these CPU features.
 set -u
 cd "$(dirname "$0")/.."
 [ $# -gt 0 ] || set -- x86_64-unknown-linux-gnu s390x-unknown-linux-gnu i686-unknown-linux-gnu
-avx2=+avx2,+bmi1,+bmi2,+lzcnt,+popcnt,+pclmulqdq,+sse4.1,+vpclmulqdq
-avx512=$avx2,+avx512f,+avx512bw,+avx512dq,+avx512vl,+avx512vbmi,+avx512vbmi2,+avx512vnni
 flags=${MIRIFLAGS:-} count=0 failed=0
 export CARGO_PROFILE_TEST_OPT_LEVEL=0 # Miri has no optimizations, and complains if it should.
 export target MIRIFLAGS MINUTES=${MINUTES:-10} RUSTFLAGS CARGO_TARGET_DIR
@@ -37,19 +35,26 @@ one() { # the name of a test, and the program that it is in
 }
 export -f one
 
-round() { # the CPU features, and what the names of the tests contain
+cpu() { # the CPU features that a type in src/cpu.rs stands for. Without one of them, tests for these CPUs would do nothing.
+	local list; list=$(sed -nE "s/^ *$1 = [A-Z0-9_ |]+, \"(.+)\";/\1/p" src/cpu.rs)
+	[ -n "$list" ] || { echo "$1 isn't in src/cpu.rs." >&2; exit 1; }
+	echo "+${list//,/,+}"
+}
+
+round() { # the CPU features, and a regular expression for the names of the tests
 	local program list tests=
 	RUSTFLAGS=${1:+-Ctarget-feature=$1} CARGO_TARGET_DIR=target/miri${1:+-features}
 	echo "== $target ${1//+/}"
 	for program in --lib "--test all"; do
 		list=$(cargo +nightly miri test -q --target "$target" $program -- --list ${ONLY:+"$ONLY"}) || { failed=1; return; }
-		tests+=$(sed -n "/${2:-.}/s/: test\$/ $program/p" <<<"$list")$'\n'
+		tests+=$(sed -nE "/${2:-.}/s/: test\$/ $program/p" <<<"$list")$'\n'
 	done
-	tests=$(grep . <<<"$tests") || return
+	tests=$(grep . <<<"$tests") || { [ -n "${ONLY:-}" ] || { echo "No test is called ${2:-anything}."; failed=1; }; return; }
 	count=$((count + $(wc -l <<<"$tests")))
 	xargs -P "${JOBS:-$(getconf _NPROCESSORS_ONLN)}" -L 1 bash -c 'one "$@"' one <<<"$tests" || failed=1
 }
 
+pclmul=$(cpu Pclmul) && avx2=$(cpu Vpclmul) && vnni=$(cpu Vnni) && avx512=$(cpu Avx512) || exit
 for target in "$@"; do
 	case $target in
 	x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
@@ -59,11 +64,10 @@ for target in "$@"; do
 	esac
 	case ${FEATURES-all}:$target in
 	all:x86_64-*)
-		round ""
+		round "$pclmul" # Without this, only CRC-32 is different: the plain code, which has a test of its own.
 		round "$avx2"
-		round +pclmulqdq,+sse4.1 checksum
-		round "$avx2,+avxvnni,+avx512f,+avx512vl,+avx512vnni" checksum # Miri wants the last ones for AVX-VNNI, too.
-		round "$avx512" 'mem::ends\|adler_alone' # It doesn't know all instructions of CRC-32 with AVX-512.
+		round "$vnni,+avx512f,+avx512vl,+avx512vnni" "checksum::tests::(vnni|edges|long)" # Miri wants the features of AVX-512 for AVX-VNNI, too.
+		round "$avx512" "checksum|mem::"
 		;;
 	all:*) round "" ;;
 	*) round "$FEATURES" ;;
