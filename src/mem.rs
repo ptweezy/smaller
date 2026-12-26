@@ -338,7 +338,7 @@ mod vectors {
         }
     }
 
-    /// Right before a loop of up to five instructions over `s`, this lets it begin at a multiple of 32 bytes. A Cortex-A76 fetches 32
+    /// Right before a loop of up to eight instructions over `s`, this lets it begin at a multiple of 32 bytes. A Cortex-A76 fetches 32
     /// bytes of code per cycle from such a place, and a loop across the border takes one cycle more for each round.
     #[inline(always)]
     #[allow(clippy::pointers_in_nomem_asm_block)] // Nothing gets read. The compiler has the bounds ready before because of them.

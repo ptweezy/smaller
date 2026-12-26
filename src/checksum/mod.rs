@@ -114,20 +114,23 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
             return data.chunks(15).fold(adler, plain::adler_short);
         }
     }
-    if data.len() < 16 {
-        return plain::adler_short(adler, data);
-    }
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     {
         use crate::cpu::{Dotprod, Features, Neon};
-        let f = Features::so_far();
-        if !f.known() {
-            return first(adler, data, adler32);
+        if data.len() < 16 {
+            return adler_arm::adler_short(Neon::get(), adler, data);
         }
+        let f = Features::so_far();
         if let Some(cpu) = Dotprod::of(f) {
             return adler_arm::adler_dotprod(cpu, adler, data);
         }
+        if !f.known() {
+            return first(adler, data, adler32);
+        }
         return adler_arm::adler_neon(Neon::get(), adler, data);
+    }
+    if data.len() < 16 {
+        return plain::adler_short(adler, data);
     }
     plain::adler(adler, data)
 }
