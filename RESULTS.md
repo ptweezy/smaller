@@ -279,7 +279,7 @@ Files of 1 MB, compressed by zlib -6:
 | Cortex-A72 | A72 | Raspberry Pi 4 | NEON |
 <!-- end -->
 
-Planned: servers with AMD EPYC, Intel Xeon and ARM Neoverse. Not measured here: CPUs without AVX2 or NEON, large files, other kinds of data, and libraries that are rarely the fastest, such as zlib-rs, miniz_oxide and QPL.
+Not measured here: CPUs without AVX2 or NEON, large files, other kinds of data, and libraries that are rarely the fastest, such as zlib-rs, miniz_oxide and QPL.
 
 ## How to renew this page
 
