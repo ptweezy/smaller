@@ -14,6 +14,8 @@ mod decompress;
 #[cfg(not(miri))]
 mod disk;
 #[cfg(not(miri))]
+mod ends;
+#[cfg(not(miri))]
 mod exhaustive;
 #[cfg(not(miri))]
 mod files;
@@ -23,7 +25,10 @@ mod interface;
 mod itself;
 #[cfg(not(miri))]
 mod limits;
+mod pieces;
 mod plain;
+#[cfg(all(feature = "std", not(miri)))]
+mod readers;
 #[cfg(not(miri))]
 mod seeds;
 #[cfg(not(miri))]

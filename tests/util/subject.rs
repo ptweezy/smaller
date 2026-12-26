@@ -11,6 +11,10 @@ type Decompress =
     unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize, *mut u8, usize, *mut usize, *mut usize) -> c_int;
 type Compress = unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize, *mut u8, usize) -> usize;
 type Checksum = unsafe extern "C" fn(u32, *const u8, usize) -> u32;
+type StreamReset = unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize);
+type StreamDecompress =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize, *mut usize) -> c_int;
+type StreamChunk = unsafe extern "C" fn(*mut c_void, *mut *const u8, *mut usize, *mut *const u8, *mut usize) -> c_int;
 type StreamCompress =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, c_int, *mut usize, *mut usize) -> c_int;
 type CompressChunk =
@@ -28,6 +32,8 @@ struct Foreign {
     compress_streams: Option<ForeignCompressor>,
     crc32: Checksum,
     adler32: Checksum,
+    /// The C version doesn't have this.
+    streams: Option<ForeignStreams>,
     /// The features of the CPU, and how to pretend that there are fewer
     detect: Option<extern "C" fn() -> u32>,
     limit: Option<Limit>,
@@ -35,10 +41,17 @@ struct Foreign {
 struct ForeignCompressor {
     new: extern "C" fn(c_int, c_int) -> *mut c_void,
     free: Free,
-    reset: unsafe extern "C" fn(*mut c_void, c_int, *const u8, usize),
+    reset: StreamReset,
     compress: StreamCompress,
     chunk: CompressChunk,
     bound: unsafe extern "C" fn(*const c_void, usize) -> usize,
+}
+struct ForeignStreams {
+    new: extern "C" fn(c_int) -> *mut c_void,
+    free: Free,
+    reset: StreamReset,
+    decompress: StreamDecompress,
+    chunk: StreamChunk,
 }
 #[derive(Clone, Copy)]
 enum Limit {
@@ -79,6 +92,13 @@ fn load(path: &str) -> Foreign {
             }),
             crc32: l.get("zmash_crc32").unwrap(),
             adler32: l.get("zmash_adler32").unwrap(),
+            streams: l.get("zmash_stream_decompressor_new").map(|new| ForeignStreams {
+                new,
+                free: l.get("zmash_stream_decompressor_free").unwrap(),
+                reset: l.get("zmash_stream_decompressor_reset").unwrap(),
+                decompress: l.get("zmash_stream_decompress").unwrap(),
+                chunk: l.get("zmash_stream_decompress_chunk").unwrap(),
+            }),
             detect,
             limit: function.map(Limit::Function).or(variable.map(Limit::Variable)),
         }
@@ -106,8 +126,15 @@ pub fn features() -> u32 {
         Some(f) => f.detect.map_or(1, |detect| detect()),
     }
 }
+/// `CPU_FEATURES=30` takes all others away from every test, as on a CPU without them. src/cpu.rs has the numbers.
+pub fn allowed_features() -> u32 {
+    static ALLOWED: OnceLock<u32> = OnceLock::new();
+    let read = || std::env::var("CPU_FEATURES").map_or(!0, |v| v.parse().expect("CPU_FEATURES isn't a number"));
+    *ALLOWED.get_or_init(read)
+}
 /// Makes the library believe that the CPU has only those of its features that are in `mask`.
 pub fn limit_features(mask: u32) {
+    let mask = mask & allowed_features();
     match foreign() {
         None => zmash::internals::limit_cpu_features(mask),
         Some(f) => match f.limit {
@@ -126,8 +153,8 @@ pub fn variants() -> Vec<u32> {
     static FIRST: OnceLock<u32> = OnceLock::new();
     let first = *FIRST.get_or_init(features);
     limit_features(!0);
-    assert_eq!(features(), first, "the features that are detected at the first use");
-    let all = first & !1;
+    assert!(allowed_features() != !0 || features() == first, "the features that are detected at the first use");
+    let all = first & allowed_features() & !1;
     let mut order: Vec<u32> = (1..32).rev().collect();
     if cfg!(target_arch = "x86_64") {
         // AVX-512. The features with higher numbers are for CPUs that don't have it.
@@ -177,25 +204,25 @@ impl Decompressor {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<Decompressed, DecompressError> {
-        let d = match self {
-            Decompressor::Crate(d) => return d.decompress(format, input, output),
-            Decompressor::Foreign(d) => *d,
-        };
-        let (mut read, mut written) = (usize::MAX, usize::MAX);
         let (n, m) = (input.len(), output.len());
-        // Null pointers are fine for nothing.
-        let input = if n == 0 { std::ptr::null() } else { input.as_ptr() };
-        let output = if m == 0 { std::ptr::null_mut() } else { output.as_mut_ptr() };
-        let f = foreign().unwrap();
-        // SAFETY: the pointers and sizes belong together.
-        match unsafe { (f.decompress)(d, format as c_int, input, n, output, m, &mut read, &mut written) } {
-            0 => Ok(Decompressed { read, written }),
-            1 => Err(DecompressError::BadData),
-            2 => Err(DecompressError::Truncated),
-            3 => Err(DecompressError::NoSpace),
-            4 => Err(DecompressError::NoMemory),
-            e => panic!("zmash_decompress returned {e}"),
+        let done = match self {
+            Decompressor::Crate(d) => d.decompress(format, input, output),
+            Decompressor::Foreign(d) => {
+                let (mut read, mut written) = (usize::MAX, usize::MAX);
+                // Null pointers are fine for nothing.
+                let input = if n == 0 { std::ptr::null() } else { input.as_ptr() };
+                let output = if m == 0 { std::ptr::null_mut() } else { output.as_mut_ptr() };
+                let f = foreign().unwrap();
+                // SAFETY: the pointers and sizes belong together.
+                let status =
+                    unsafe { (f.decompress)(*d, format as c_int, input, n, output, m, &mut read, &mut written) };
+                result(status).map(|()| Decompressed { read, written })
+            }
+        };
+        if let Ok(done) = done {
+            assert!(done.read <= n && done.written <= m, "{done:?} with {n} bytes and room for {m}");
         }
+        done
     }
 }
 impl Drop for Decompressor {
@@ -203,6 +230,110 @@ impl Drop for Decompressor {
         if let Decompressor::Foreign(d) = self {
             // SAFETY: it came from zmash_decompressor_new().
             unsafe { (foreign().unwrap().decompressor_free)(*d) }
+        }
+    }
+}
+
+/// What a function of the C interface has returned
+fn result(status: c_int) -> Result<(), DecompressError> {
+    match status {
+        0 => Ok(()),
+        1 => Err(DecompressError::BadData),
+        2 => Err(DecompressError::Truncated),
+        3 => Err(DecompressError::NoSpace),
+        4 => Err(DecompressError::NoMemory),
+        e => panic!("the status {e} doesn't exist"),
+    }
+}
+
+/// Decompression in pieces
+pub enum StreamDecompressor {
+    Crate(zmash::StreamDecompressor),
+    Foreign(*mut c_void),
+}
+impl StreamDecompressor {
+    /// `None` if the library can't do that
+    pub fn new(format: Format) -> Option<StreamDecompressor> {
+        match foreign() {
+            None => Some(StreamDecompressor::Crate(zmash::StreamDecompressor::new(format))),
+            Some(f) => Some(StreamDecompressor::Foreign((f.streams.as_ref()?.new)(format as c_int))),
+        }
+    }
+    fn functions() -> &'static ForeignStreams {
+        foreign().unwrap().streams.as_ref().unwrap()
+    }
+    pub fn reset(&mut self, format: Format, dictionary: Option<&[u8]>) {
+        match (self, dictionary) {
+            (StreamDecompressor::Crate(d), None) => d.reset(format),
+            (StreamDecompressor::Crate(d), Some(dictionary)) => d.reset_with_dictionary(format, dictionary),
+            (StreamDecompressor::Foreign(d), _) => {
+                let (p, n) = dictionary.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len()));
+                // SAFETY: the pointer and the size belong together.
+                unsafe { (Self::functions().reset)(*d, format as c_int, p, n) }
+            }
+        }
+    }
+    pub fn decompress(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, DecompressError> {
+        let (n, m) = (input.len(), output.len());
+        let p = match self {
+            StreamDecompressor::Crate(d) => d.decompress(input, output)?,
+            StreamDecompressor::Foreign(d) => {
+                let (mut read, mut written) = (usize::MAX, usize::MAX);
+                let input = if n == 0 { std::ptr::null() } else { input.as_ptr() };
+                let output = if m == 0 { std::ptr::null_mut() } else { output.as_mut_ptr() };
+                let f = Self::functions().decompress;
+                // SAFETY: the pointers and sizes belong together.
+                let status = unsafe { f(*d, input, n, output, m, &mut read, &mut written) };
+                let status = match result(status) {
+                    Ok(()) => Status::Done,
+                    Err(DecompressError::Truncated) => Status::NeedsInput,
+                    Err(DecompressError::NoSpace) => Status::NeedsOutput,
+                    Err(e) => {
+                        assert_eq!((read, written), (0, 0), "what a call with an error says that it has done");
+                        return Err(e);
+                    }
+                };
+                Progress { read, written, status }
+            }
+        };
+        assert!(p.read <= n && p.written <= m, "{p:?} with {n} bytes and room for {m}");
+        Ok(p)
+    }
+    pub fn next_chunk(&mut self, input: &mut &[u8]) -> Result<Option<&[u8]>, DecompressError> {
+        let d = match self {
+            StreamDecompressor::Crate(d) => return d.next_chunk(input),
+            StreamDecompressor::Foreign(d) => *d,
+        };
+        let (mut p, mut n) = (input.as_ptr(), input.len());
+        let (mut chunk, mut size) = (std::ptr::null(), 0);
+        // SAFETY: the pointers and sizes belong together.
+        let status = result(unsafe { (Self::functions().chunk)(d, &mut p, &mut n, &mut chunk, &mut size) });
+        assert_eq!(p, input[input.len() - n..].as_ptr(), "the input and its size don't fit");
+        *input = &input[input.len() - n..];
+        match status {
+            // SAFETY: it is valid until the next call.
+            Err(DecompressError::NoSpace) => Ok(Some(unsafe { std::slice::from_raw_parts(chunk, size) })),
+            Err(DecompressError::BadData) => Err(DecompressError::BadData),
+            _ => Ok(None),
+        }
+    }
+    pub fn result(&self) -> Result<(), DecompressError> {
+        match self {
+            StreamDecompressor::Crate(d) => d.result(),
+            // In C, there is no function for that, because this says the same.
+            StreamDecompressor::Foreign(d) => {
+                let (from, to, none) = (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
+                // SAFETY: null pointers are allowed for nothing.
+                result(unsafe { (Self::functions().decompress)(*d, from, 0, to, 0, none, none) })
+            }
+        }
+    }
+}
+impl Drop for StreamDecompressor {
+    fn drop(&mut self) {
+        if let StreamDecompressor::Foreign(d) = self {
+            // SAFETY: it came from zmash_stream_decompressor_new().
+            unsafe { (Self::functions().free)(*d) }
         }
     }
 }
@@ -342,10 +473,21 @@ fn number(flush: Flush) -> c_int {
     }
 }
 
+/// All levels. In Miri, the best one takes more than a minute for anything, so it only has a few unit tests there.
 pub fn levels() -> std::ops::RangeInclusive<u32> {
     match foreign() {
-        None => zmash::MIN_LEVEL..=zmash::MAX_LEVEL,
+        None => zmash::MIN_LEVEL..=zmash::MAX_LEVEL - cfg!(miri) as u32,
         Some(_) => 0..=(0..100).take_while(|&l| Compressor::new(l).is_some()).last().unwrap(),
+    }
+}
+/// Large inputs are smaller by this factor, because the best level is slow, above all with debug assertions.
+pub fn less(level: u32) -> usize {
+    if level <= 8 {
+        1
+    } else if cfg!(debug_assertions) {
+        16
+    } else {
+        4
     }
 }
 pub fn compress_bound(format: Format, len: usize) -> usize {

@@ -6,7 +6,7 @@
 //! that one has used up to 32, and this one needs 23 for its two lookups.
 use super::lanes::{LANES, PerLane, State};
 use super::step_bits::STEP_MAX;
-use super::store::{BATCH, PARTS, STRIDE, Store};
+use super::store::{BATCH, GROUP, PARTS, STRIDE, Store};
 use super::tables::*;
 use crate::common::no_unrolling;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
@@ -127,7 +127,7 @@ lanes_fn! {
         let (pos, step) = largest(lanes);
         let input_for = steps.last.checked_sub(pos).map_or(0, |left| left / STEP_MAX + 1);
         let n = n.min(input_for) & !7;
-        if n == 0 || step as usize > STRIDE - BATCH {
+        if n == 0 || step as usize > STRIDE - GROUP - BATCH {
             return (0, 0);
         }
         run(t, steps.input, lanes, store, n);

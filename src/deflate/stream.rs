@@ -212,8 +212,14 @@ impl StreamCompressor {
     pub fn next_chunk(&mut self, input: &mut &[u8], flush: Flush) -> Result<Option<&[u8]>, CompressError> {
         let p = self.compress(input, &mut [], flush)?;
         *input = &input[p.read..];
+        Ok((p.status == Status::NeedsOutput).then(|| self.take_chunk()))
+    }
+
+    /// The output that waits, which counts as handed out from then on. This is for the C interface.
+    #[doc(hidden)]
+    pub fn take_chunk(&mut self) -> &[u8] {
         let at = replace(&mut self.place.at, self.place.to);
-        Ok((p.status == Status::NeedsOutput).then(|| self.written(at)))
+        self.written(at)
     }
 
     /// The stream has ended, and all of it has come out.

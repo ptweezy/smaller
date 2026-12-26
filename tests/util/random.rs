@@ -200,14 +200,19 @@ pub fn valid(r: &mut Rng, max_out: usize) -> Stream {
 
 /// A valid stream that is a single dynamic block with about so many bytes of output
 pub fn large_block(r: &mut Rng, size: usize) -> Stream {
-    let mut s = Stream::new();
-    let c = Codes::random(r);
-    s.begin(true, 2);
-    s.header(r, &c);
-    fill(r, &mut s, &c, size, size);
-    s.end(&c);
-    s.finish();
-    s
+    loop {
+        let mut s = Stream::new();
+        let c = Codes::random(r);
+        s.begin(true, 2);
+        s.header(r, &c);
+        fill(r, &mut s, &c, size, size);
+        // Some codes have nothing but the end, or no literal to start with.
+        if s.out.len() > size / 2 {
+            s.end(&c);
+            s.finish();
+            return s;
+        }
+    }
 }
 
 /// A valid stream with large blocks that have very short codes for a few symbols. In some of their parts there is nothing
@@ -665,6 +670,28 @@ pub fn long_symbols(r: &mut Rng) -> Stream {
     }
     s.end(&c);
     s.finish();
+    s
+}
+
+/// A gzip header with these flags, whose texts have up to `max` bytes
+pub fn gzip_header(r: &mut Rng, flags: u8, max: usize) -> Vec<u8> {
+    let mut s = vec![0; 10];
+    r.fill(&mut s[4..10]); // time, flags and system: anything goes
+    s[..4].copy_from_slice(&[0x1f, 0x8b, 8, flags]);
+    if flags & 4 != 0 {
+        let n = r.pick(&[0, 1, 5, 255, 256, 300, 700, 65535]).min(max);
+        s.extend([n as u8, (n >> 8) as u8]);
+        s.extend((0..n).map(|_| r.byte()));
+    }
+    for text in [8, 16] {
+        if flags & text != 0 {
+            s.extend((0..r.skewed(max)).map(|_| 1 + r.below(255) as u8));
+            s.push(0);
+        }
+    }
+    if flags & 2 != 0 {
+        s.extend((super::reference::crc32(&s) as u16).to_le_bytes());
+    }
     s
 }
 

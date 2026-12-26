@@ -14,16 +14,13 @@
 //! If there is no offset, but the code of another literal in the bits behind the entry, the step has taken that one, too. `x`,
 //! or the table `offset_x`, says so.
 //!
-//! Steps that the tables can't resolve are finished by `store.rs`. Their records look like this:
-//! - a literal or the end of the block, with a long code: like an entry of the table, but with up to 15 bits used. There is no
-//!   other literal.
-//! - a match: with `x`, a normal entry, `rest` is 0, and `x` has the offset and no extra bits. Without, `entry` has
-//!   `SPECIAL | LONG`, the literal in bits 16–23, the bytes of output (including the literal) - 3 in bits 24–31, and in bits
-//!   0–5 the bits that the whole step uses, while 9–12 are 0. `rest` has the number of literals (0 or 1) in bit 8, the
-//!   offset - 1 in bits 16–31, and 0 in bits 0–7.
-//! - no valid code: [`UNKNOWN`]` | 1`
+//! If the tables can't resolve a step, `store.rs` finishes it, with a record for each symbol. The entry says how many bits that uses, up to
+//! 48. With `x`, that has the offset and no extra bits, and `rest` is 0. Without, bits 9–12 of the entry are 0, and:
+//! - a literal is a match of no bytes: the entry has `LONG` instead of `NO_OFFSET`.
+//! - a match has `SPECIAL | LONG`, the length - 3, and in bits 16–31 of `rest` the offset - 1.
+//! - the end of the block is the same as in the table, and no valid code [`UNKNOWN`]` | 1`.
 use super::single::Output;
-use super::store::PARTS;
+use super::store::{PARTS, step_bits};
 use super::tables::*;
 use crate::common::*;
 
@@ -62,47 +59,58 @@ pub(super) use groups::Window;
 )))]
 pub(super) type Window = [u8; 0];
 
-/// The parts of records of steps that follow each other: all slices have the same length.
-#[derive(Clone, Copy)]
-pub(super) struct Records<'a>(pub(super) [&'a [u32]; PARTS]);
+/// The parts of records of steps that follow each other: all slices have the same length, a multiple of [`GROUP`](super::store::GROUP)
+pub(super) struct Records<'a>(pub(super) [&'a mut [u32]; PARTS]);
 
-impl<'a> Records<'a> {
+impl Records<'_> {
     #[inline(always)]
-    fn len(self) -> usize {
+    fn len(&self) -> usize {
         self.0[0].len()
     }
     /// All but the first n records
     #[inline(always)]
-    fn skip(self, n: usize) -> Records<'a> {
-        Records(self.0.map(|part| part.get(n..).unwrap_or_default()))
+    fn skip(&mut self, n: usize) -> Records<'_> {
+        Records(self.0.each_mut().map(|part| part.get_mut(n..).unwrap_or_default()))
     }
 }
 
-/// Why the replay has stopped
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum End {
-    /// All records are done.
-    Done,
-    /// The next one is the end of the block.
-    Block,
-    /// The next one is invalid, or it is one of the last few that there is room for.
-    Other,
+/// Gives these records their usual form if their entry is [`OPEN`]: with the whole length, and the bits of the step. The tables say these
+/// for the others.
+#[inline(always)]
+fn complete<const G: usize>(t: &Large, group: [&mut [u32; G]; PARTS]) {
+    for i in 0..G {
+        no_unrolling();
+        let e = group[0][i];
+        if e & OPEN != 0 {
+            let rest = group[1][i];
+            // The missing extra bits of the length come first behind the entry.
+            let (missing, known) = (e >> 16 & 7, e >> 19 & 7);
+            let behind = if HAS_X { rest >> LITLEN_BITS } else { rest };
+            let more = behind % (1 << missing) << known;
+            let bits = step_bits(t, [e, rest, group[PARTS - 1][i]]);
+            group[0][i] = (e & 0xff << 24) + (more << 24) | SPECIAL | bits;
+            if !HAS_X {
+                group[1][i] = rest >> missing;
+            }
+        }
+    }
 }
 
-/// Writes the output of the records. Returns how many of them are done, and why it has stopped. Something behind the end of the
-/// output can change, too. For the versions with SIMD instructions, the buffer has at least the size of [`Window`].
+/// Writes the output of the records. Returns how many of them are done: all, or those up to one that is the end of the block or invalid,
+/// or that there may be no room for. Something behind the end of the output can change, too. For the versions with SIMD instructions, the
+/// buffer has at least the size of [`Window`].
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(super) fn replay(cpu: crate::cpu::Avx2, t: &Large, records: Records, out: &mut Output) -> (usize, End) {
+pub(super) fn replay(cpu: crate::cpu::Avx2, t: &Large, records: Records, out: &mut Output) -> usize {
     avx2::replay(cpu, t, records, out)
 }
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-pub(super) fn replay(cpu: crate::cpu::Neon, t: &Large, records: Records, out: &mut Output) -> (usize, End) {
+pub(super) fn replay(cpu: crate::cpu::Neon, t: &Large, records: Records, out: &mut Output) -> usize {
     neon::replay(cpu, t, records, out)
 }
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 )))]
-pub(super) fn replay(_: super::lanes_plain::AnyCpu, t: &Large, records: Records, out: &mut Output) -> (usize, End) {
+pub(super) fn replay(_: super::lanes_plain::AnyCpu, t: &Large, records: Records, out: &mut Output) -> usize {
     plain::replay(t, records, out)
 }

@@ -1,5 +1,4 @@
-//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: decompression in pieces and the
-//! levels with the smallest output are still missing, and the interface may change.
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress, and the interface may change.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};
@@ -12,8 +11,9 @@
 //! assert_eq!(&out, data);
 //! ```
 //!
-//! [`Compressor`] wants all of the input at once, and a buffer for all of the output. [`StreamCompressor`] takes both in pieces,
-//! and `CompressWriter` does that for everything that is written to it.
+//! These two want all of the input at once, and a buffer for all of the output. [`StreamCompressor`] and
+//! [`StreamDecompressor`] take both in pieces, and `CompressWriter` and `DecompressReader` do that for everything that is written
+//! or read.
 //!
 //! # Levels
 //!
@@ -34,6 +34,7 @@
 //! tools, and reads the CPU's clock.
 #![cfg_attr(not(test), no_std)] // The generators in `tests/util` need it.
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+#![deny(asm_sub_register)] // Some CPUs with 64-bit registers have systems with 32-bit pointers. Assembly has to say which size it means.
 #![warn(missing_docs)]
 
 extern crate alloc;
@@ -59,10 +60,13 @@ pub use checksum::{adler32, crc32};
 #[cfg(feature = "std")]
 pub use deflate::CompressWriter;
 pub use deflate::{CompressError, Compressor, Flush, MAX_LEVEL, MIN_LEVEL, StreamCompressor, compress_bound};
-pub use inflate::{DecompressError, Decompressed, Decompressor};
+#[cfg(feature = "std")]
+pub use inflate::DecompressReader;
+pub use inflate::{DecompressError, Decompressed, Decompressor, StreamDecompressor};
 
 /// What is around the compressed data
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Format {
     /// Nothing: bare DEFLATE data
     Raw,

@@ -1,12 +1,12 @@
 //! The records that the lanes leave: where they are, completing those that the tables can't resolve, and finding out how
 //! much of the input they stand for.
+use super::input::peek;
 use super::lanes::{LANES, State};
 use super::replay::Records;
-use super::scan::{count_same, open_ones};
+use super::scan::count_same;
 use super::tables::*;
 use crate::common::*;
 use core::array::from_fn;
-use core::hint::black_box;
 use core::ops::Range;
 
 /// The most steps in a batch
@@ -16,8 +16,8 @@ pub(super) const BATCH: usize = 64;
 pub(super) const STRIDE: usize = 2040;
 /// The entries, the rests, and x
 pub(super) const PARTS: usize = 2 + HAS_X as usize;
-/// The fast versions of the replay take so many records at once.
-pub(super) const GROUP: usize = 32;
+/// The replay takes so many records at once.
+pub(super) const GROUP: usize = if HAS_X { 8 } else { 16 };
 
 zeroable! {
     /// All records of a round: for every lane, [`STRIDE`] numbers for each of the parts
@@ -30,34 +30,34 @@ zeroable! {
 /// The entry, the rest and x of a step. (See `replay/mod.rs`.)
 type Record = [u32; 3];
 
-/// The record of a step without an offset that the tables can't resolve. `rest` is such that there isn't another literal.
-fn plain_record(entry: u32, rest: u32, bits: u32) -> Record {
-    [entry | bits, rest, if HAS_X { offset_x(DUMMY_OFFSET as u32, bits, 0) } else { 0 }]
-}
-
-/// The record of a match with up to one literal in front of it, `text`. `len` is the length - 3.
-fn match_record(literals: u32, text: u32, len: u32, offset: u32, bits: u32) -> Record {
-    if HAS_X {
-        let kind = if literals == 0 { SPECIAL | len << 24 } else { literals << 6 | (len + MIN_MATCH as u32) << 24 };
-        return [kind | text << 16, 0, offset_x(offset, bits, 0)];
-    }
-    [SPECIAL | LONG | text << 16 | (literals + len) << 24 | bits, literals << 8 | (offset - 1) << 16, 0]
-}
-
-/// The record of the step that starts at the lowest bit of `b`, whatever it is
+/// Takes one symbol after the other in lane k, up to one that the tables can't resolve: there can be a literal in front of it that they
+/// have. Writes their records (see `replay/mod.rs`), but none from number `end` on. Returns whether the last one was the end of a block.
 #[cold]
 #[inline(never)]
-fn finish(t: &Tables, b: u64) -> Record {
-    let s = t.step(b);
-    if s.len == 0 {
-        // No short code starts like a long one, so with this rest, there isn't another literal in the record.
-        plain_record(s.entry, b as u32, s.bits)
-    } else if s.offset == 0 {
-        plain_record(UNKNOWN, 0, 1)
-    } else {
-        // There is no second literal in front of a match.
-        let text = s.entry >> 16 & 0xff;
-        match_record(s.num_literals as u32, text, (s.len - MIN_MATCH) as u32, s.offset as u32, s.bits)
+fn finish(store: &mut Store, t: &Tables, data: &[u8], lanes: &mut State, k: usize, end: u32) -> bool {
+    loop {
+        let s = t.symbol(peek(data, lanes.pos[k] as u64));
+        let (mut e, mut offset, mut bits) = (s.entry, DUMMY_OFFSET, s.bits);
+        if s.len != 0 {
+            (e, offset) = (SPECIAL | ((s.len - MIN_MATCH) as u32) << 24, s.offset);
+            if offset == 0 {
+                (e, offset, bits) = (UNKNOWN, DUMMY_OFFSET, 1);
+            }
+        }
+        let is_literal = e & SPECIAL != SPECIAL;
+        let record = if HAS_X {
+            [e, 0, offset_x(offset as u32, bits, 0)]
+        } else {
+            // With an empty row, the number of bits in the entry counts.
+            let row = if e & END_OF_BLOCK == END_OF_BLOCK { e & NO_OFFSET } else { LONG };
+            [e & !ROW | row | bits, (offset as u32 - 1) << 16, 0]
+        };
+        store.set(k, lanes.step[k] as usize, record);
+        lanes.pos[k] += bits;
+        lanes.step[k] += 1;
+        if !is_literal || bits >= LITLEN_BITS as u32 || lanes.step[k] == end {
+            return e & UNKNOWN == END_OF_BLOCK;
+        }
     }
 }
 
@@ -66,29 +66,11 @@ fn finished_bits(record: Record) -> u32 {
     if HAS_X { record[2] & 0xff } else { record[0] & 63 }
 }
 
-/// The usual form of a record whose entry is [`OPEN`]
-fn usual(t: &Tables, [e, rest, x]: Record) -> Record {
-    if e & NO_OFFSET != 0 {
-        return [t.long_literal(e, rest), rest, x];
-    }
-    // The missing extra bits of the length come first behind the entry.
-    let (missing, known) = (e >> 16 & 7, e >> 19 & 7);
-    let behind = if HAS_X { rest >> LITLEN_BITS } else { rest };
-    let more = behind % (1 << missing) << known;
-    let len = (e & 0xff << 24) + (more << 24) | SPECIAL;
-    [len | step_bits(t, [e, rest, x]), if HAS_X { rest } else { rest >> missing }, x]
-}
-
 /// The input bits that a step used, or 0 if the tables can't resolve it
 #[inline(always)]
 #[allow(clippy::unnecessary_cast)] // The table doesn't have the same type everywhere.
-fn step_bits(t: &Tables, [e, rest, x]: Record) -> u32 {
+pub(super) fn step_bits(t: &Large, [e, rest, x]: Record) -> u32 {
     if HAS_X { x & 0xff } else { t.step_bits[(e & ROW) as usize | rest as u8 as usize] as u32 }
-}
-
-/// The input from bit `pos` on
-pub(super) fn peek(data: &[u8], pos: u32) -> u64 {
-    load64(data, (pos >> 3) as usize) >> (pos & 7)
 }
 
 lanes_fn! {
@@ -102,33 +84,8 @@ lanes_fn! {
         let part = |i: usize| &parts[i][last - n as usize..last];
         let num = count_same(part(0), part(1), e, rest);
 
-        let b = peek(data, lanes.pos[k]);
-        let record = finish(t, b);
-        store.set(k, last - num as usize, record);
-        lanes.step[k] -= num - 1;
-        lanes.pos[k] += finished_bits(record);
-        record[0] & UNKNOWN == END_OF_BLOCK
-    }
-}
-
-lanes_fn! {
-    /// Completes all of these records.
-    pub(super) fn complete(store: &mut Store, t: &Tables, lane: u32, steps: Range<u32>) {
-        let (mut first, end) = (steps.start as usize, steps.end as usize);
-        while first < end {
-            // At the end of the store, a group can begin among the records of the one before it, which are complete by now.
-            let group = first.min(STRIDE - GROUP);
-            let mut open = open_ones(store.lanes[lane as usize][group..].first_chunk().unwrap());
-            while open != 0 {
-                let i = group + open.trailing_zeros() as usize;
-                if i >= end {
-                    break; // What is behind the last one isn't a record of this block, and maybe none at all.
-                }
-                open &= open - 1;
-                store.set(lane as usize, i, usual(t, store.get(lane as usize, i)));
-            }
-            first += GROUP;
-        }
+        lanes.step[k] -= num;
+        finish(store, t, data, lanes, k, last as u32)
     }
 }
 
@@ -148,22 +105,6 @@ pub(super) fn walk(store: &Store, t: &Tables, lane: u32, steps: Range<u32>, mut 
     (i, pos)
 }
 
-lanes_fn! {
-    /// Copies the last [`GROUP`] records in front of number `from.1` of lane `from.0` to the place in front of `to`.
-    pub(super) fn move_up(store: &mut Store, from: (u32, u32), to: (u32, u32)) {
-        let all = store.lanes.as_flattened_mut();
-        let [mut from, mut to] = [from, to].map(|(lane, step)| lane as usize * PARTS * STRIDE + step as usize - GROUP);
-        // (The compiler would write all rounds down if it knew how many there are.)
-        for _ in 0..black_box(PARTS) {
-            // `min` doesn't change anything. It is shorter than checks.
-            let end = all.len() - GROUP;
-            let group: [u32; GROUP] = *all[from.min(end)..].first_chunk().unwrap();
-            *all[to.min(end)..].first_chunk_mut().unwrap() = group;
-            (from, to) = (from + STRIDE, to + STRIDE);
-        }
-    }
-}
-
 /// Record number `step` of a lane
 #[inline(always)]
 fn get(lane: &[u32; PARTS * STRIDE], step: usize) -> Record {
@@ -173,18 +114,26 @@ fn get(lane: &[u32; PARTS * STRIDE], step: usize) -> Record {
 
 impl Store {
     #[inline(always)]
-    fn get(&self, lane: usize, step: usize) -> Record {
+    pub(super) fn get(&self, lane: usize, step: usize) -> Record {
         get(&self.lanes[lane], step)
     }
-    fn set(&mut self, lane: usize, step: usize, record: Record) {
+    /// Whether this record is the end of a block
+    pub(super) fn is_end(&self, lane: usize, step: usize) -> bool {
+        self.lanes[lane][step] & UNKNOWN == END_OF_BLOCK
+    }
+    pub(super) fn set(&mut self, lane: usize, step: usize, record: Record) {
         for (part, v) in self.lanes[lane].as_chunks_mut::<STRIDE>().0.iter_mut().zip(record) {
             part[step] = v;
         }
     }
 
-    pub(super) fn records(&self, lane: u32, steps: Range<u32>) -> Records<'_> {
-        let end = STRIDE.min(steps.end as usize);
-        let start = end.min(steps.start as usize);
-        Records(from_fn(|i| &self.lanes[lane as usize].as_chunks::<STRIDE>().0[i][start..end]))
+    /// The records `steps` of a lane. Behind them, there can be some without any output, so that these are whole groups. That changes
+    /// some of those behind `steps`.
+    pub(super) fn records(&mut self, lane: usize, steps: Range<u32>) -> Records<'_> {
+        let (start, end) = (steps.start as usize, steps.end as usize);
+        let mut parts = self.lanes[lane].as_chunks_mut::<STRIDE>().0.iter_mut();
+        let parts = from_fn(|_| &mut parts.next().unwrap()[start..][..(end - start).next_multiple_of(GROUP)]);
+        parts[0][end - start..].fill(0);
+        Records(parts)
     }
 }

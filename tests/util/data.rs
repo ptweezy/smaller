@@ -3,8 +3,8 @@ use super::rng::Rng;
 use super::stream::{LENGTHS, OFFSETS};
 use std::collections::HashSet;
 
-pub const NUM_KINDS: usize = 20;
-/// The kinds behind these contain the text of some files in this folder, so they change when those do.
+pub const NUM_KINDS: usize = 22;
+/// These are always the same. The text of some files in this folder is in others, so they change when those do.
 pub const NUM_FIXED: usize = 18;
 
 /// `n` bytes of a random kind
@@ -173,6 +173,28 @@ fn add(r: &mut Rng, kind: usize, n: usize, v: &mut Vec<u8>) {
             let text = r.pick(&TEXTS).as_bytes();
             let at = r.below(text.len());
             v.extend(text.iter().cycle().skip(at).take(n));
+        }
+        // records that are copies of one of the last ones, with something changed now and then
+        19 => {
+            let (size, back, changes) = (8 + r.skewed(2000), 1 + r.skewed(40), r.below(4));
+            v.extend((0..size).map(|_| 32 + r.below(64) as u8));
+            while v.len() < end {
+                let from = v.len() - (size * (1 + r.below(back))).min(v.len() - start);
+                v.extend_from_within(from..from + size);
+                let last = v.len() - size;
+                (0..changes).for_each(|_| v[last + r.below(size)] = r.byte());
+            }
+        }
+        // text with 16 bits for each letter, as many programs for Windows save it, and now and then a letter that isn't in ASCII
+        20 => {
+            let (first, others) = (r.below(2), r.pick(&[1000, 100, 10]));
+            let letters = make(r, 3, n / 2 + 1);
+            v.extend(letters.iter().flat_map(|&letter| {
+                let mut two = [0; 2];
+                (two[first], two[1 - first]) =
+                    if r.one_in(others) { (r.byte(), r.below(8) as u8) } else { (letter, 0) };
+                two
+            }));
         }
         // a mix of all others
         _ => {

@@ -7,6 +7,7 @@ pub mod flushes;
 pub mod harness;
 pub mod memory;
 pub mod native;
+pub mod pieces;
 pub mod random;
 pub mod reference;
 pub mod rng;

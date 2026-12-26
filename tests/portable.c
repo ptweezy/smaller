@@ -26,6 +26,7 @@ static byte data[MAX_SIZE + GUARD], packed[2 * MAX_SIZE + GUARD], out[MAX_SIZE +
 static uint32_t failures, round_number, random_state;
 static uint32_t made, made_sum;	/* how many bytes the compressor has made, and their CRC-32 */
 static zmash_decompressor *decompressor;
+static zmash_stream_decompressor *stream_decompressor;
 
 #ifdef FREESTANDING
 void test_print(const char *text);
@@ -284,15 +285,22 @@ static zmash_status read_blocks(reader *r)
 			const byte *p = r->in + at;
 			if (left < 4)
 				return ZMASH_TRUNCATED;
-			const size_t len = p[0] | (size_t)p[1] << 8;
+			size_t len = p[0] | (size_t)p[1] << 8;
 			if ((p[0] ^ p[2]) != 255 || (p[1] ^ p[3]) != 255)
 				return ZMASH_BAD_DATA;
-			if (left - 4 < len)
-				return ZMASH_TRUNCATED;
-			if (r->room - r->n < len)
-				return ZMASH_NO_SPACE;
+			/* What is there counts, as much of it as there is room for. */
+			if (left - 4 < len) {
+				status = ZMASH_TRUNCATED;
+				len = left - 4;
+			}
+			if (r->room - r->n < len) {
+				status = ZMASH_NO_SPACE;
+				len = r->room - r->n;
+			}
 			memcpy(right + r->n, p + 4, len);
 			r->n += len;
+			if (status)
+				return status;
 			r->pos = 8 * (at + 4 + len);
 		}
 		if (header & 1)
@@ -336,7 +344,7 @@ static size_t gzip_header(const byte *in, size_t n, zmash_status *status)
 	return at;
 }
 
-/* Leaves the output in right[]. */
+/* Leaves the output in right[], also that in front of a mistake. */
 static zmash_status read_stream(zmash_format format, const byte *in, size_t n, size_t room, size_t *used, size_t *written)
 {
 	const size_t trailer = format == ZMASH_RAW ? 0 : format == ZMASH_ZLIB ? 4 : 8;
@@ -358,6 +366,7 @@ static zmash_status read_stream(zmash_format format, const byte *in, size_t n, s
 			return status;
 	}
 	status = read_blocks(&r);
+	*written = r.n;
 	if (status)
 		return status;
 	const byte *t = in + (r.pos + 7) / 8;
@@ -373,8 +382,63 @@ static zmash_status read_stream(zmash_format format, const byte *in, size_t n, s
 				return ZMASH_BAD_DATA;
 	}
 	*used = (size_t)(t - in) + trailer;
-	*written = r.n;
 	return ZMASH_OK;
+}
+
+/* The same in pieces of random sizes, with or without a copy of the output, until there is no more room */
+static void check_pieces(zmash_format format, size_t n, size_t room, zmash_status status, size_t used, size_t written)
+{
+	/* How many calls this takes depends on the CPU. The random numbers behind it must not. */
+	const uint32_t before = random_state;
+	const uint32_t most_in = (uint32_t)n / 300 + 1 + skewed((uint32_t)n + 1);
+	const uint32_t most_out = (uint32_t)room / 300 + 1 + skewed((uint32_t)room + 1);
+	const uint32_t copy = rnd(2);
+	size_t in_at = 0, out_at = 0, got;
+	zmash_status now;
+
+	memset(out, 0xa5, room + GUARD);
+	zmash_stream_decompressor_reset(stream_decompressor, format, NULL, 0);
+	do {
+		size_t in_size = rnd(most_in + 1), out_size = rnd(most_out + 1), read = 0;
+		got = 0;
+		if (in_size > n - in_at)
+			in_size = n - in_at;
+		if (out_size > room - out_at)
+			out_size = room - out_at;
+		if (copy) {
+			now = zmash_stream_decompress(stream_decompressor, packed + in_at, in_size, out + out_at, out_size, &read, &got);
+			CHECK(read <= in_size && got <= out_size);
+		} else {
+			const void *in = packed + in_at, *chunk = NULL;
+			size_t left = in_size;
+			now = zmash_stream_decompress_chunk(stream_decompressor, &in, &left, &chunk, &got);
+			CHECK(left <= in_size && (const byte *)in == packed + in_at + (in_size - left));
+			read = in_size - left;
+			if (now != ZMASH_NEEDS_OUTPUT)
+				got = 0;
+			if (got > room - out_at) {
+				memcpy(out + out_at, chunk, room - out_at);
+				out_at = room;
+				break;
+			}
+			if (got)
+				memcpy(out + out_at, chunk, got);
+		}
+		CHECK(now != ZMASH_NEEDS_INPUT || read == in_size);
+		in_at += read;
+		out_at += got;
+		/* A mistake behind the last output is only reported by the call after that. */
+	} while ((now == ZMASH_NEEDS_INPUT && in_at < n) || (now == ZMASH_NEEDS_OUTPUT && (out_at < room || got)));
+	random_state = before;
+	/* If there isn't enough room, there can also be another mistake behind that. */
+	CHECK(now == status || (status == ZMASH_NO_SPACE && now != ZMASH_DONE));
+	if (now == status && status != ZMASH_NO_SPACE)
+		CHECK(out_at == written);
+	if (!now && !status)
+		CHECK(in_at == used);
+	CHECK(!memcmp(out, right, out_at < written ? out_at : written));
+	for (int i = 0; i < GUARD; i++)
+		CHECK(out[room + (size_t)i] == 0xa5);
 }
 
 /* Whether the library and the simple decoder agree about these n bytes of packed[] */
@@ -395,6 +459,8 @@ static zmash_status check_stream(zmash_format format, size_t n, size_t room)
 	}
 	for (int i = 0; i < GUARD; i++)
 		CHECK(out[room + (size_t)i] == 0xa5);
+	if (!rnd(4))
+		check_pieces(format, n, room, status, used, written);
 	return status;
 }
 
@@ -817,8 +883,9 @@ int test_main(uint32_t rounds, uint32_t seed)
 	test_print("\n");
 	random_state = seed * 0x9e3779b9 | 1;
 	decompressor = zmash_decompressor_new();
-	CHECK(decompressor);
-	if (!decompressor)
+	stream_decompressor = zmash_stream_decompressor_new(ZMASH_GZIP);
+	CHECK(decompressor && stream_decompressor);
+	if (!decompressor || !stream_decompressor)
 		return 1;
 	for (int level = ZMASH_MIN_LEVEL; level <= highest; level++)
 		test_window(level);
@@ -841,6 +908,7 @@ int test_main(uint32_t rounds, uint32_t seed)
 		}
 	}
 	zmash_decompressor_free(decompressor);
+	zmash_stream_decompressor_free(stream_decompressor);
 	if (failures) {
 		print_number("", failures);
 		test_print(" checks failed.\n");

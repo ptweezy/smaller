@@ -2,7 +2,7 @@
 //! CPUs, also big-endian ones. See tests/miri.sh.
 use crate::util::check::FORMATS;
 use crate::util::flushes::{Cuts, check_flushes, compress};
-use crate::util::harness::{all_cases, small};
+use crate::util::harness::{all_cases, alone, small};
 use crate::util::memory::{Buffer, Place};
 use crate::util::random::{self, MISTAKES, literals, start};
 use crate::util::rng::Rng;
@@ -131,8 +131,8 @@ fn pieces() {
         let (plain, dictionary) = (data::any(&mut t.rng, 1000), data::any(&mut t.rng, 300));
         let cuts = Cuts { input: 400, output: 300, flush: 3 };
         let packed = compress(&mut c, &mut t.rng, cuts, &plain);
-        t.check(format, &packed.bytes, plain.len());
-        check_flushes(t, format, &plain, &packed, "pieces");
+        let v = t.check(format, &packed.bytes, plain.len());
+        check_flushes(t, format, &plain, &packed, &v, "pieces");
 
         c.reset(Format::Raw, Some(&dictionary));
         let plain = [&dictionary[100..], &plain[..200]].concat();
@@ -148,6 +148,7 @@ fn pieces() {
 /// AVX2 and for NEON have the same output from level 4 on, and there are others for the rest.
 #[test]
 fn fingerprints() {
+    let _alone = alone();
     let mut numbers = Vec::new();
     for level in subject::levels().step_by(if small() { 3 } else { 1 }) {
         let mut c = subject::Compressor::new(level).unwrap();

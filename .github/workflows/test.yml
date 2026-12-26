@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd # zizmor: ignore[misfeature] This is what batch files are made for.
 
-  # CPUs that GitHub has no machines of, and kernels, where SIMD registers are forbidden
+  # Older CPUs, those that GitHub has no machines of, and kernels, where SIMD registers are forbidden
   other-cpus:
     name: Other CPUs
     runs-on: ubuntu-24.04
@@ -75,12 +75,14 @@ jobs:
             rustup -q target add "$t"
             cargo build --lib --no-default-features --target "$t"
           done
-      # Two of them get tests, too: the first one on a real CPU, the second one in an emulator.
+      # Every test once more with a CPU that has only what all x86-64 CPUs have, and with one that has AVX2, but nothing newer.
+      - run: for n in 0 30; do CPU_FEATURES=$n SHARE=$((GITHUB_RUN_NUMBER % 3))/3 cargo test --release; done
+      # Two of these platforms get tests, too: the first one on a real CPU, the second one in an emulator.
       - run: SHARE=$((GITHUB_RUN_NUMBER % 3))/3 tests/i686.sh
       - run: tests/big-endian.sh
 
-  # Finds undefined behaviour. It is slow, so only small tests run in it, and here only as many as there is time for: others each time,
-  # and only with the code for AVX2. The exhaustive tests have the rest.
+  # Finds undefined behaviour. It is slow, so only small tests run in it, and here only half of them, and more if there is time. The
+  # next push has the others. It is the code for AVX2, and most tests have fewer checks. The exhaustive tests have the rest.
   miri:
     name: Miri
     runs-on: ubuntu-24.04
@@ -93,8 +95,11 @@ jobs:
       - run: ci/exhaustive/miri.py x86_64-unknown-linux-gnu
         env:
           CPU: znver3
-          MINUTES: 6 # Those that still run then get up to 5 more.
+          CHECKS: some
           SEED: ${{ github.run_number }}
+          MINUTES: 7
+          LEAST: 0.5
+          LONGEST: 240
 
   # What isn't the library itself, and what a short run of the fuzzers finds
   scripts:

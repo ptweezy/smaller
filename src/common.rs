@@ -24,6 +24,13 @@ pub(crate) fn put<const N: usize>(s: &mut [u8], at: usize, bytes: [u8; N]) {
     *s[at..].first_chunk_mut().unwrap() = bytes;
 }
 
+/// Fills this with a byte. That's a function of its own, because where the compiler knows how many bytes there are, up to 512, it
+/// writes down all the stores.
+#[inline(never)]
+pub(crate) fn set_bytes(to: &mut [u8], byte: u8) {
+    to.fill(byte);
+}
+
 /// Tells the compiler which way a branch usually goes.
 #[inline(always)]
 pub(crate) fn likely(b: bool) -> bool {
@@ -50,6 +57,12 @@ pub(crate) fn unlikely(b: bool) -> bool {
 #[inline(always)]
 pub(crate) fn no_unrolling() {
     core::hint::black_box(());
+}
+
+/// All bits if this is true. That's for places where an `if` would become a branch that CPUs can't predict.
+#[inline(always)]
+pub(crate) fn mask(b: bool) -> u32 {
+    (b as u32).wrapping_neg()
 }
 
 pub(crate) const BLOCK_STORED: u32 = 0;

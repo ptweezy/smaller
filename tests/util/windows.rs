@@ -62,7 +62,7 @@ impl Guarded {
         // SAFETY: all of it becomes accessible.
         unsafe { Guarded::with_file(size, None, 0, 0..0) }
     }
-    /// The start of this file fills the memory from `at` on, again and again.
+    /// The first `unit` bytes of this file fill the memory from `at` on, again and again.
     ///
     /// # Safety
     /// The caller has to know that the same bytes are there more than once.
@@ -71,7 +71,7 @@ impl Guarded {
         assert!([unit, at.start, at.end].iter().all(|n| n.is_multiple_of(PAGE)) && at.end <= size);
         // In the order of their addresses, because a part is always cut off from a larger one.
         let mut pieces = vec![(0..at.start, false)];
-        pieces.extend(at.clone().step_by(unit.max(1)).map(|i| (i..i + unit, true)));
+        pieces.extend(at.clone().step_by(unit.max(1)).map(|i| (i..at.end.min(i + unit), true)));
         pieces.push((at.end..size, false));
         // SAFETY: the types are those from the documentation. The system chooses where the memory lies, and everything else stays
         // inside of that.

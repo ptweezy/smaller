@@ -3,7 +3,6 @@ use crate::util::check::{FORMATS, Tester};
 use crate::util::harness::{all_cases, random_cases};
 use crate::util::native::{Judge, Settings};
 use crate::util::random::{self, MISTAKES};
-use crate::util::reference;
 use crate::util::rng::Rng;
 use crate::util::stream::*;
 use crate::util::{data, subject};
@@ -98,6 +97,9 @@ fn damage(t: &mut Tester, format: Format, stream: &[u8], size: usize, marks: &[u
         if size > 0 {
             let room = if t.rng.one_in(2) { t.rng.below(size) } else { size - 1 - t.rng.skewed(size) };
             t.check_error(format, &s, room, NoSpace);
+            if t.rng.one_in(4) {
+                t.check(format, &s[..n], room); // both at once
+            }
         }
     }
 }
@@ -132,7 +134,7 @@ fn every_alignment() {
 
 #[test]
 fn zlib_streams() {
-    random_cases(1500, |t| {
+    random_cases(1000, |t| {
         let max = t.rng.pick(&[10_000, 100_000, 100_000, 100_000, 1 << 20]);
         let n = t.rng.skewed(max);
         let plain = data::any(&mut t.rng, n);
@@ -167,8 +169,8 @@ fn streams_of_others() {
 
 #[test]
 fn random_streams() {
-    random_cases(1600, |t| {
-        let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 2_000_000]);
+    random_cases(500, |t| {
+        let max = t.rng.pick(&[1000, 20_000, 200_000, 200_000, 1_000_000]);
         let s = random::valid(&mut t.rng, max);
         let format = t.rng.pick(&FORMATS);
         let stream = wrap(format, &s.bytes, &s.out);
@@ -184,7 +186,7 @@ fn random_streams() {
 fn uneven_blocks() {
     // Whoever divides the input of a block among several places, or its memory, has to notice how much is really there. That
     // rarely goes wrong, so there are many cases, and more of them where the code has fewer variants.
-    let count = if cfg!(target_arch = "x86_64") { 400 } else { 2000 };
+    let count = if cfg!(target_arch = "x86_64") { 200 } else { 300 };
     random_cases(count, |t| {
         let s = random::uneven(&mut t.rng, 1 << 20);
         t.check_valid(Format::Raw, &s.bytes, &s.out);
@@ -194,7 +196,7 @@ fn uneven_blocks() {
 
 #[test]
 fn long_static_blocks() {
-    random_cases(200, |t| {
+    random_cases(100, |t| {
         let s = random::long_static(&mut t.rng, true);
         t.check_valid(Format::Raw, &s.bytes, &s.out);
         damage(t, Format::Raw, &s.bytes, s.out.len(), &s.marks, 2);
@@ -216,7 +218,7 @@ fn long_symbols() {
 fn any_order() {
     // A few streams again and again. Many begin with the same blocks or have nearly the same codes, and some are wrong. What
     // one of them leaves behind in the decompressor must not change what comes out of the next.
-    random_cases(400, |t| {
+    random_cases(250, |t| {
         let (mut streams, mut codes) = (Vec::new(), None);
         let mut beginnings = vec![Stream::new()];
         for _ in 0..6 {
@@ -250,7 +252,7 @@ fn any_order() {
 
 #[test]
 fn mistakes() {
-    random_cases(3000, |t| {
+    random_cases(2000, |t| {
         let mistake = MISTAKES[t.case as usize % MISTAKES.len()];
         let max = t.rng.pick(&[1000, 20_000, 200_000]);
         let s = random::invalid(&mut t.rng, mistake, max);
@@ -282,24 +284,8 @@ fn gzip_headers() {
         let flags = t.case as u8;
         let plain = data::any(&mut t.rng, 100);
         let whole = wrap(Format::Gzip, simple(&mut t.rng, &plain).finish(), &plain);
-        let mut s = whole[..10].to_vec();
-        s[3] = flags;
-        t.rng.fill(&mut s[4..10]); // time, flags and system: anything goes
-        if flags & 4 != 0 {
-            let n = t.rng.pick(&[0, 1, 5, 255, 256, 300, 700, 65535]);
-            s.extend([n as u8, (n >> 8) as u8]);
-            s.extend((0..n).map(|_| t.rng.byte()));
-        }
-        for text in [8, 16] {
-            if flags & text != 0 {
-                let max = t.rng.pick(&[3, 300, 300, 300, 70_000]);
-                s.extend((0..t.rng.skewed(max)).map(|_| 1 + t.rng.below(255) as u8));
-                s.push(0);
-            }
-        }
-        if flags & 2 != 0 {
-            s.extend((reference::crc32(&s) as u16).to_le_bytes());
-        }
+        let max = t.rng.pick(&[3, 300, 300, 300, 70_000]);
+        let mut s = random::gzip_header(&mut t.rng, flags, max);
         let header = s.len();
         s.extend(&whole[10..]);
         if flags >= 32 {

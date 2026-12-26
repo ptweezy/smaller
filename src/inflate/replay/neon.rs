@@ -158,7 +158,8 @@ fn write<const SIZE: usize>(w: &mut Window, text: [uint16x8_t; 2], p: Places) ->
 #[target_feature(enable = "neon")]
 #[inline]
 fn ends(w: &mut Window, g: Group, p: Places, begin: u64, mut long: u64) -> Option<()> {
-    let end = vaddq_u16(vector(p.from), vsubq_u16(g.size, g.literals));
+    let len = vsubq_u16(g.size, g.literals);
+    let end = vaddq_u16(vector(p.from), len);
     if long & bytes(vorrq_u16(vcgtq_u16(end, set(begin as u32)), vceqzq_u16(g.reach))) != 0 {
         return None;
     }
@@ -179,35 +180,28 @@ fn special(w: &mut Window, g: &Group, p: &Places) -> Option<usize> {
     // The first matches of the output can come from their own group, so what counts is where each one is.
     let reach = vbicq_u16(g.reach, vcgtq_u16(g.reach, vector(p.to)));
     let other = bytes(vandq_u16(vceqzq_u16(reach), vtstq_u16(len, len)));
-    let mut text = [[0; 4]; 2];
-    store128_32(&mut text[0], vreinterpretq_u32_u16(g.text[0]));
-    store128_32(&mut text[1], vreinterpretq_u32_u16(g.text[1]));
-    let short = bytes(vcgtq_u16(len, set(16))) == 0;
-    let (len, reach) = (whole(halves(len)), whole(halves(reach)));
-    let piece = |k| Piece {
-        text: text.as_flattened()[k % G],
-        start: pick(p.start, k),
-        to: pick(p.to, k),
-        len: pick(len, k),
-        offset: pick(reach, k),
-    };
-    let shuffle = |mut bytes: [u8; 16], by: &[u8; 16]| {
-        let v = vqtbl1q_u8(load128(&bytes), load128(by));
-        store128(&mut bytes, v);
-        bytes
-    };
-    one_by_one(w, other.trailing_zeros() as usize / 8, short, piece, shuffle, copy_rest)
+    let mut l = List::<G>::NEW;
+    for (to, v) in l.text.as_chunks_mut::<4>().0.iter_mut().zip(g.text) {
+        store128_32(to, vreinterpretq_u32_u16(v));
+    }
+    // (`p.from` isn't right for those: see `at_the_start`.)
+    let from = vsubq_u16(vector(p.to), g.offset);
+    let all = [vector(p.start), vector(p.to), from, len, reach];
+    for (to, v) in [&mut l.start, &mut l.to, &mut l.from, &mut l.len, &mut l.offset].into_iter().zip(all) {
+        store128_16(to, v);
+    }
+    one_by_one(w, &l, |k| k, other.trailing_zeros() as usize / 8, vmaxvq_u16(len) <= 16)
 }
 
 /// See [`drive`]. The records of a group get copies of 16 bytes if no match among them is longer than `short[0]`, or of 32 if none is
 /// longer than `short[1]`, or else of 64.
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn work(short: [u32; 2], w: &mut Window, limit: usize, records: &Records, at: &mut usize) -> usize {
+fn work(t: &Large, short: [u32; 2], w: &mut Window, limit: usize, records: Records, at: &mut usize) -> usize {
     // Multiplying by this adds up numbers that are in one register. (There is no carry: all sums are below 2^16.)
     const EACH: u64 = 0x0001_0001_0001_0001;
     let short = short.map(|n| set(n));
-    let [e, c, x] = records.0.each_ref().map(|part| part.as_chunks::<G>().0);
+    let [e, c, x] = records.0.map(|part| part.as_chunks_mut::<G>().0);
     let count = e.len().min(c.len()).min(x.len());
     let mut begin = *at as u64;
     // A group that does nothing in front of the first one. (If its records copied what they have just written, it would take long.)
@@ -218,7 +212,13 @@ fn work(short: [u32; 2], w: &mut Window, limit: usize, records: &Records, at: &m
     for i in 0..=count {
         // The next group is looked at before this one's output is written. So it will be known in time how much that one has to
         // copy, and the CPU loses little time if it has guessed wrong.
-        let next = if i < count { prepare(&e[i], &c[i], &x[i], short[0]) } else { group };
+        let mut next = group;
+        if i < count {
+            if any_open(&e[i]) {
+                complete(t, [&mut e[i], &mut c[i], &mut x[i]]);
+            }
+            next = prepare(&e[i], &c[i], &x[i], short[0]);
+        }
         let mut g = group;
         let sums = halves(g.size).map(|size| size.wrapping_mul(EACH));
         let middle = begin + (sums[0] >> 48);
@@ -260,9 +260,8 @@ fn work(short: [u32; 2], w: &mut Window, limit: usize, records: &Records, at: &m
     n.saturating_sub(G)
 }
 
-simd_fn! { Neon = "neon"; pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> (usize, End) {
+simd_fn! { Neon = "neon"; pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> usize {
     // If there are many longer matches, the CPU can't guess which groups have some. Then all of them get the longer copies.
     let short = [if t.longer[0] > OFTEN[0] { 0 } else { 16 }, if t.longer[1] > OFTEN[1] { 0 } else { 32 }];
-    let few = &mut [[0; G]; PARTS];
-    drive(records, out, few, |w, limit, records, at| work(short, w, limit, records, at))
+    drive::<G>(records, out, |w, limit, records, at| work(t, short, w, limit, records, at))
 } }

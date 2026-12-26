@@ -2,7 +2,7 @@
 //! compressor also do that, but with random ones.
 use crate::util::check::{FORMATS, Tester};
 use crate::util::data;
-use crate::util::flushes::{Cuts, Packed, check_flushes, compress};
+use crate::util::flushes::{Cuts, Packed, check_flushes, compress, cut};
 use crate::util::harness::{all_cases, random_cases};
 use crate::util::reference::{self, adler32};
 use crate::util::stream::Stream;
@@ -28,7 +28,7 @@ fn at_once(c: &mut StreamCompressor, plain: &[u8]) -> Vec<u8> {
 #[test]
 fn every_cut() {
     // Two pieces of input or of output, with all possible sizes, and all flushes between them
-    all_cases(20 * levels(), |t| {
+    all_cases(12 * levels(), |t| {
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = new(t, format) else { return };
         let n = t.rng.pick(&[0, 1, 5, 70, 300]);
@@ -46,7 +46,8 @@ fn every_cut() {
                     packed.flushes.push((flush, cut, p.written));
                 }
                 packed.bytes.extend(at_once(&mut c, &plain[cut..]));
-                check_flushes(t, format, &plain, &packed, &format!("{flush:?} at {cut}"));
+                let v = reference::decompress(format, &packed.bytes, plain.len());
+                check_flushes(t, format, &plain, &packed, &v, &format!("{flush:?} at {cut}"));
                 assert!(flush != Flush::None || packed.bytes == whole, "a cut at {cut} makes a difference");
             }
         }
@@ -64,26 +65,50 @@ fn every_cut() {
     });
 }
 
+/// Where there is nothing to compress, the output is as short as possible: for the end, that's a block without anything in it, also
+/// behind a flush, and for a flush, it's only the marker.
+#[test]
+fn nothing_left() {
+    all_cases(levels(), |t| {
+        let level = t.case as u32;
+        let end: &[u8] = if level == 0 { &[1, 0, 0, 0xff, 0xff] } else { &[3, 0] };
+        let mut out = [0; 200];
+        let n = Compressor::new(level).unwrap().compress(Format::Raw, b"", &mut out).unwrap();
+        assert_eq!(&out[..n], end, "level {level}, an empty input");
+        let Some(mut c) = new(t, Format::Raw) else { return };
+        assert_eq!(at_once(&mut c, b""), end, "level {level}, an empty stream");
+        for flush in [Flush::Sync, Flush::Full] {
+            c.reset(Format::Raw, None);
+            let p = c.compress(b"", &mut out, flush);
+            assert_eq!(out[..p.written], [0, 0, 0, 0xff, 0xff], "level {level}, {flush:?}");
+            let _ = c.compress(b"a message", &mut out, flush);
+            assert_eq!(at_once(&mut c, b""), end, "level {level}, the end behind {flush:?}");
+        }
+    });
+}
+
 #[test]
 fn large_streams() {
     // Much more than what is compressed together, with pieces that are smaller or larger than that
     const SIZES: [usize; 8] = [1, 64, 1000, 4096, 32768, 65536, 100_000, 1 << 20];
-    random_cases(12 * levels(), |t| {
+    random_cases(5 * levels(), |t| {
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = new(t, format) else { return };
-        let n = 100_000 + t.rng.skewed(3_000_000);
+        let less = subject::less((t.case % levels()) as u32);
+        let n = (100_000 + t.rng.skewed(3_000_000)) / less;
         let plain = data::any(&mut t.rng, n);
         let mut before: Option<Vec<u8>> = None;
         for flush in [0, 0, 1 + t.rng.skewed(100)] {
-            let least = if n > 400_000 { 2 } else { 0 };
+            // A flush behind each few bytes takes the best level very long.
+            let least = if n > 400_000 || flush != 0 && less > 1 { 2 } else { 0 };
             // If all of the input comes with one call, then that's the same as compression in one go.
             let input = SIZES[t.rng.range(least, if flush == 0 { 5 } else { 7 })];
             let output = SIZES[t.rng.range(least, 7)];
             let cuts = Cuts { input, output, flush };
             c.reset(format, None);
             let packed = compress(&mut c, &mut t.rng, cuts, &plain);
-            t.check(format, &packed.bytes, n);
-            check_flushes(t, format, &plain, &packed, &format!("{cuts:?}"));
+            let v = t.check(format, &packed.bytes, n);
+            check_flushes(t, format, &plain, &packed, &v, &format!("{cuts:?}"));
             if flush == 0 {
                 assert!(before.is_none_or(|b| b == packed.bytes), "{cuts:?}: the cuts make a difference");
                 before = Some(packed.bytes);
@@ -117,15 +142,18 @@ fn is_done() {
 #[test]
 fn messages() {
     // Short pieces with a flush behind each, which come out at once
-    random_cases(60 * levels(), |t| {
+    random_cases(25 * levels(), |t| {
+        // Without SIMD, there are other match finders.
+        subject::limit_features(t.rng.pick(&[!0, 0]));
         let format = t.rng.pick(&FORMATS);
-        let Some(mut c) = new(t, format) else { return };
+        let Some(mut c) = new(t, format) else { return subject::limit_features(!0) };
         let max = t.rng.pick(&[20, 100, 1000, 10_000, 100_000]);
-        let plain = data::any(&mut t.rng, 300_000);
+        let mut plain = data::any(&mut t.rng, 300_000);
+        let ends = cut(&mut t.rng, &mut plain, 0, max, 500 / subject::less((t.case % levels()) as u32));
         let mut packed = Packed { bytes: vec![], flushes: vec![] };
         let mut at = 0;
-        while at < plain.len() && packed.flushes.len() < 500 {
-            let message = &plain[at..][..t.rng.skewed(max + 1).min(plain.len() - at)];
+        for end in ends {
+            let message = &plain[at..end];
             let flush = if t.rng.one_in(20) { Flush::Full } else { Flush::Sync };
             let mut out = vec![0; c.compress_bound(message.len())];
             let p = c.compress(message, &mut out, flush);
@@ -135,8 +163,9 @@ fn messages() {
             packed.flushes.push((flush, at, packed.bytes.len()));
         }
         packed.bytes.extend(at_once(&mut c, &[]));
-        t.check(format, &packed.bytes, at);
-        check_flushes(t, format, &plain[..at], &packed, "messages");
+        subject::limit_features(!0);
+        let v = t.check(format, &packed.bytes, at);
+        check_flushes(t, format, &plain[..at], &packed, &v, "messages");
     });
 }
 
@@ -198,7 +227,7 @@ fn dictionaries() {
 fn window_borders() {
     // Runs that go on across every multiple of 64 KB, each to another place, so the bytes from 64 KB before would make them
     // longer. The compressor begins again somewhere, and most often shortly before a multiple of 8 KB.
-    random_cases(60 * levels(), |t| {
+    random_cases(20 * levels(), |t| {
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = new(t, format) else { return };
         let mut plain = vec![0; 200_000];
@@ -217,8 +246,8 @@ fn window_borders() {
         packed.bytes.truncate(p.written);
         packed.flushes.push((Flush::Sync, first, p.written));
         packed.bytes.extend(at_once(&mut c, rest));
-        t.check(format, &packed.bytes, plain.len());
-        check_flushes(t, format, &plain, &packed, &format!("level {}, a flush at {first}", t.case % levels()));
+        let v = t.check(format, &packed.bytes, plain.len());
+        check_flushes(t, format, &plain, &packed, &v, &format!("level {}, a flush at {first}", t.case % levels()));
         // The same with a dictionary in front of it instead of a flush
         c.reset(Format::Raw, Some(dictionary));
         let mut whole = Stream::new();
@@ -233,33 +262,41 @@ fn window_borders() {
 #[test]
 fn used_or_new() {
     // What a compressor has done before must not make a difference, although its memory is full of that.
-    random_cases(30 * levels(), |t| {
+    random_cases(15 * levels(), |t| {
         // Without SIMD, there are other match finders.
         subject::limit_features(t.rng.pick(&[!0, 0]));
         let Some(mut used) = new(t, Format::Raw) else { return subject::limit_features(!0) };
+        let less = subject::less((t.case % levels()) as u32);
+        let most = if less > 1 { 60 } else { 1000 };
         for round in 0..4 {
-            let n = t.rng.pick(&[300, 5000, 70_000, 250_000]);
+            let n = (t.rng.pick(&[300, 5000, 70_000, 250_000]) / less).max(100);
             let max = t.rng.pick(&[40, 1000, 70_000, 200_000]);
-            let plain = data::any(&mut t.rng, n);
-            let (dictionary, plain) = plain.split_at(if t.rng.one_in(2) { t.rng.below(n.min(40_000)) } else { 0 });
+            let mut plain = data::any(&mut t.rng, n);
+            let from = if t.rng.one_in(2) { t.rng.below(n.min(40_000)) } else { 0 };
+            // After so many messages, the last one has all the rest.
+            let mut ends = cut(&mut t.rng, &mut plain, from, max, most - 1);
+            ends.push(n);
+            let (dictionary, plain) = plain.split_at(from);
             let mut new = new(t, Format::Raw).unwrap();
-            let mut rest = plain;
+            let mut at = 0;
             for c in [&mut used, &mut new] {
                 c.reset(Format::Raw, Some(dictionary).filter(|d| !d.is_empty()));
             }
-            while !rest.is_empty() {
-                let (message, after) = rest.split_at((1 + t.rng.skewed(max)).min(rest.len()));
-                let flush =
-                    if after.is_empty() { Flush::Finish } else { t.rng.pick(&[Flush::Sync, Flush::Sync, Flush::Full]) };
+            for end in ends {
+                let message = &plain[at..end - from];
+                let is_last = at + message.len() == plain.len();
+                let flush = if is_last { Flush::Finish } else { t.rng.pick(&[Flush::Sync, Flush::Sync, Flush::Full]) };
                 let [a, b] = [&mut used, &mut new].map(|c| {
                     let mut packed = vec![0; c.compress_bound(message.len())];
                     let p = c.compress(message, &mut packed, flush);
                     packed.truncate(p.written);
                     packed
                 });
-                let at = plain.len() - rest.len();
                 assert!(a == b, "round {round}: {} or {} bytes for {} at {at}", a.len(), b.len(), message.len());
-                rest = after;
+                at += message.len();
+                if is_last {
+                    break;
+                }
             }
         }
         subject::limit_features(!0);

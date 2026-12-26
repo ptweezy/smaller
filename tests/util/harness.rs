@@ -7,7 +7,8 @@
 //! - `CASE=n`: only this case, in the test's own process. A failure prints the command for that.
 //! - `PATIENCE=n`: after so many seconds, a check hangs (the default is 100).
 //! - `FAIL_FAST=1`: stop everything after the first failure.
-//! - `JOBS=n`: so many processes at a time. 0 = none, everything happens in the test's own process.
+//! - `JOBS=n`: so many processes at a time. 0 = none, everything happens in the test's own process. The default is one for each
+//!   core, or fewer if there is little memory.
 //! - `SMALL=1`: as little work as in Miri, to see how much that is.
 use super::check::Tester;
 use super::rng::Rng;
@@ -32,7 +33,14 @@ pub fn small() -> bool {
 }
 fn jobs() -> usize {
     static JOBS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let default = || if small() { 0 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    let default = || {
+        if small() {
+            return 0;
+        }
+        // One needs up to 250 MB. If there isn't enough memory for one on each core, there are fewer.
+        let fit = super::memory::available().map_or(usize::MAX, |bytes| (bytes / 250_000_000) as usize);
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(fit).max(1)
+    };
     *JOBS.get_or_init(|| number("JOBS").unwrap_or_else(default))
 }
 
@@ -43,11 +51,12 @@ pub fn times(count: u64) -> u64 {
 
 /// Runs `f` for `times(count)` cases with random numbers of their own.
 pub fn random_cases<F: Fn(&mut Tester)>(count: u64, f: F) {
-    run(name_of::<F>(), times(count), f)
+    all_cases::<F>(times(count), f)
 }
 /// Runs `f` for `count` cases that are always needed.
 pub fn all_cases<F: Fn(&mut Tester)>(count: u64, f: F) {
-    run(name_of::<F>(), count, f)
+    // With `dyn`, the compiler makes `run` once and not for each test.
+    run(name_of::<F>(), count, &f as &dyn Fn(&mut Tester))
 }
 
 /// The path of the test function that a closure is in
@@ -150,7 +159,8 @@ pub fn program() -> std::path::PathBuf {
     }
 }
 
-/// Only one test at a time can change the CPU features. (After a failure, the others go on.)
+/// Only one test at a time: some change the CPU features, and one counts the memory in use, while what others had could wait for the
+/// next compressor. So every test needs this that uses the library in the test's own process. (After a failure, the others go on.)
 pub fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())

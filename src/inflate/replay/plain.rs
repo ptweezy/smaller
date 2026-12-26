@@ -5,7 +5,7 @@ use super::*;
 const COPY: usize = 32;
 
 /// See [`replay`](super::replay)
-pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> (usize, End) {
+pub(super) fn replay(t: &Large, mut records: Records, out: &mut Output) -> usize {
     let n = records.len();
     let base = out.at.saturating_sub(WINDOW_SIZE);
     let w = &mut out.data[base..out.max];
@@ -13,18 +13,15 @@ pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> (usize, E
     let size = w.len().min(1 << 30);
     let mut pos = out.at - base;
     let mut i = 0;
-    let end = loop {
+    loop {
         i += easy(t, records.skip(i), &mut w[..size], &mut pos);
-        if i == n {
-            break End::Done;
+        if i == n || !one(t, records.skip(i), w, &mut pos) {
+            break;
         }
-        match one(t, records, i, w, &mut pos) {
-            End::Done => i += 1,
-            end => break end,
-        }
-    };
+        i += 1;
+    }
     out.at = base + pos;
-    (i, end)
+    i
 }
 
 /// Does records until there is one that needs something else. Returns how many.
@@ -35,11 +32,12 @@ pub(super) fn replay(t: &Large, records: Records, out: &mut Output) -> (usize, E
 fn easy(t: &Large, records: Records, w: &mut [u8], at: &mut usize) -> usize {
     let mut pos = *at as u32;
     let n = records.len();
-    let records = Records(records.0.map(|part| &part[..n])); // Now the compiler knows that all have this length.
+    let records = records.0.map(|part| &part[..n]); // Now the compiler knows that all have this length.
     let mut i = 0;
     while i < n {
-        let (e, x) = (records.0[0][i], x_of(t, records, i));
-        let offset = offset(x, records.0[1][i]);
+        let record = [records[0][i], records[1][i], records[PARTS - 1][i]];
+        let [e, rest, x] = [record[0], record[1], x_of(t, record)];
+        let offset = offset(x, rest);
         let is_match = (e >> 8 & 1).wrapping_sub(1); // all bits, or none
         let (mut num, mut len) = (e >> 6 & 3, e >> 24 & is_match);
         if num == 3 {
@@ -85,29 +83,32 @@ fn copy(w: &mut [u8], to: usize, from: usize) -> Option<()> {
     Some(())
 }
 
-/// Writes the output of record i, whatever it is, to `out[*at..]`.
+/// Writes the output of the first of these records, whatever it is, to `out[*at..]`. Returns whether that has worked.
 #[inline(never)]
-fn one(t: &Large, records: Records, i: usize, out: &mut [u8], at: &mut usize) -> End {
-    let (e, rest, x) = (records.0[0][i], records.0[1][i], x_of(t, records, i));
+fn one(t: &Large, records: Records, out: &mut [u8], at: &mut usize) -> bool {
+    let mut group = records.0.map(|part| part.first_chunk_mut::<1>().unwrap());
+    complete(t, group.each_mut().map(|part| &mut **part));
+    let record = [group[0][0], group[1][0], group[PARTS - 1][0]];
+    let [e, rest, x] = [record[0], record[1], x_of(t, record)];
     if e & END_OF_BLOCK == END_OF_BLOCK {
-        return if e & LONG != 0 { End::Other } else { End::Block };
+        return false;
     }
     let (mut num, mut len, mut offset) = ((e >> 6 & 3) as usize, (e >> 24) as usize, offset(x, rest) as usize);
     let mut text = (e >> 16).to_le_bytes();
     if e & NO_OFFSET != 0 {
         text[num] = (x >> 16) as u8;
         (num, len) = (num + (x >> 24 & 1) as usize, 0);
-    } else if e & LONG != 0 {
-        num = (rest >> 8 & 1) as usize;
-        (len, offset) = (len + MIN_MATCH - num, (rest >> 16) as usize + 1);
     } else if num == 3 {
         (num, len) = (0, len + MIN_MATCH);
+        if e & LONG != 0 {
+            offset = (rest >> 16) as usize + 1;
+        }
     }
     let to = *at + num;
     if len != 0 && offset > to {
-        return End::Other;
+        return false;
     }
-    let Some(room) = out.get_mut(..to + len) else { return End::Other };
+    let Some(room) = out.get_mut(..to + len) else { return false };
     room[*at..to].copy_from_slice(&text[..num]);
     let mut done = 0;
     while done < len {
@@ -117,7 +118,7 @@ fn one(t: &Large, records: Records, i: usize, out: &mut [u8], at: &mut usize) ->
         done += n;
     }
     *at = to + len;
-    End::Done
+    true
 }
 
 /// The offset that x and the input `rest` stand for
@@ -128,12 +129,12 @@ fn offset(x: u32, rest: u32) -> u32 {
     (rest << (left & 31) >> 1 >> (right & 31)) + (x >> 16)
 }
 
-/// What [`offset_x`] says about the offset of record i, or about another literal
+/// What [`offset_x`] says about the offset of a record, or about another literal
 #[inline(always)]
-pub(super) fn x_of(t: &Large, records: Records, i: usize) -> u32 {
+pub(super) fn x_of(t: &Large, [e, rest, x]: [u32; 3]) -> u32 {
     if HAS_X {
-        return records.0[PARTS - 1][i];
+        return x;
     }
-    let both = t.offset_x[records.0[1][i] as u8 as usize];
-    (if records.0[0][i] & NO_OFFSET != 0 { both >> 32 } else { both }) as u32
+    let both = t.offset_x[rest as u8 as usize];
+    (if e & NO_OFFSET != 0 { both >> 32 } else { both }) as u32
 }

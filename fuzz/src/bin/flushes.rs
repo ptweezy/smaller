@@ -23,6 +23,6 @@ fn fuzz(t: &mut Tester, input: &[u8]) {
     let mut cuts = Cuts::random(r, plain.len());
     cuts.flush = [0, 1, 2, 10][*kind as usize / 64];
     let packed = compress(&mut c, r, cuts, &plain);
-    t.check(format, &packed.bytes, plain.len());
-    check_flushes(t, format, &plain, &packed, &format!("level {level}, {format:?}, {cuts:?}"));
+    let v = t.check(format, &packed.bytes, plain.len());
+    check_flushes(t, format, &plain, &packed, &v, &format!("level {level}, {format:?}, {cuts:?}"));
 }

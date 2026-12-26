@@ -27,11 +27,10 @@ use rng::Rng;
 use std::format;
 use std::vec;
 
-impl Decompressor {
+impl Engine {
     /// Gets all memory that there can be, and puts junk into what earlier streams may have changed.
-    fn spoil(&mut self, junk: &mut Junk) {
-        let Decompressor { memory, buffers, used: _ } = self;
-        let Memory { small, large, lanes, static_tables: _ } = memory;
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let Engine { small, large, lanes, static_tables: _ } = self;
         let small = get(small).unwrap();
         spoil(small, junk);
         // These were made when they were needed for the first time.
@@ -41,7 +40,14 @@ impl Decompressor {
         spoil(large, junk);
         large.step_bits.spoil(junk);
         spoil(get(lanes).unwrap(), junk);
-        spoil(get(buffers).unwrap(), junk);
+    }
+}
+impl Decompressor {
+    fn spoil(&mut self, junk: &mut Junk) {
+        let Decompressor { engine, buffer } = self;
+        engine.spoil(junk);
+        let size = TAIL + SMALL_OUTPUT.max(size_of::<replay::Window>());
+        junk(grow(buffer.get_or_insert_default(), size).unwrap());
     }
 }
 
@@ -59,7 +65,7 @@ fn old_memory() {
 }
 
 fn old_memory_for(seeds: impl Iterator<Item = u64>) {
-    let mut old = Decompressor::new();
+    let (mut old, mut old_pieces) = (Decompressor::new(), StreamDecompressor::new(Format::Raw));
     for seed in seeds {
         let mut r = Rng::new(seed);
         let most = if cfg!(miri) { 300 } else { 1 << r.range(5, 18) };
@@ -83,11 +89,13 @@ fn old_memory_for(seeds: impl Iterator<Item = u64>) {
             3 => room += r.skewed(1000),
             _ => {}
         }
-        let mut new = Decompressor { used: r.one_in(2), ..Decompressor::new() };
+        let mut new = Decompressor::new();
+        if r.one_in(2) {
+            new.buffer = Some(Default::default()); // Then this isn't its first stream.
+        }
         let mut out = vec![0; room];
         let result = new.decompress(Format::Raw, &stream, &mut out);
         let mut again = vec![0; room];
-        old.used = new.used;
         let mut random = Random::new(seed);
         let mut junk = junk(&mut random, &s.out);
         old.spoil(&mut junk);
@@ -96,5 +104,35 @@ fn old_memory_for(seeds: impl Iterator<Item = u64>) {
         assert_eq!(old.decompress(Format::Raw, &stream, &mut again), result, "{what}");
         let written = result.map_or(0, |done| done.written);
         assert!(out[..written] == again[..written], "{what}: another output");
+
+        // The same in pieces
+        old_pieces.spoil(&mut junk);
+        old_pieces.reset(Format::Raw);
+        junk(&mut again);
+        let (mut read, mut written, most) = (0, 0, 1 << r.below(17));
+        let found = loop {
+            let input = &stream[read..stream.len().min(read + r.below(most + 1))];
+            let output = r.below(most + 1).min(room - written);
+            match old_pieces.decompress(input, &mut again[written..][..output]) {
+                Ok(p) => {
+                    (read, written) = (read + p.read, written + p.written);
+                    let is_over = match p.status {
+                        Status::Done => true,
+                        Status::NeedsInput => read == stream.len(),
+                        Status::NeedsOutput => written == room,
+                    };
+                    if is_over {
+                        break old_pieces.result().map(|()| Decompressed { read, written });
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        // If there is more than one thing wrong, the order can be another one.
+        assert_eq!(found.is_ok(), result.is_ok(), "{what}, in pieces: {found:?} instead of {result:?}");
+        if found.is_ok() {
+            assert_eq!(found, result, "{what}, in pieces");
+            assert!(out[..written] == again[..written], "{what}, in pieces: another output");
+        }
     }
 }

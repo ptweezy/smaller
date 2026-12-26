@@ -1,9 +1,9 @@
 //! Compression in pieces: how to cut them, where the flushes are, and what has to be true then
 use super::check::Tester;
 use super::memory::{Buffer, Place};
-use super::reference;
+use super::reference::{self, Verdict};
 use super::rng::Rng;
-use super::subject::StreamCompressor;
+use super::subject::{self, StreamCompressor};
 use zmash::DecompressError::Truncated;
 use zmash::{Flush, Format, Status};
 
@@ -22,6 +22,67 @@ impl Cuts {
         let (input, output) = (piece(), piece());
         Cuts { input, output, flush: r.pick(&[0, 1, 3, 20]) }
     }
+}
+
+/// The ends of up to `most` messages with up to `longest` bytes each, behind the first `from` bytes of `plain`. A quarter of them is next
+/// to a multiple of 16 KB, where compressors may have the start of their window or of a batch, and often the first one is about as long as
+/// the window.
+///
+/// A match finder may look at bytes behind the end of a message before the next one is there. If those are zeros, then a match can go on
+/// in them, although the next message begins with something else. So around many of these places, and where a window could begin again,
+/// `plain` changes: there are short runs of zeros on one side or on both, with other bytes between them, or what is in front of the end
+/// is also somewhere else, with zeros behind it.
+pub fn cut(r: &mut Rng, plain: &mut [u8], from: usize, longest: usize, most: usize) -> Vec<usize> {
+    const WINDOW: usize = 32768;
+    let size = plain.len();
+    let first = r.pick(&[0, from, from.saturating_sub(WINDOW)]);
+    let (mut ends, mut at) = (vec![], from);
+    if r.one_in(3) && size - first > WINDOW + 8 {
+        at = at.max(first + r.range(WINDOW - 8, WINDOW + 8));
+        ends.push(at);
+    }
+    while at < size && ends.len() < most {
+        let border = first + (at - first + r.below(3) * WINDOW / 2).next_multiple_of(WINDOW / 2);
+        let to = match r.below(8) {
+            0 => border + r.below(9),
+            1 => border + 16 - r.below(33).min(border + 16 - at),
+            _ => at + 1 + r.skewed(longest),
+        };
+        at = to.clamp(at, size);
+        ends.push(at);
+    }
+    let one_of = r.pick(&[1, 1, 1, 4, 30]);
+    // What is between zeros, if it's always the same
+    let same = if r.one_in(2) { Some(1 + r.below(255) as u8) } else { None };
+    let windows = [0, WINDOW, 2 * WINDOW, 4 * WINDOW].map(|place| (first + place).min(size));
+    for place in windows.into_iter().chain(ends.iter().copied()).filter(|&place| place >= from) {
+        if !r.one_in(one_of) {
+            continue;
+        }
+        let mut len = || 1 + if r.one_in(3) { r.skewed(300) } else { r.below(9) };
+        let [mut before, mut zeros, behind] = [len(), len(), len()];
+        if r.one_in(2) {
+            before = r.range(1, 6);
+            zeros = r.range(1, 7 - before);
+        }
+        let next = size.min(place + r.pick(&[0, 0, 0, 1, 2, 3, 4]));
+        let to = size.min(next + if r.one_in(4) { 0 } else { 7 + behind });
+        // Behind a match, they look at every place.
+        if r.one_in(2) && place - from > 400 {
+            plain[place - before - 20..place - before].fill(r.byte());
+        }
+        let room = (place - from).saturating_sub(2 * before + zeros);
+        if r.one_in(3) {
+            plain[place - before.min(place - from)..place].fill(0);
+        } else if room > 0 {
+            let old = place - before - zeros - r.skewed(room.min(WINDOW));
+            plain.copy_within(place - before..place, old - before);
+            plain[old..old + zeros].fill(0);
+        }
+        plain[place..next].fill_with(|| same.unwrap_or(1 + r.below(255) as u8));
+        plain[next..to].fill(0);
+    }
+    ends
 }
 
 /// What came out, and the flushes: which one it is, and how much of the input and of the output was in front of it
@@ -91,21 +152,21 @@ pub fn compress(c: &mut StreamCompressor, r: &mut Rng, cuts: Cuts, plain: &[u8])
 /// flushes promise something about. `whole` is what one call makes.
 pub fn check(t: &mut Tester, format: Format, level: u32, plain: &[u8], whole: &[u8]) {
     let Some(mut c) = StreamCompressor::new(level, format) else { return };
-    let cuts = Cuts::random(&mut t.rng, plain.len());
+    let mut cuts = Cuts::random(&mut t.rng, plain.len());
+    cuts.flush *= subject::less(level);
     let packed = compress(&mut c, &mut t.rng, cuts, plain);
     let what = format!("level {level}, {format:?}, {cuts:?}");
     if plain.len() <= SEGMENT && packed.flushes.is_empty() {
         assert!(packed.bytes == whole, "{what}: not the same as in one go");
     }
-    t.check(format, &packed.bytes, plain.len());
-    check_flushes(t, format, plain, &packed, &what);
+    let v = t.check(format, &packed.bytes, plain.len());
+    check_flushes(t, format, plain, &packed, &v, &what);
 }
 /// Up to this size, it makes no difference whether there are pieces.
 const SEGMENT: usize = 1 << 16;
 
-/// Everything has to come out, for the whole stream and at a flush, and decompression has to be able to start at a full one.
-pub fn check_flushes(t: &mut Tester, format: Format, plain: &[u8], packed: &Packed, what: &str) {
-    let v = reference::decompress(format, &packed.bytes, plain.len());
+/// Everything has to come out, for the whole stream (`v`) and at a flush, and decompression has to be able to start at a full one.
+pub fn check_flushes(t: &mut Tester, format: Format, plain: &[u8], packed: &Packed, v: &Verdict, what: &str) {
     assert!(v.result.is_ok_and(|done| done.read == packed.bytes.len()) && v.output == plain, "{what}: {:?}", v.result);
     // The reference decoder is slow.
     for _ in 0..3.min(packed.flushes.len()) {

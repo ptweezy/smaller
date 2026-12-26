@@ -60,14 +60,15 @@ mod map {
     /// Memory with an inaccessible page on both sides
     pub struct Guarded {
         whole: *mut u8,
-        whole_size: usize,
+        page: usize,
+        size: usize,
     }
     impl Guarded {
         pub fn new(size: usize) -> Guarded {
             // SAFETY: all of it becomes accessible.
             unsafe { Guarded::with_file(size, None, 0, 0..0) }
         }
-        /// The start of this file fills the memory from `at` on, again and again.
+        /// The first `unit` bytes of this file fill the memory from `at` on, again and again.
         ///
         /// # Safety
         /// The caller has to know that the same bytes are there more than once.
@@ -78,15 +79,14 @@ mod map {
             at: std::ops::Range<usize>,
         ) -> Guarded {
             use std::os::fd::AsRawFd;
-            let size = size.next_multiple_of(page());
-            let whole_size = size + 2 * page();
-            assert!([unit, at.start, at.end].iter().all(|n| n.is_multiple_of(page())) && at.end <= size);
-            assert!(at.len().is_multiple_of(unit.max(1)), "the last one doesn't fit");
+            let page = page();
+            let size = size.next_multiple_of(page);
+            assert!([unit, at.start, at.end].iter().all(|n| n.is_multiple_of(page)) && at.end <= size);
             // SAFETY: the system chooses where the memory lies, and everything else stays inside of that.
             unsafe {
-                let whole = mmap(std::ptr::null_mut(), whole_size, NONE, PRIVATE | ANONYMOUS | NO_RESERVE, -1, 0);
+                let whole = mmap(std::ptr::null_mut(), size + 2 * page, NONE, PRIVATE | ANONYMOUS | NO_RESERVE, -1, 0);
                 assert!(whole as isize != -1, "mmap failed");
-                let start = whole.cast::<u8>().add(page());
+                let start = whole.cast::<u8>().add(page);
                 // mprotect() would do for memory without a file, but NetBSD never allows more than in the beginning.
                 let replace = |i: usize, n: usize, flags: c_int, file: c_int| {
                     let p = start.add(i).cast();
@@ -97,21 +97,21 @@ mod map {
                         replace(part.start, part.len(), PRIVATE | ANONYMOUS | NO_RESERVE, -1);
                     }
                 }
-                for i in at.step_by(unit.max(1)) {
-                    replace(i, unit, SHARED, file.unwrap().as_raw_fd());
+                for i in at.clone().step_by(unit.max(1)) {
+                    replace(i, unit.min(at.end - i), SHARED, file.unwrap().as_raw_fd());
                 }
-                Guarded { whole: whole.cast(), whole_size }
+                Guarded { whole: whole.cast(), page, size }
             }
         }
         pub fn bytes(&mut self) -> &mut [u8] {
             // SAFETY: `with_file` has made all but the first and the last page accessible, and nobody else has a pointer.
-            unsafe { std::slice::from_raw_parts_mut(self.whole.add(page()), self.whole_size - 2 * page()) }
+            unsafe { std::slice::from_raw_parts_mut(self.whole.add(self.page), self.size) }
         }
     }
     impl Drop for Guarded {
         fn drop(&mut self) {
             // SAFETY: this is what mmap() returned, and no slice of it can be left.
-            unsafe { munmap(self.whole.cast(), self.whole_size) };
+            unsafe { munmap(self.whole.cast(), self.size + 2 * self.page) };
         }
     }
 }
@@ -132,6 +132,13 @@ impl Guarded {
     pub fn bytes(&mut self) -> &mut [u8] {
         &mut self.0
     }
+}
+
+/// How many bytes of memory programs can still get before the system runs short of it, if it says that (Linux does)
+pub fn available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kilobytes = info.lines().find_map(|line| line.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB"))?;
+    Some(kilobytes.parse::<u64>().ok()? << 10)
 }
 
 /// A buffer that can be used for many sizes
@@ -166,8 +173,12 @@ impl Buffer {
         self.now = from..from + n;
         self.canary = from.saturating_sub(CANARY)..(from + n + CANARY).min(all);
         let bytes = self.memory.bytes();
-        bytes[self.canary.start..from].fill(0xa5);
-        bytes[from + n..self.canary.end].fill(0xa5);
+        for around in [self.canary.start..from, from + n..self.canary.end] {
+            // C functions that use AVX-512 look at no byte with a mask then, and that takes microseconds if the memory is inaccessible.
+            if !around.is_empty() {
+                bytes[around].fill(0xa5);
+            }
+        }
         &mut bytes[self.now.clone()]
     }
     /// The bytes from the last call of [`at`](Self::at)
@@ -178,7 +189,7 @@ impl Buffer {
     pub fn intact(&mut self) -> bool {
         let (now, canary) = (self.now.clone(), self.canary.clone());
         let bytes = self.memory.bytes();
-        let same = |from: usize, to: usize| bytes[from..to] == [0xa5; CANARY][..to - from];
+        let same = |from: usize, to: usize| from == to || bytes[from..to] == [0xa5; CANARY][..to - from];
         same(canary.start, now.start) && same(now.end, canary.end)
     }
 }

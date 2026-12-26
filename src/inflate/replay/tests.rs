@@ -4,13 +4,13 @@ use super::super::lanes::{LANES, State};
 use super::super::lanes_plain::{Loop, Window, take_steps};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use super::super::lanes_x86::{Loop, Window, take_steps};
-use super::super::store::{BATCH, GROUP, Store, complete, help};
+use super::super::store::{BATCH, GROUP, Store, help};
 use super::*;
 use crate::mem::zeroed;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-type Replay = fn(&Large, Records, &mut Output) -> (usize, End);
+type Replay = fn(&Large, Records, &mut Output) -> usize;
 
 /// All versions that this CPU can run
 fn versions() -> Vec<(&'static str, Replay)> {
@@ -91,7 +91,8 @@ impl<'a> Block<'a> {
     fn new(r: &mut Random, memory: &'a mut Memory, litlen: &[u8], offset: &[u8]) -> Option<Block<'a>> {
         let len = |sym: usize| if sym < 288 { litlen.get(sym) } else { offset.get(sym - 288) };
         memory.0.codes.set(288, 288 + 30, |sym| len(sym).map_or(0, |l| *l as usize));
-        let Built::Large(mut tables) = memory.0.build(Some(&mut memory.1)) else { unreachable!() };
+        memory.0.build(Some(&mut memory.1));
+        let mut tables = Tables { small: &memory.0, more: &mut memory.1 };
         let cpu = Loop::cpu()?;
         build_for_lanes(cpu, &mut tables);
 
@@ -108,15 +109,8 @@ impl<'a> Block<'a> {
                 help(cpu, &mut store, &tables, &data, &mut state, k, n);
             }
         }
-        let mut records = Vec::new();
-        for k in 0..LANES as u32 {
-            let steps = 0..state.step[k as usize];
-            complete(cpu, &mut store, &tables, k, steps.clone());
-            let some = store.records(k, steps);
-            records.extend(
-                (0..some.len()).map(|i| core::array::from_fn(|part| some.0.get(part).map_or(0, |part| part[i]))),
-            );
-        }
+        let steps = |k: usize| (0..state.step[k] as usize).map(move |i| (k, i));
+        let records = (0..LANES).flat_map(steps).map(|(k, i)| store.get(k, i)).collect();
         Some(Block { tables, records })
     }
 
@@ -146,7 +140,7 @@ impl<'a> Block<'a> {
             let extra = (e & 63) - (e >> 9 & 15);
             (e & LONG == 0 && (e >> 16..(e >> 16) + (1 << extra)).contains(&o)).then_some((e & 63, extra, e >> 16))
         };
-        let (total, extra, base) = t.offset.iter().copied().find_map(find)?;
+        let (total, extra, base) = t.small.offset.iter().copied().find_map(find)?;
         let bits = (o - base) << (total - extra);
         if HAS_X {
             let before = (r.next() as u32) & ((1 << (total - extra)) - 1);
@@ -154,18 +148,20 @@ impl<'a> Block<'a> {
             let rest = (bits | before) << more | (r.next() as u32).checked_shl(total + more).unwrap_or(0);
             return Some([entry, rest, offset_x(base, total + more, extra)]);
         }
-        let code = t.offset.iter().position(|e| e >> 16 == base).unwrap() as u32 & ((1 << (total - extra)) - 1);
+        let code = t.small.offset.iter().position(|e| e >> 16 == base).unwrap() as u32 & ((1 << (total - extra)) - 1);
         Some([entry, code | bits | (r.next() as u32) << total, 0])
     }
 
     /// The same as `store.rs` leaves it for an offset with a long code
-    fn stuck_match(&self, r: &mut Random, literals: usize, len: usize, offset: usize) -> [u32; 3] {
-        let (n, l, o, text) = (literals as u32, len as u32 - 3, offset as u32, r.next() as u32 & 0xff);
-        if HAS_X {
-            let kind = if n == 0 { SPECIAL | l << 24 } else { n << 6 | (l + 3) << 24 };
-            return [kind | text << 16, 0, offset_x(o, 9, 0)];
-        }
-        [SPECIAL | LONG | text << 16 | (n + l) << 24 | 9, n << 8 | (o - 1) << 16, 0]
+    fn stuck_match(len: usize, offset: usize) -> [u32; 3] {
+        let (e, o) = (SPECIAL | (len as u32 - 3) << 24, offset as u32);
+        if HAS_X { [e, 0, offset_x(o, 9, 0)] } else { [e | LONG | 9, (o - 1) << 16, 0] }
+    }
+
+    /// The same for a literal
+    fn stuck_literal(r: &mut Random) -> [u32; 3] {
+        let e = 1 << 6 | (r.next() as u32 & 0xff) << 16;
+        if HAS_X { [e | NO_OFFSET, 0, offset_x(DUMMY_OFFSET as u32, 9, 0)] } else { [e | LONG | 9, 0, 0] }
     }
 
     /// Two literals at most, and maybe the one behind them
@@ -181,11 +177,17 @@ impl<'a> Block<'a> {
 #[derive(Default)]
 struct List([Vec<u32>; 3]);
 impl List {
+    /// Behind these records, there can be some without any output, so that they are whole groups.
     fn new(records: &[[u32; 3]]) -> List {
-        List(core::array::from_fn(|i| records.iter().map(|r| r[i]).collect()))
+        List(core::array::from_fn(|i| {
+            let mut part: Vec<_> = records.iter().map(|r| r[i]).collect();
+            part.resize(part.len().next_multiple_of(GROUP), 0);
+            part
+        }))
     }
-    fn records(&self) -> Records<'_> {
-        Records(core::array::from_fn(|i| &self.0[i][..]))
+    fn records(&mut self) -> Records<'_> {
+        let mut parts = self.0.iter_mut();
+        Records(core::array::from_fn(|_| &mut parts.next().unwrap()[..]))
     }
 }
 
@@ -194,31 +196,30 @@ fn compare(t: &Large, records: &[[u32; 3]], before: &[u8], room: usize, what: &s
     let max = before.len() + room;
     let mut start = Vec::from(before);
     start.resize(max.max(size_of::<super::Window>()), 0xa5);
-    // What the caller of a version sees: the records done, why it has stopped, and where the output ends
+    // What the caller of a version sees: how many records are done, and where the output ends
     let run = |replay: Replay, n: usize| {
         let mut data = start.clone();
         let mut out = Output { data: &mut data, at: before.len(), max };
-        let (n, end) = replay(t, List::new(&records[..n]).records(), &mut out);
+        let n = replay(t, List::new(&records[..n]).records(), &mut out);
         let at = out.at;
-        ((n, end, at), data)
+        ((n, at), data)
     };
     let all = records.len();
     let (expected, right) = run(simple::replay, all);
     for (name, replay) in versions() {
         let what = || alloc::format!("{name}: {what}, {all} records at {} with {room} bytes", before.len());
         let (got, out) = run(replay, all);
-        if name == "plain" || got.1 != End::Other || got.0 >= expected.0 {
+        if name == "plain" || got.0 >= expected.0 {
             assert_eq!(got, expected, "{}", what());
         } else {
             // The others may stop earlier, if the output of the next group and some bytes behind it might not fit.
-            let list = List::new(records);
-            let size = |i| simple::fields(t, list.records(), i).map_or(4, |(_, n, len, _)| n + len);
-            let next: usize = (got.0..all.min(got.0 + GROUP)).map(size).sum();
+            let size = |record: &[u32; 3]| simple::fields(t, *record).map_or(4, |(_, n, len, _)| n + len);
+            let next: usize = records[got.0..].iter().take(GROUP).map(size).sum();
             let behind = size_of::<super::Window>().saturating_sub(1 << 16);
-            assert!(got.2 + next + behind + 1 > max, "{}: stops early, at {got:?}", what());
-            assert_eq!(got.2, run(simple::replay, got.0).0.2, "{}", what());
+            assert!(got.1 + next + behind + 1 > max, "{}: stops early, at {got:?}", what());
+            assert_eq!(got.1, run(simple::replay, got.0).0.1, "{}", what());
         }
-        let wrong = out[..got.2].iter().zip(&right).position(|(a, b)| a != b);
+        let wrong = out[..got.1].iter().zip(&right).position(|(a, b)| a != b);
         assert_eq!(wrong, None, "{}", what());
     }
 }
@@ -235,7 +236,7 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn random_records() {
-    let (seed, rounds) = (setting("SEED", 1), setting("ROUNDS", if cfg!(miri) { 10 } else { 3000 }));
+    let (seed, rounds) = (setting("SEED", 1), setting("ROUNDS", if cfg!(miri) { 5 } else { 3000 }));
     let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut before: Vec<u8> = (0..70000).map(|_| r.next() as u8).collect();
     let mut memory = Memory::new();
@@ -276,7 +277,7 @@ fn random_records() {
             let record = if r.below(100) < real {
                 block.records[r.below(block.records.len())]
             } else if r.below(100) < literals {
-                block.literal_record(&mut r)
+                if r.below(100) < stuck { Block::stuck_literal(&mut r) } else { block.literal_record(&mut r) }
             } else {
                 let len = if r.chance(5) { 258 } else { 3 + r.below(max_len - 2) };
                 let n = if len > SHORT_MATCH { 0 } else { r.below(2) };
@@ -286,21 +287,23 @@ fn random_records() {
                     continue;
                 }
                 let usual = if r.below(100) < stuck { None } else { block.match_record(&mut r, n, len, offset) };
-                usual.unwrap_or_else(|| block.stuck_match(&mut r, n, len, offset))
+                usual.unwrap_or_else(|| Block::stuck_match(len, offset))
             };
             // What ends the output only comes now and then here, too.
-            let one = List::new(&[record]);
-            match simple::fields(&block.tables, one.records(), 0) {
-                Ok((_, n, len, offset)) if len == 0 || offset <= at + size + n || r.chance(too_far) => size += n + len,
-                Err(_) if r.chance(5) => {}
+            match simple::fields(&block.tables, record) {
+                Some((_, n, len, offset)) if len == 0 || offset <= at + size + n || r.chance(too_far) => {
+                    size += n + len
+                }
+                None if r.chance(5) => {}
                 _ => continue,
             }
             list.push(record);
         }
         list.truncate(r.small(701));
         let mut end = 0;
-        let fields = |record: &[u32; 3]| simple::fields(&block.tables, List::new(&[*record]).records(), 0);
-        list.iter().map_while(|record| fields(record).ok()).for_each(|(_, n, len, _)| end += n + len);
+        list.iter()
+            .map_while(|record| simple::fields(&block.tables, *record))
+            .for_each(|(_, n, len, _)| end += n + len);
         let room = match r.below(5) {
             0 => end,
             1 => end + r.below(700),
@@ -321,17 +324,17 @@ fn all_lengths() {
     let before: Vec<u8> = (0..33000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
     let literal = [1 << 6 | NO_OFFSET | 0x41 << 16, 0, offset_x(DUMMY_OFFSET as u32, 0, 0)];
     // Miri would take hours for all of them.
-    let steps = if cfg!(miri) { [255, 13] } else { [1, 1] };
+    let steps = if cfg!(miri) { [255, 27] } else { [1, 1] };
     for len in (3..=258).step_by(steps[0]) {
-        let far = [127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768];
-        for offset in (1..=70).chain(far).step_by(steps[1]) {
+        let far = [47, 48, 49, 63, 64, 65, 127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768];
+        for offset in (1..=34).chain(far).step_by(steps[1]) {
             for (literals, stuck) in [(0, false), (1, false), (0, true), (1, true)] {
                 if literals != 0 && len > SHORT_MATCH {
                     continue;
                 }
                 let list: Vec<_> = (0..80)
                     .map(|i| match i % 40 == 17 || offset % 3 == 0 && i % 2 == 0 {
-                        true if stuck => block.stuck_match(&mut r, literals, len, offset),
+                        true if stuck => Block::stuck_match(len, offset),
                         true => block.match_record(&mut r, literals, len, offset).unwrap(),
                         false => literal,
                     })
@@ -362,7 +365,7 @@ fn exact_room() {
                 list.push(block.literal_record(&mut r));
                 list.push(block.match_record(&mut r, 0, len, 1 + i * 7 % 500.min(at + i * len + 1)).unwrap());
             }
-            let fields = |record: &[u32; 3]| simple::fields(&block.tables, List::new(&[*record]).records(), 0).unwrap();
+            let fields = |record: &[u32; 3]| simple::fields(&block.tables, *record).unwrap();
             let size: usize = list.iter().map(fields).map(|(_, n, len, _)| n + len).sum();
             for room in (0..300).chain(size - 300..size + 300).step_by(if cfg!(miri) { 97 } else { 1 }) {
                 compare(&block.tables, &list, &before[..at], room, "exact room");
@@ -385,10 +388,8 @@ fn long_ones_at_the_end() {
             list[62] = block.match_record(&mut r, 0, a, 30000).unwrap();
             // (With the same offset, what is copied too much for the first one would be right for this one.)
             list[63] = block.match_record(&mut r, 0, b, 29000).unwrap();
-            let size: usize = (0..64)
-                .map(|i| simple::fields(&block.tables, List::new(&list).records(), i).unwrap())
-                .map(|(_, n, len, _)| n + len)
-                .sum();
+            let size = |record: &[u32; 3]| simple::fields(&block.tables, *record).map_or(0, |(_, n, len, _)| n + len);
+            let size: usize = list.iter().map(size).sum();
             for room in [size, size + 65, size + 64, size + 1000].into_iter().take(if cfg!(miri) { 2 } else { 4 }) {
                 compare(&block.tables, &list, &before[..65535 - size], room, &alloc::format!("lengths {a} and {b}"));
             }

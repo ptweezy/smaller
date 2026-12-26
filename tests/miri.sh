@@ -11,18 +11,18 @@ set -u
 cd "$(dirname "$0")/.." || exit
 [ $# -gt 0 ] || set -- x86_64-unknown-linux-gnu s390x-unknown-linux-gnu i686-unknown-linux-gnu
 flags=${MIRIFLAGS:-} count=0 failed=0
+# The checks of all references and values take up to three quarters of the time. So they are only for the functions with unsafe code,
+# and for those that everybody calls. Elsewhere, Miri still finds what is outside of an allocation, or has no value.
+# ci/exhaustive/miri.py reads these two lines, too.
+export fast="-Zmiri-disable-stacked-borrows -Zmiri-disable-validation"
+export checked="mem:: checksum:: interface:: plain::streams plain::pieces"
 export CARGO_PROFILE_TEST_OPT_LEVEL=0 # Miri has no optimizations, and complains if it should.
 export target MIRIFLAGS MINUTES=${MINUTES:-10} CONFIG CARGO_TARGET_DIR
 command -v timeout >/dev/null || { timeout() { shift; "$@"; }; export -f timeout; } # Macs don't have it.
 
 one() { # the name of a test, and the program that it is in
+	[[ $1 =~ ^(${checked// /|}) ]] || MIRIFLAGS+=" $fast"
 	local out more r=0 start=$SECONDS name=$1; shift
-	# The rules for references take up to three quarters of the time. So they only count for these: the functions with unsafe code,
-	# and those that everybody calls. All other code only has references that the compiler checks.
-	case $name in
-	mem::* | checksum::* | interface::* | plain::streams | plain::pieces) ;;
-	*) MIRIFLAGS+=" -Zmiri-disable-stacked-borrows" ;;
-	esac
 	out=$(timeout "${MINUTES}m" cargo +nightly miri test -q --config "$CONFIG" --target "$target" "$@" -- --exact "$name" --nocapture 2>&1) || r=$?
 	case $r:$out in
 	0:*"test result: ok. 1 passed"*)
@@ -64,9 +64,8 @@ pclmul=$(cpu Pclmul) && avx2=$(cpu Vpclmul) && vnni=$(cpu Vnni) && avx512=$(cpu 
 for target in "$@"; do
 	case $target in
 	x86_64-* | aarch64-*) MIRIFLAGS=$flags ;;
-	# These are there to compare results. They have no unsafe code of their own, and Miri is faster without checking what
-	# the code may do with memory.
-	*) MIRIFLAGS="$flags -Zmiri-disable-stacked-borrows -Zmiri-disable-validation" ;;
+	# These are there to compare results, and have no unsafe code of their own.
+	*) MIRIFLAGS="$flags $fast" ;;
 	esac
 	case ${FEATURES-all}:$target in
 	all:x86_64-*)

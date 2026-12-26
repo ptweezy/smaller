@@ -1,10 +1,11 @@
 //! Compares what the library does with what it should do.
 use super::memory::{Buffer, Place};
 use super::native::{self, Answer, Judge, Zlib};
+use super::pieces::{self, Cuts};
 use super::reference::{self, Verdict};
 use super::rng::Rng;
 use super::stream::Stream;
-use super::subject::{self, Decompressor};
+use super::subject::{self, Decompressor, StreamDecompressor};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -23,8 +24,13 @@ pub struct Tester {
     pub zlib: Option<Zlib>,
     pub judges: Vec<Judge>,
     pub variants: Vec<u32>,
+    /// The compressor's tests only need the decompressor to see whether a stream is right, and the judges say that, too. So one
+    /// variant is enough for each stream.
+    few: bool,
     /// One for each variant, so that none finds tables that another one has built for the same stream
     decompressors: Vec<Decompressor>,
+    /// The same for decompression in pieces
+    streams: Vec<StreamDecompressor>,
     input: Buffer,
     output: Buffer,
     from_judge: Vec<u8>,
@@ -41,7 +47,9 @@ impl Tester {
             zlib: if cfg!(miri) { None } else { Zlib::load() },
             judges: if cfg!(miri) { Vec::new() } else { Judge::load_all() },
             decompressors: variants.iter().map(|_| Decompressor::new()).collect(),
+            streams: variants.iter().filter_map(|_| StreamDecompressor::new(Format::Raw)).collect(),
             variants,
+            few: ["compress::", "flushes::"].iter().any(|module| name.starts_with(module)),
             input: Buffer::new(MAX),
             output: Buffer::new(MAX),
             from_judge: Vec::new(),
@@ -57,7 +65,16 @@ impl Tester {
         if self.places.one_in(8) {
             // Most of the time, the decompressors have been through a lot.
             self.decompressors.iter_mut().for_each(|d| *d = Decompressor::new());
+            self.forget_streams();
         }
+    }
+    /// Starts with new decompressors for streams.
+    pub fn forget_streams(&mut self) {
+        self.streams.iter_mut().for_each(|d| *d = StreamDecompressor::new(Format::Raw).unwrap());
+    }
+    /// From now on, this decides where the buffers are, and how streams are cut in pieces.
+    pub fn choose_places(&mut self, script: &[u8]) {
+        self.places = Rng::scripted(script);
     }
     pub fn finish(&mut self) {
         super::harness::CHECKS.fetch_add(1, Relaxed);
@@ -107,7 +124,8 @@ impl Tester {
     /// Compares with a result that is known already.
     pub fn check_as(&mut self, format: Format, stream: &[u8], room: usize, v: &Verdict) {
         set_current(format, stream, room);
-        for i in 0..self.variants.len() {
+        let one = self.places.below(self.variants.len());
+        for i in if self.few { one..one + 1 } else { 0..self.variants.len() } {
             let mut place = |usual: usize| match self.places.below(usual + 3) {
                 0 => Place::Start,
                 1 | 2 => Place::Middle(self.places.below(64)),
@@ -115,6 +133,8 @@ impl Tester {
             };
             let (from, to) = (place(4), place(2));
             self.run(i, format, stream, room, v, from, to);
+            let cuts = [stream.len(), room].map(|n| Cuts::random(&mut self.places, n));
+            self.run_in_pieces(i, format, stream, room, v, cuts);
         }
         subject::limit_features(!0);
         no_current();
@@ -136,6 +156,16 @@ impl Tester {
         subject::limit_features(!0);
         no_current();
         v
+    }
+
+    /// The same in pieces of these sizes
+    pub fn check_in_pieces(&mut self, format: Format, stream: &[u8], room: usize, v: &Verdict, cuts: [Cuts; 2]) {
+        set_current(format, stream, room);
+        for i in 0..self.variants.len() {
+            self.run_in_pieces(i, format, stream, room, v, cuts);
+        }
+        subject::limit_features(!0);
+        no_current();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -167,6 +197,21 @@ impl Tester {
         assert!(self.input.intact() && self.input.now() == stream, "the input has changed");
     }
 
+    fn run_in_pieces(&mut self, i: usize, format: Format, stream: &[u8], room: usize, v: &Verdict, cuts: [Cuts; 2]) {
+        let Some(d) = self.streams.get_mut(i) else { return };
+        set_run(self.variants[i], Place::End, Place::End);
+        set_cuts(Some(cuts));
+        subject::limit_features(self.variants[i]);
+        d.reset(format, None);
+        if v.result != Err(NoSpace) && self.places.one_in(4) {
+            pieces::check_chunks(d, &mut self.places, &mut self.input, cuts[0], stream, v);
+        } else {
+            pieces::check(d, &mut self.places, [&mut self.input, &mut self.output], cuts, stream, room, v);
+        }
+        super::harness::CHECKS.fetch_add(1, Relaxed);
+        set_cuts(None);
+    }
+
     /// The stream has to be valid from start to end, and to stand for `plain`. That is checked with just enough memory on
     /// both sides, and with more, where fast code has to notice the end by itself.
     pub fn check_valid(&mut self, format: Format, stream: &[u8], plain: &[u8]) {
@@ -193,7 +238,7 @@ impl Tester {
     }
     /// This error is certain. The judges are slow, so they only have a look at some of these.
     pub fn check_error(&mut self, format: Format, stream: &[u8], room: usize, e: DecompressError) {
-        let mut v = Verdict { result: Err(e), or: None, output: Vec::new(), left: 0 };
+        let mut v = Verdict { result: Err(e), or: None, output: Vec::new(), only_error: true, left: 0 };
         if self.places.one_in(16) {
             v = self.judge(format, stream, room);
             assert_eq!(v.result, Err(e), "the test is wrong");
@@ -224,6 +269,7 @@ struct Current {
     places: [AtomicUsize; 2],
 }
 static NAME: Mutex<&str> = Mutex::new("");
+static CUTS: Mutex<Option<[Cuts; 2]>> = Mutex::new(None);
 static CURRENT: Current = Current {
     case: AtomicUsize::new(0),
     format: AtomicUsize::new(0),
@@ -260,6 +306,11 @@ fn set_run(variant: u32, from: Place, to: Place) {
     }
 }
 
+/// The library gets the stream in these pieces, or as a whole.
+fn set_cuts(cuts: Option<[Cuts; 2]>) {
+    *CUTS.lock().unwrap() = cuts;
+}
+
 /// Says what was being checked, and how to repeat it.
 fn describe() {
     let name = *NAME.lock().unwrap();
@@ -291,7 +342,11 @@ fn describe() {
             n => format!("in the middle (+{n})"),
         };
         let [from, to] = [&CURRENT.places[0], &CURRENT.places[1]].map(place);
-        eprintln!("with the CPU features {variant:#x} of {:#x}, input {from}, output {to}", subject::features());
+        let how = match CUTS.try_lock().ok().and_then(|cuts| *cuts) {
+            Some([from, to]) => format!("in pieces: input {from:?}, output {to:?}"),
+            None => format!("input {from}, output {to}"),
+        };
+        eprintln!("with the CPU features {variant:#x} of {:#x}, {how}", subject::features());
     }
     // Cargo's folder, unless the tests were built on another computer
     let folder = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from).filter(|p| p.is_dir());

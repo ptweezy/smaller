@@ -2,7 +2,7 @@
 //! which makes it up to twice as slow.
 use super::lanes::{LANES, State};
 use super::step_bits::STEP_MAX;
-use super::store::{PARTS, STRIDE, Store};
+use super::store::{GROUP, PARTS, STRIDE, Store};
 use super::tables::*;
 pub(super) use crate::cpu::Avx2 as Cpu;
 use core::arch::asm;
@@ -191,7 +191,7 @@ lanes_fn! {
     pub(super) fn take_steps(steps: &Loop, t: &Tables, lanes: &mut State, store: &mut Store, n: u32) -> (u32, u32) {
         let (pos, step) = largest(lanes);
         let input_for = steps.last.checked_sub(pos).map_or(0, |left| left / STEP_MAX + 1);
-        let n = n.min(input_for).min((STRIDE as u32).saturating_sub(step)) & !7;
+        let n = n.min(input_for).min(((STRIDE - GROUP) as u32).saturating_sub(step)) & !7;
         if n == 0 {
             return (0, 0);
         }
