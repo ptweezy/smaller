@@ -203,9 +203,12 @@ fn plain_code() {
     for n in (0..=short).chain(long.iter().copied()) {
         let d = &data[..n];
         let (c, a) = (rng.next() as u32, rng.adler());
-        assert_eq!(!super::plain::crc(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
-        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-        assert_eq!(!super::plain::crc_small(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        assert_eq!(super::plain::crc(c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        // Not all targets use these for every length, or at all.
+        assert_eq!(!super::plain::bytes(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        if n >= 48 {
+            assert_eq!(!super::plain::far(!c, d), judge_crc(c, d), "crc32 {n} seed {}", seed());
+        }
         assert_eq!(super::plain::adler(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
         if n < 16 {
             assert_eq!(super::plain::adler_short(a, d), judge_adler(a, d), "adler32 {n} seed {}", seed());
@@ -329,7 +332,7 @@ fn lengths() {
     }
 }
 
-/// Adler-32 with NEON alone, which `adler32` never chooses on Apple's systems
+/// Adler-32 with NEON alone, which `adler32` never chooses on Apple's systems. It is for 16 bytes or more.
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 #[test]
 fn neon_alone() {
@@ -337,7 +340,7 @@ fn neon_alone() {
     let mut rng = Rng::new(9);
     let (short, long) = if cfg!(miri) { (100, 1000) } else { (1000, 40_000) };
     let data = rng.bytes(long);
-    for n in (0..=short).chain([long - 100, long]) {
+    for n in (16..=short).chain([long - 100, long]) {
         let (a, d) = (rng.adler(), &data[..n]);
         assert_eq!(neon(a, d), judge_adler(a, d), "{n} seed {}", seed());
     }

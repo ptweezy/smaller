@@ -76,7 +76,7 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
             return crc_x86::crc_sse(cpu, crc, data);
         }
     }
-    !plain::crc(!crc, data)
+    plain::crc(crc, data)
 }
 
 /// Finds out what the CPU can do, and then calls `f`. The functions that need to know end with this call, as with those of

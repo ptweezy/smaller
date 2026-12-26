@@ -10,35 +10,39 @@ use crate::common::no_unrolling;
 /// byte is the highest power, as gzip sends it. x^32 itself is left out.
 pub(super) const POLY: u32 = 0xedb8_8320;
 
-/// `NIBBLES[j][v]` is the CRC from the state 0 of the word that has `v` in bits 4 j to 4 j + 3: that word times x^32
-/// mod P, one bit at a time. All eight together take a word in one step, the last two a byte. Tables for each byte
-/// would need four lookups instead of eight, but eight times the size.
-static NIBBLES: [[u32; 16]; 8] = {
-    let mut t = [[0; 16]; 8];
-    let mut j = 0;
-    while j < 8 {
-        let mut v = 0;
-        while v < 16 {
-            let mut c = (v as u32) << (4 * j);
-            let mut bit = 0;
-            while bit < 32 {
-                c = c >> 1 ^ (c & 1) * POLY;
-                bit += 1;
-            }
-            t[j][v] = c;
-            v += 1;
+/// Whether nearly all CPUs that run this library have a faster way for the CRC-32: those with an x86-64 have had one since
+/// 2010 or 2011. There, only what is small is used here. On 64-bit ARM, nobody comes here who can find out about a faster one.
+const RARE: bool = cfg!(all(target_arch = "x86_64", target_feature = "sse2"));
+
+/// `nibble(j)[v]` is the CRC from the state 0 of the word that has `v` in bits 4 j to 4 j + 3: that word times x^32
+/// mod P, one bit at a time.
+const fn nibble(j: usize) -> [u32; 16] {
+    let mut t = [0; 16];
+    let mut v = 0;
+    while v < 16 {
+        let mut c = (v as u32) << (4 * j);
+        let mut bit = 0;
+        while bit < 32 {
+            c = c >> 1 ^ (c & 1) * POLY;
+            bit += 1;
         }
-        j += 1;
+        t[v] = c;
+        v += 1;
     }
     t
-};
+}
 
-/// Continues the CRC state `s` (the complement of the CRC-32) one byte at a time. For up to three of them, nothing is faster.
-#[inline(always)]
+/// The tables for a byte. With `WORD`, they take a word in one step. Tables for each byte would need four lookups instead of
+/// eight, but eight times the size.
+static BYTE: [[u32; 16]; 2] = [nibble(6), nibble(7)];
+static WORD: [[u32; 16]; 6] = [nibble(0), nibble(1), nibble(2), nibble(3), nibble(4), nibble(5)];
+
+/// Continues the CRC state `s` (the complement of the CRC-32) one byte at a time.
+#[inline]
 pub(super) fn bytes(mut s: u32, data: &[u8]) -> u32 {
     for &b in data {
         let u = (s ^ b as u32) as usize;
-        s = s >> 8 ^ NIBBLES[6][u & 15] ^ NIBBLES[7][u >> 4 & 15];
+        s = s >> 8 ^ BYTE[0][u & 15] ^ BYTE[1][u >> 4 & 15];
         no_unrolling();
     }
     s
@@ -46,32 +50,19 @@ pub(super) fn bytes(mut s: u32, data: &[u8]) -> u32 {
 
 /// Continues the CRC state `s` four bytes at a time.
 #[inline(never)]
-pub(super) fn words(mut s: u32, data: &[u8]) -> u32 {
+fn words(mut s: u32, data: &[u8]) -> u32 {
+    if RARE {
+        return bytes(s, data);
+    }
     let (words, rest) = data.as_chunks::<4>();
     for w in words {
         let u = s ^ u32::from_le_bytes(*w);
         s = 0;
-        for (j, t) in NIBBLES.iter().enumerate() {
+        for (j, t) in WORD.iter().chain(&BYTE).enumerate() {
             s ^= t[(u >> (4 * j) & 15) as usize];
         }
     }
     bytes(s, rest)
-}
-
-/// The shortest input for [`fold`]: it needs one word more than it keeps.
-const FOLD_MIN: usize = 48;
-/// The shortest input for [`far`]
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const FAR_MIN: usize = 1024;
-
-/// Continues the CRC state `s`.
-pub(super) fn crc(s: u32, data: &[u8]) -> u32 {
-    match data.len() {
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        FAR_MIN.. => far::far(s, data),
-        FOLD_MIN.. => fold(s, data),
-        _ => words(s, data),
-    }
 }
 
 /// Continues the CRC state `s` four bits at a time. This is all that 64-bit ARM has besides the CRC32 instructions, since
@@ -79,13 +70,25 @@ pub(super) fn crc(s: u32, data: &[u8]) -> u32 {
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 pub(super) fn crc_small(mut s: u32, data: &[u8]) -> u32 {
     /// The CRC from the state 0 of the last four bits of a message
-    static LAST: [u32; 16] = NIBBLES[7];
+    static LAST: [u32; 16] = nibble(7);
     for &b in data {
         s ^= b as u32;
         s = s >> 4 ^ LAST[(s & 15) as usize];
         s = s >> 4 ^ LAST[(s & 15) as usize];
     }
     s
+}
+
+/// Continues a CRC. It is a function of its own, so that a call of another way from the same place doesn't need a stack frame.
+#[inline(never)]
+pub(super) fn crc(crc: u32, data: &[u8]) -> u32 {
+    let s = !crc;
+    !match data.len() {
+        // `fold` needs one word more than it keeps.
+        0..48 => words(s, data),
+        1024.. if !RARE => far(s, data),
+        _ => fold(s, data),
+    }
 }
 
 /// What a 64-bit word gets from the folded words five, four, three and two places before it.
@@ -128,56 +131,50 @@ fn fold(s: u32, data: &[u8]) -> u32 {
     words(words(0, out.as_flattened()), rest)
 }
 
-/// Hardly any of these CPUs has to use this module, so they do without the fastest way for long inputs.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-mod far {
-    use super::{fold, words};
+/// The distances of `carry`. The same with x^8 for x is a multiple of P as well, for whole bytes.
+const TAPS: [usize; 4] = [145, 183, 211, 300];
 
-    /// The distances of `carry`. The same with x^8 for x is a multiple of P as well, for whole bytes.
-    const TAPS: [usize; 4] = [145, 183, 211, 300];
+/// The words of [`far`]: as wide as the registers, so that CPUs with 32-bit ones don't need two for each
+#[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
+type Word = u64;
+#[cfg(not(any(target_pointer_width = "64", target_family = "wasm")))]
+type Word = u32;
+const BYTES: usize = Word::BITS as usize / 8;
 
-    /// The words of [`far`]: as wide as the registers, so that CPUs with 32-bit ones don't need two for each
-    #[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
-    type Word = u64;
-    #[cfg(not(any(target_pointer_width = "64", target_family = "wasm")))]
-    type Word = u32;
-    const BYTES: usize = Word::BITS as usize / 8;
+/// The bytes that [`far`] keeps for [`fold`]: as many as the farthest tap, in whole words
+const KEEP: usize = 300usize.div_ceil(BYTES) * BYTES;
+/// The words that [`far`] folds before it moves the last `KEEP` bytes to the start of its buffer
+const BLOCK: usize = 128;
 
-    /// The bytes that [`far`] keeps for [`fold`]: as many as the farthest tap, in whole words
-    const KEEP: usize = 300usize.div_ceil(BYTES) * BYTES;
-    /// The words that [`far`] folds before it moves the last `KEEP` bytes to the start of its buffer
-    const BLOCK: usize = 128;
-
-    /// Like [`fold`], but with the taps of x^2400 + x^1240 + x^936 + x^712 + 1, the multiple of P from x^8 for x. They are
-    /// whole bytes apart, so that loads from the folded bytes before a word need no shifts. They are kept in a buffer.
-    #[inline(never)]
-    pub(super) fn far(s: u32, data: &[u8]) -> u32 {
-        let (message, rest) = data.as_chunks::<BYTES>();
-        let Some((folded, kept)) = message.split_last_chunk::<{ KEEP / BYTES }>() else { return fold(s, data) };
-        let mut h = [0u8; KEEP + BLOCK * BYTES];
-        // The state goes into the first word of the message, which is the only one that takes these bytes.
-        h[KEEP - 300..][..4].copy_from_slice(&s.to_le_bytes());
-        let tap = |h: &[u8; KEEP + BLOCK * BYTES], p: usize| {
-            TAPS.map(|d| Word::from_le_bytes(*h[p - d..].first_chunk().unwrap())).into_iter().fold(0, |a, b| a ^ b)
-        };
-        for block in folded.chunks(BLOCK) {
-            for (t, x) in (0..BLOCK).zip(block) {
-                let p = KEEP + BYTES * t;
-                let w = Word::from_le_bytes(*x) ^ tap(&h, p);
-                h[p..][..BYTES].copy_from_slice(&w.to_le_bytes());
-            }
-            let end = KEEP + BYTES * block.len();
-            h.copy_within(end - KEEP..end, 0);
-        }
-        // The kept words carry nothing, as in `fold`.
-        let mut out = [[0; BYTES]; KEEP / BYTES];
-        for (t, (x, o)) in kept.iter().zip(&mut out).enumerate() {
+/// Like [`fold`], but with the taps of x^2400 + x^1240 + x^936 + x^712 + 1, the multiple of P from x^8 for x. They are
+/// whole bytes apart, so that loads from the folded bytes before a word need no shifts. They are kept in a buffer.
+#[inline(never)]
+pub(super) fn far(s: u32, data: &[u8]) -> u32 {
+    let (message, rest) = data.as_chunks::<BYTES>();
+    let Some((folded, kept)) = message.split_last_chunk::<{ KEEP / BYTES }>() else { return fold(s, data) };
+    let mut h = [0u8; KEEP + BLOCK * BYTES];
+    // The state goes into the first word of the message, which is the only one that takes these bytes.
+    h[KEEP - 300..][..4].copy_from_slice(&s.to_le_bytes());
+    let tap = |h: &[u8; KEEP + BLOCK * BYTES], p: usize| {
+        TAPS.map(|d| Word::from_le_bytes(*h[p - d..].first_chunk().unwrap())).into_iter().fold(0, |a, b| a ^ b)
+    };
+    for block in folded.chunks(BLOCK) {
+        for (t, x) in (0..BLOCK).zip(block) {
             let p = KEEP + BYTES * t;
-            *o = (Word::from_le_bytes(*x) ^ tap(&h, p)).to_le_bytes();
-            h[p..][..BYTES].fill(0);
+            let w = Word::from_le_bytes(*x) ^ tap(&h, p);
+            h[p..][..BYTES].copy_from_slice(&w.to_le_bytes());
         }
-        words(fold(0, out.as_flattened()), rest)
+        let end = KEEP + BYTES * block.len();
+        h.copy_within(end - KEEP..end, 0);
     }
+    // The kept words carry nothing, as in `fold`.
+    let mut out = [[0; BYTES]; KEEP / BYTES];
+    for (t, (x, o)) in kept.iter().zip(&mut out).enumerate() {
+        let p = KEEP + BYTES * t;
+        *o = (Word::from_le_bytes(*x) ^ tap(&h, p)).to_le_bytes();
+        h[p..][..BYTES].fill(0);
+    }
+    words(fold(0, out.as_flattened()), rest)
 }
 
 /// The modulus of Adler-32
