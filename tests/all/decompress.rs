@@ -3,7 +3,6 @@ use crate::util::check::{FORMATS, Tester};
 use crate::util::harness::{all_cases, random_cases};
 use crate::util::native::{Judge, Settings};
 use crate::util::random::{self, MISTAKES};
-use crate::util::reference;
 use crate::util::rng::Rng;
 use crate::util::stream::*;
 use crate::util::{data, subject};
@@ -98,6 +97,9 @@ fn damage(t: &mut Tester, format: Format, stream: &[u8], size: usize, marks: &[u
         if size > 0 {
             let room = if t.rng.one_in(2) { t.rng.below(size) } else { size - 1 - t.rng.skewed(size) };
             t.check_error(format, &s, room, NoSpace);
+            if t.rng.one_in(4) {
+                t.check(format, &s[..n], room); // both at once
+            }
         }
     }
 }
@@ -274,24 +276,8 @@ fn gzip_headers() {
         let flags = t.case as u8;
         let plain = data::any(&mut t.rng, 100);
         let whole = wrap(Format::Gzip, simple(&mut t.rng, &plain).finish(), &plain);
-        let mut s = whole[..10].to_vec();
-        s[3] = flags;
-        t.rng.fill(&mut s[4..10]); // time, flags and system: anything goes
-        if flags & 4 != 0 {
-            let n = t.rng.pick(&[0, 1, 5, 255, 256, 300, 700, 65535]);
-            s.extend([n as u8, (n >> 8) as u8]);
-            s.extend((0..n).map(|_| t.rng.byte()));
-        }
-        for text in [8, 16] {
-            if flags & text != 0 {
-                let max = t.rng.pick(&[3, 300, 300, 300, 70_000]);
-                s.extend((0..t.rng.skewed(max)).map(|_| 1 + t.rng.below(255) as u8));
-                s.push(0);
-            }
-        }
-        if flags & 2 != 0 {
-            s.extend((reference::crc32(&s) as u16).to_le_bytes());
-        }
+        let max = t.rng.pick(&[3, 300, 300, 300, 70_000]);
+        let mut s = random::gzip_header(&mut t.rng, flags, max);
         let header = s.len();
         s.extend(&whole[10..]);
         if flags >= 32 {

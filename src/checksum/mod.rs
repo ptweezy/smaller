@@ -1,5 +1,4 @@
 //! CRC-32 (gzip) and Adler-32 (zlib)
-use crate::Format;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod adler_arm;
@@ -120,13 +119,4 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
         return adler_x86::adler_sse2(Sse2::get(), adler, data);
     }
     plain::adler(adler, data)
-}
-
-/// The checksum that a format ends with
-pub(crate) fn checksum(format: Format, data: &[u8]) -> u32 {
-    match format {
-        Format::Raw => 0,
-        Format::Zlib => adler32(1, data),
-        Format::Gzip => crc32(0, data),
-    }
 }

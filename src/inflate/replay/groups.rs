@@ -4,16 +4,14 @@
 //! wait for the one before. Then every record does the same: it writes four bytes for the literals and copies a few bytes for the
 //! match, needed or not. What this writes too much is overwritten by the next records. Groups with longer matches need something
 //! else. To know that in time, the versions look at each group before they write the output of the one before.
-use super::super::single::REPEAT;
+use super::super::copy::{repeat, up_to_16};
+use super::super::single::MATCH_ROOM;
 use super::*;
 use core::hint::black_box;
 
-/// How many bytes behind the first 64 of a match get copied if it is longer than that: always the same number, because the CPU
-/// couldn't guess it
-const REST: usize = (MAX_MATCH - 64).next_multiple_of(32);
-/// Behind the output of whole groups, there has to be room for this many bytes: for the last ones of those, which start before the
-/// output ends.
-const MARGIN: usize = REST;
+/// Behind the output of whole groups, there has to be room for this many bytes: for the last ones of those that
+/// [`copy_rest`] writes. They start before the output ends.
+const MARGIN: usize = MATCH_ROOM - 64;
 
 /// The part of the output that is worked on. Positions in it are 16-bit numbers, and what they can't leave needs no checks.
 pub(in super::super) type Window = [u8; (1 << 16) + MARGIN];
@@ -29,70 +27,72 @@ pub(super) fn room<const N: usize>(w: &mut Window, to: usize) -> Option<&mut [u8
     w.get_mut(to..)?.first_chunk_mut()
 }
 
-/// Copies N bytes in steps of STEP, which come from at least that many bytes in front of where they go. If the ends of both aren't
-/// in the window, it does nothing and returns `None`.
-#[inline(always)]
-fn copy<const STEP: usize, const N: usize>(w: &mut Window, to: usize, from: usize) -> Option<()> {
-    let part = w.get_mut(from..to + N)?;
-    let distance = part.len().checked_sub(N)?;
-    for i in (0..N).step_by(STEP) {
-        let bytes: [u8; STEP] = *part.get(i..)?.first_chunk()?;
-        *part.get_mut(distance + i..)?.first_chunk_mut()? = bytes;
-    }
-    Some(())
+/// What the records of a group do (see [`one_by_one`] for their order)
+#[repr(C, align(64))]
+pub(super) struct List<const G: usize> {
+    /// Where the literals go, where the match goes, and where it comes from. Without a match, that is some place that can be read.
+    pub(super) start: [u16; G],
+    pub(super) to: [u16; G],
+    pub(super) from: [u16; G],
+    pub(super) text: [u32; G],
+    /// How long the match is, and how far back, or 0 if there is no match, or if that is in front of all output
+    pub(super) len: [u16; G],
+    pub(super) offset: [u16; G],
+}
+impl<const G: usize> List<G> {
+    pub(super) const NEW: List<G> =
+        List { start: [0; G], to: [0; G], from: [0; G], text: [0; G], len: [0; G], offset: [0; G] };
 }
 
-/// Copies what is behind the first 64 bytes of a match that comes from at least 32 bytes in front of it. Up to 288 bytes can change.
-#[inline(always)]
-pub(super) fn copy_rest(w: &mut Window, to: usize, from: usize) -> Option<()> {
-    copy::<32, REST>(w, to + 64, from.wrapping_add(64))
-}
-
-/// The output of a record
-pub(super) struct Piece {
-    /// Its literals, and where they go
-    pub(super) text: u32,
-    pub(super) start: usize,
-    /// Where its match goes, how long it is, and how far back, or 0 if there is none, or if that is in front of all output
-    pub(super) to: usize,
-    pub(super) len: usize,
-    pub(super) offset: usize,
-}
-
-/// Writes the output of the first `count` records of a group, one after the other, however near and long their matches are. If the
-/// group is `short`, none has more than 16 bytes. `shuffle` takes 16 bytes by their numbers, and `rest` is [`copy_rest`].
-#[inline(always)]
-pub(super) fn one_by_one(
-    w: &mut Window,
-    count: usize,
-    short: bool,
-    piece: impl Fn(usize) -> Piece,
-    shuffle: impl Fn([u8; 16], &[u8; 16]) -> [u8; 16],
-    rest: impl Fn(&mut Window, usize, usize) -> Option<()>,
-) -> Option<usize> {
-    for k in 0..count {
-        no_unrolling();
-        let Piece { text, start, to, len, offset } = piece(k);
-        *room(w, start)? = text.to_le_bytes();
-        // Without a match, the bytes come from a place that nobody has to wait for.
-        let from = if offset == 0 { 0 } else { to.wrapping_sub(offset) };
-        // The first 16 bytes: what is there of the match, again and again
-        let by = &REPEAT[offset.min(16)];
-        let bytes: [u8; 16] = shuffle(read(w, from)?, by);
-        *room(w, to)? = bytes;
-        // (Without this, the compiler would make a loop for each case.)
-        if black_box(short) {
-            continue;
+features! {
+    /// Copies what a match can have behind its first 64 bytes, if it comes from at least 32 bytes back.
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
+    pub(super) fn copy_rest(w: &mut Window, to: usize, from: usize) -> Option<()> {
+        let offset = to.wrapping_sub(from) as u16 as usize; // So the compiler knows that nothing overflows.
+        let part = w.get_mut(from.wrapping_add(64)..)?.get_mut(..offset + 7 * 32)?;
+        for i in 0..7 {
+            let bytes: [u8; 32] = *part[32 * i..].first_chunk().unwrap();
+            *part[offset + 32 * i..].first_chunk_mut().unwrap() = bytes;
         }
-        // Up to byte 64, they come from a multiple of the offset that is at least 16,
-        let from = from.wrapping_sub(15 - by[15] as usize);
-        copy::<16, 48>(w, to + 16, from.wrapping_add(16))?;
-        // and then from one that is at least 32.
-        if len > 64 {
-            rest(w, to, if offset < 32 { from.wrapping_mul(2).wrapping_sub(to) } else { from })?;
-        }
+        Some(())
     }
-    Some(count)
+
+    /// Writes the output of the first `count` records of a group, one after the other, however near and long their matches are. Record k
+    /// is number `place(k)` in the list. If the group is `short`, no match has more than 16 bytes.
+    #[inline]
+    pub(super) fn one_by_one<const G: usize>(
+        w: &mut Window,
+        l: &List<G>,
+        place: impl Fn(usize) -> usize,
+        count: usize,
+        short: bool,
+    ) -> Option<usize> {
+        for k in 0..count {
+            no_unrolling();
+            let i = place(k) % G;
+            let [start, to, from, len, offset] = [&l.start, &l.to, &l.from, &l.len, &l.offset].map(|v| v[i] as usize);
+            // Without literals, these go where nobody has to wait for them.
+            *room(w, if to == start { start + 16 } else { start })? = l.text[i].to_le_bytes();
+            let bytes: [u8; 16] = repeat(read(w, from)?, offset);
+            *room(w, to)? = bytes;
+            // (Without this, the compiler would make a loop for each case.)
+            if black_box(short) {
+                continue;
+            }
+            // The CPU can't guess all lengths, so everything gets 64 bytes. They come from a multiple of the offset that is at least 16.
+            let from = from.wrapping_sub(up_to_16(offset));
+            for i in [16, 32, 48] {
+                // (These numbers always fit in 16 bits, and then there are no checks.)
+                let bytes: [u8; 16] = read(w, from.wrapping_add(16) as u16 as usize + i - 16)?;
+                *room(w, to + i)? = bytes;
+            }
+            if len > 64 {
+                copy_rest(w, to, if offset < 32 { from.wrapping_mul(2).wrapping_sub(to) } else { from })?;
+            }
+        }
+        Some(count)
+    }
 }
 
 /// Calls `work` for one part of the output after the other. It writes the output of whole groups of G records: of all, or up

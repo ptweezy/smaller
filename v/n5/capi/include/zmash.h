@@ -1,0 +1,236 @@
+/*
+ * zmash - DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952)
+ */
+#ifndef ZMASH_H
+#define ZMASH_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ZMASH_VERSION "0.1.0"
+
+#ifndef ZMASH_API
+#  if defined(__GNUC__)
+#    define ZMASH_API __attribute__((visibility("default")))
+#  else
+#    define ZMASH_API
+#  endif
+#endif
+
+typedef enum {
+	ZMASH_RAW = 0,	/* bare DEFLATE data */
+	ZMASH_ZLIB = 1,
+	ZMASH_GZIP = 2
+} zmash_format;
+
+typedef enum {
+	ZMASH_OK = 0,
+	ZMASH_BAD_DATA = 1,	/* the input is invalid, its checksum is wrong, or it
+				   needs a preset dictionary that it didn't get */
+	ZMASH_TRUNCATED = 2,	/* the input ends before the stream does */
+	ZMASH_NO_SPACE = 3,	/* the output buffer is too small */
+	ZMASH_NO_MEMORY = 4,	/* everything gets its memory when it first needs it */
+
+	/* The same with a stream in pieces */
+	ZMASH_DONE = ZMASH_OK,
+	ZMASH_NEEDS_INPUT = ZMASH_TRUNCATED,
+	ZMASH_NEEDS_OUTPUT = ZMASH_NO_SPACE
+} zmash_status;
+
+/*
+ * Compression. A compressor can be used for any number of buffers, by one
+ * thread at a time.
+ */
+typedef struct zmash_compressor zmash_compressor;
+
+#define ZMASH_MIN_LEVEL 0
+#define ZMASH_MAX_LEVEL 9
+
+/* Returns NULL if the level doesn't exist or memory runs out. A new one is small
+ * and costs next to nothing. It gets its memory when it first needs it, and
+ * keeps it for the next buffers: up to 1.1 MB at levels 1 to 3, and 1.6 MB from
+ * level 4 on.
+ *
+ * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Levels 4 to 8
+ * make smaller output, which is the same on every CPU with AVX2 or NEON. */
+ZMASH_API zmash_compressor *zmash_compressor_new(int level);
+ZMASH_API void zmash_compressor_free(zmash_compressor *c);
+
+/* Returns the compressed size, or 0 if it would be more than out_size. That
+ * can't happen if out_size is at least zmash_compress_bound(format, in_size).
+ * Then, 0 means that memory has run out. 'in' and 'out' must not overlap. What
+ * is behind the stream in 'out' can change, too. */
+ZMASH_API size_t zmash_compress(zmash_compressor *c, zmash_format format,
+				const void *in, size_t in_size, void *out, size_t out_size);
+ZMASH_API size_t zmash_compress_bound(zmash_format format, size_t in_size);
+
+/*
+ * Compression in pieces of any size: for data that arrives bit by bit, that
+ * doesn't fit into memory, or that has to be on its way before the rest of it
+ * is there. A stream compressor can be used for any number of streams, by one
+ * thread at a time.
+ */
+typedef struct zmash_stream_compressor zmash_stream_compressor;
+
+/* What happens to the end of the input. The numbers are the same as zlib's. */
+typedef enum {
+	ZMASH_NO_FLUSH = 0,	/* it can wait for more input: this compresses best */
+	ZMASH_SYNC_FLUSH = 2,	/* all of it comes out, so that whoever decompresses the
+				   output gets everything so far; it ends with 00 00 FF FF */
+	ZMASH_FULL_FLUSH = 3,	/* the same, and nothing behind it refers to anything in
+				   front of it, so decompression can also start there */
+	ZMASH_FINISH = 4	/* the stream ends there */
+} zmash_flush;
+
+/* Returns NULL if the level doesn't exist or memory runs out. A new one is
+ * small, like a new zmash_compressor. */
+ZMASH_API zmash_stream_compressor *zmash_stream_compressor_new(int level, zmash_format format);
+ZMASH_API void zmash_stream_compressor_free(zmash_stream_compressor *c);
+
+/*
+ * Forgets the current stream, and gets ready for the start of the next one.
+ *
+ * 'dictionary' is NULL with a size of 0, or a preset dictionary: data that the
+ * stream refers to as if it came before its start. Whoever decompresses it needs
+ * the same one.
+ * Only its last 32 KB count, and what is needed most should be at the end. Gzip
+ * streams can't have a dictionary, so there, it isn't used.
+ */
+ZMASH_API void zmash_stream_compressor_reset(zmash_stream_compressor *c, zmash_format format,
+					     const void *dictionary, size_t dictionary_size);
+
+/*
+ * Reads as much of 'in' and writes as much to 'out' as possible. They must not
+ * overlap. *in_used and *out_used are set to the number of bytes read and
+ * written, and may be NULL; what is in 'out' behind those can change, too.
+ * Returns
+ *
+ * - ZMASH_NEEDS_INPUT: all of 'in' has been read, and what 'flush' asks for has
+ *   been written.
+ * - ZMASH_NEEDS_OUTPUT: there is more to write. Call it again with what is left
+ *   of 'in', which can be nothing, with the same 'flush', and with new room.
+ * - ZMASH_DONE: this was the end of the stream.
+ * - ZMASH_NO_MEMORY: the stream can't go on.
+ *
+ * After the last two, more calls do nothing but return the same, until
+ * zmash_stream_compressor_reset().
+ */
+ZMASH_API zmash_status zmash_stream_compress(zmash_stream_compressor *c,
+					     const void *in, size_t in_size, void *out, size_t out_size,
+					     zmash_flush flush, size_t *in_used, size_t *out_used);
+
+/*
+ * The same without copying the output:
+ *
+ *	while ((status = zmash_stream_compress_chunk(c, &in, &in_size, flush, &out, &out_size)) == ZMASH_NEEDS_OUTPUT)
+ *		fwrite(out, 1, out_size, file);
+ *
+ * With ZMASH_NEEDS_OUTPUT, *out is a part of the compressor's own memory with
+ * *out_size bytes, which is valid until the next call. *in and *in_size are set
+ * to what is left of the input.
+ */
+ZMASH_API zmash_status zmash_stream_compress_chunk(zmash_stream_compressor *c, const void **in, size_t *in_size,
+						   zmash_flush flush, const void **out, size_t *out_size);
+
+/* With this much room, a single call of zmash_stream_compress() reads in_size
+ * bytes and writes everything, with any flush. */
+ZMASH_API size_t zmash_stream_compress_bound(const zmash_stream_compressor *c, size_t in_size);
+
+/*
+ * Decompression. A decompressor can be used for any number of buffers, by one
+ * thread at a time.
+ */
+typedef struct zmash_decompressor zmash_decompressor;
+
+/* Returns NULL if memory runs out. A new one is small and costs next to nothing.
+ * It gets up to 20 KB when it first needs them, and for larger blocks up to
+ * 260 KB more, or 430 KB on 64-bit ARM. */
+ZMASH_API zmash_decompressor *zmash_decompressor_new(void);
+ZMASH_API void zmash_decompressor_free(zmash_decompressor *d);
+
+/*
+ * Decompresses one stream (for gzip: one member) from the start of 'in'.
+ * 'in' and 'out' must not overlap.
+ *
+ * in_used and out_used may be NULL. On success they are set to the number of
+ * bytes read, which can be less than in_size, and written. What is in 'out'
+ * behind those can change, too, and after an error, all of it.
+ */
+ZMASH_API zmash_status zmash_decompress(zmash_decompressor *d, zmash_format format,
+					const void *in, size_t in_size, void *out, size_t out_size,
+					size_t *in_used, size_t *out_used);
+
+/*
+ * Decompression in pieces of any size: for streams that arrive bit by bit, that
+ * don't fit into memory, or whose output has no known size. A stream
+ * decompressor can be used for any number of streams, by one thread at a time.
+ */
+typedef struct zmash_stream_decompressor zmash_stream_decompressor;
+
+/* Returns NULL if memory runs out. A new one is small and costs next to nothing.
+ * It gets more when it first needs that, and keeps it for the next streams:
+ * about 20 KB for small ones, and 150 KB for others. If the pieces are large, it
+ * can take 300 KB more. On 64-bit ARM, these are 175 KB and 440 KB. */
+ZMASH_API zmash_stream_decompressor *zmash_stream_decompressor_new(zmash_format format);
+ZMASH_API void zmash_stream_decompressor_free(zmash_stream_decompressor *d);
+
+/*
+ * Forgets the current stream, and gets ready for the start of the next one.
+ *
+ * 'dictionary' is NULL, or a preset dictionary: data that the stream can refer
+ * to as if it came before its start. A zlib stream says in its header whether
+ * it needs one, and which: if it is another one, it counts as invalid. Gzip
+ * streams never use any.
+ */
+ZMASH_API void zmash_stream_decompressor_reset(zmash_stream_decompressor *d, zmash_format format,
+					       const void *dictionary, size_t dictionary_size);
+
+/*
+ * Decompresses as much of 'in' as there is room for in 'out'. They must not
+ * overlap. *in_used and *out_used are set to the number of bytes read and
+ * written, and may be NULL. What is in 'out' behind those can change, too, but
+ * never to something from another stream. Returns
+ *
+ * - ZMASH_NEEDS_INPUT: all of 'in' has been read, and all that the input so far
+ *   stands for has been written. If there is no more, the stream has been cut
+ *   off.
+ * - ZMASH_NEEDS_OUTPUT: there is more to write. Call it again with what is left
+ *   of 'in', which can be nothing, and with new room.
+ * - ZMASH_DONE: the stream has ended, and its checksum is right. What is left of
+ *   'in' isn't part of it.
+ * - ZMASH_BAD_DATA: the stream is invalid. All output in front of the mistake
+ *   has been written by the calls before.
+ * - ZMASH_NO_MEMORY
+ *
+ * After the last three, more calls do nothing but return the same, until
+ * zmash_stream_decompressor_reset().
+ */
+ZMASH_API zmash_status zmash_stream_decompress(zmash_stream_decompressor *d,
+					       const void *in, size_t in_size, void *out, size_t out_size,
+					       size_t *in_used, size_t *out_used);
+
+/*
+ * The same without copying the output:
+ *
+ *	while ((status = zmash_stream_decompress_chunk(d, &in, &in_size, &out, &out_size)) == ZMASH_NEEDS_OUTPUT)
+ *		fwrite(out, 1, out_size, file);
+ *
+ * With ZMASH_NEEDS_OUTPUT, *out is a part of the decompressor's own memory with
+ * *out_size bytes, which is valid until the next call. *in and *in_size are set
+ * to what is left of the input.
+ */
+ZMASH_API zmash_status zmash_stream_decompress_chunk(zmash_stream_decompressor *d, const void **in, size_t *in_size,
+						     const void **out, size_t *out_size);
+
+/* Checksums. Start with crc = 0 or adler = 1, and pass the result back in to continue. */
+ZMASH_API uint32_t zmash_crc32(uint32_t crc, const void *buf, size_t size);
+ZMASH_API uint32_t zmash_adler32(uint32_t adler, const void *buf, size_t size);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

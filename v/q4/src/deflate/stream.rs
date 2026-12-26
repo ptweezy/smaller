@@ -1,0 +1,383 @@
+//! Compression in pieces: what has to stay between two calls
+//!
+//! New data waits in a buffer of our own, behind the last 32 KB before it, which matches can go back to. When the buffer is
+//! full, or when the caller wants everything to come out, all of that is compressed as one [`Segment`], with the same code as
+//! an input that is there as a whole. No block and no match goes on in the next segment. So nothing that is only half done
+//! has to be kept, and a segment is as fast as any other input.
+use super::block::{HISTORY, PADDING};
+use super::*;
+use crate::{Progress, Status};
+use core::mem::take;
+
+/// What has to happen to the end of the input that a [`StreamCompressor`] gets. The numbers are zlib's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    /// Nothing special: it can wait for more input. This compresses best.
+    None = 0,
+    /// All of it has to come out, so that whoever decompresses the output gets everything so far. This takes about 5 bytes,
+    /// and the next blocks compress worse if there are few bytes between two flushes. The output ends with `00 00 FF FF`,
+    /// like after zlib's `Z_SYNC_FLUSH`.
+    Sync = 2,
+    /// The same, and nothing behind it refers to anything in front of it. So decompression can start there, too, and a
+    /// mistake in front of it does no harm. zlib calls this `Z_FULL_FLUSH`.
+    Full = 3,
+    /// The stream ends there.
+    Finish = 4,
+}
+
+/// Compresses streams that come in pieces, or that are too large for memory. The pieces can have any size, also 0, on both
+/// sides.
+///
+/// This one doesn't copy the output, but lends it to the caller:
+///
+#[cfg_attr(feature = "std", doc = "```")]
+#[cfg_attr(not(feature = "std"), doc = "```ignore")]
+/// use std::io::{Read, Result, Write};
+/// use zmash::{Flush, Format, StreamCompressor};
+///
+/// fn pack(mut from: impl Read, mut to: impl Write) -> Result<()> {
+///     let mut c = StreamCompressor::new(6, Format::Gzip).expect("a level that exists");
+///     let mut buffer = [0; 16384];
+///     loop {
+///         let n = from.read(&mut buffer)?;
+///         let flush = if n == 0 { Flush::Finish } else { Flush::None };
+///         let mut input = &buffer[..n];
+///         while let Some(chunk) = c.next_chunk(&mut input, flush)? {
+///             to.write_all(chunk)?;
+///         }
+///         if n == 0 {
+///             return Ok(());
+///         }
+///     }
+/// }
+/// # let text = "This is a test. This is only a test. ".repeat(10_000).into_bytes();
+/// # let mut packed = Vec::new();
+/// # pack(&text[..], &mut packed).unwrap();
+/// # let mut out = vec![0; text.len()];
+/// # let done = zmash::Decompressor::new().decompress(Format::Gzip, &packed, &mut out).unwrap();
+/// # assert!((done.read, done.written) == (packed.len(), text.len()) && out == text);
+/// ```
+///
+/// With a flush, each message comes out at once, and can still refer to those before it. [`compress`](Self::compress)
+/// writes to a buffer of the caller's:
+///
+/// ```
+/// use zmash::{Flush, Format, Status, StreamCompressor};
+///
+/// let mut c = StreamCompressor::new(6, Format::Raw).unwrap();
+/// let mut sizes = Vec::new();
+/// for message in ["A message to all who read this", "Another message to all who read this"] {
+///     let mut packed = vec![0; c.compress_bound(message.len())];
+///     let p = c.compress(message.as_bytes(), &mut packed, Flush::Sync)?;
+///     assert_eq!((p.read, p.status), (message.len(), Status::NeedsInput)); // It takes more messages.
+///     sizes.push(p.written);
+/// }
+/// assert!(sizes[0] > 30 && sizes[1] < 20);
+/// # Ok::<(), zmash::CompressError>(())
+/// ```
+///
+/// Like a [`Compressor`], it gets its memory when it first needs it, and keeps it for the next streams.
+#[repr(C)] // What is used most comes first, which makes the code for x86-64 shorter.
+pub struct StreamCompressor {
+    place: Place,
+    waiting: Waiting,
+    /// Room for output that the caller has no room for
+    out: Box<[u8]>,
+    compressor: Compressor,
+}
+
+/// The input that waits, and what matches in it can go back to
+struct Waiting {
+    /// Both parts, and then at least [`PADDING`] bytes. It grows once, because short streams don't need all of it.
+    data: Box<[u8]>,
+    /// Where the part starts that waits, and where it ends
+    from: usize,
+    end: usize,
+    /// Behind this, there are only zeros.
+    used: usize,
+    /// The position of the first byte in the stream. Only the lowest bits matter, so this may go around.
+    base: usize,
+}
+
+/// Where the output of a stream is
+pub(super) struct Place {
+    format: Format,
+    /// The Adler-32 of the preset dictionary, if there is one
+    dictionary: Option<u32>,
+    /// If nothing has come since the last flush, which one that was. After [`Flush::Finish`], nothing can come. `None` means
+    /// that memory has run out. A part of the stream may be missing then, so it can't go on.
+    flushed: Option<Flush>,
+    /// Checksum and size of the input that has been compressed
+    sum: u32,
+    size: u32,
+    /// The part of `out` that hasn't been handed out
+    at: usize,
+    to: usize,
+    /// The end of the output, with nothing in it before the header. If its last byte isn't complete, that isn't handed out either.
+    bits: Bits,
+}
+
+/// The most that waits, and is then compressed together. A block can't go on in the next segment, which makes the output 0.15 to
+/// 0.2% larger at levels 1 to 3, and 0.05 to 0.1% above that. With 64 KB, it would be twice as much.
+const SEGMENT: usize = 1 << 17;
+
+/// The most that comes out of so many bytes, with everything that can be around them. A segment takes up to 10 more if it is
+/// stored.
+const fn room(len: usize) -> usize {
+    len.saturating_add(len / (1 << 12) + 64)
+}
+
+impl StreamCompressor {
+    /// Returns `None` if there is no such level. This doesn't allocate anything yet.
+    pub fn new(level: u32, format: Format) -> Option<StreamCompressor> {
+        let compressor = Compressor::new(level)?;
+        let waiting = Waiting { data: Box::default(), from: 0, end: 0, used: 0, base: 0 };
+        Some(StreamCompressor { compressor, waiting, out: Box::default(), place: Place::new(format) })
+    }
+
+    /// Forgets the current stream, and gets ready for the start of the next one.
+    pub fn reset(&mut self, format: Format) {
+        self.reset_with_dictionary(format, &[]);
+    }
+
+    /// The same, but the next stream refers to a preset dictionary as if that came before its start. Whoever decompresses it
+    /// needs the same dictionary. A zlib stream says in its header which one it is. Gzip streams can't have any, so there, it
+    /// isn't used. Only the last 32 KB of a dictionary count, and what is needed most should be at the end.
+    pub fn reset_with_dictionary(&mut self, format: Format, dictionary: &[u8]) {
+        let StreamCompressor { compressor, waiting, place, .. } = self;
+        *place = Place::new(format);
+        compressor.forget();
+        waiting.forget();
+        if format != Format::Gzip && !dictionary.is_empty() {
+            place.dictionary = Some(adler32(1, dictionary));
+            if waiting.append(&dictionary[dictionary.len().saturating_sub(WINDOW_SIZE)..]).is_none() {
+                place.flushed = None; // The next call says so.
+            }
+            waiting.from = waiting.end;
+        }
+    }
+
+    /// Puts junk into all that an earlier stream may have changed. After that, there has to be a [`reset`](Self::reset).
+    #[cfg(test)]
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let StreamCompressor { place: _, waiting, out, compressor } = self;
+        let Waiting { data, from, end, used, base } = waiting;
+        spoil(from, junk);
+        spoil(end, junk);
+        spoil(used, junk);
+        spoil(base, junk);
+        compressor.spoil(junk);
+        Zeroable::spoil(&mut data[..], junk);
+        Zeroable::spoil(&mut out[..], junk);
+        *used %= waiting.data.len() + 1;
+        waiting.data[*used..].fill(0);
+    }
+
+    /// Reads as much of `input` and writes as much to `output` as possible. What is in `output` behind the bytes that it says
+    /// are written can change, too.
+    ///
+    /// If this returns [`Status::NeedsOutput`], it has to be called again with new room, with the rest of the input, which can
+    /// be nothing, and with the same `flush`. Otherwise, all of the input has been read. `flush` only counts then. After
+    /// [`Status::Done`], more calls do nothing, until [`reset`](Self::reset).
+    ///
+    /// The only possible error is [`CompressError::NoMemory`]. After that, the stream can't go on, and more calls say the same.
+    pub fn compress(&mut self, input: &[u8], output: &mut [u8], flush: Flush) -> Result<Progress, CompressError> {
+        let (mut rest, most) = (input, output.len());
+        let mut room = output;
+        let status = loop {
+            let pending = self.pending();
+            let n = pending.len().min(room.len());
+            let (now, later) = take(&mut room).split_at_mut(n);
+            now.copy_from_slice(&pending[..n]);
+            room = later;
+            self.place.at += n;
+            if self.place.at != self.place.to {
+                break Status::NeedsOutput;
+            }
+            match self.place.flushed {
+                Some(Flush::Finish) => break Status::Done,
+                // Each kind of flush does more than the one before.
+                Some(flushed) if rest.is_empty() && flush as u8 <= flushed as u8 => break Status::NeedsInput,
+                _ => {
+                    let n = self.advance(&mut rest, flush, room)?;
+                    room = &mut take(&mut room)[n..];
+                }
+            }
+        };
+        Ok(Progress { read: input.len() - rest.len(), written: most - room.len(), status })
+    }
+
+    /// The same without copying the output: this returns a part of its own memory. `input` then starts behind what has been
+    /// read. `None` means that all of it has been read, and that everything has come out that has to.
+    pub fn next_chunk(&mut self, input: &mut &[u8], flush: Flush) -> Result<Option<&[u8]>, CompressError> {
+        let p = self.compress(input, &mut [], flush)?;
+        *input = &input[p.read..];
+        let at = replace(&mut self.place.at, self.place.to);
+        Ok((p.status == Status::NeedsOutput).then(|| self.written(at)))
+    }
+
+    /// The stream has ended, and all of it has come out.
+    pub fn is_done(&self) -> bool {
+        self.place.flushed == Some(Flush::Finish) && self.place.at == self.place.to
+    }
+
+    /// The end of `out` from here on
+    fn written(&self, at: usize) -> &[u8] {
+        self.out.get(at..self.place.to).unwrap_or_default()
+    }
+    /// The output that hasn't been handed out
+    pub(super) fn pending(&self) -> &[u8] {
+        self.written(self.place.at)
+    }
+    /// So many bytes of it have been handed out.
+    #[cfg(feature = "std")]
+    pub(super) fn consume(&mut self, bytes: usize) {
+        self.place.at += bytes.min(self.place.to - self.place.at);
+    }
+
+    /// With this much room, a single call of [`compress`](Self::compress) reads `len` bytes and writes everything, with any
+    /// `flush`.
+    pub fn compress_bound(&self, len: usize) -> usize {
+        room(len.saturating_add(self.waiting.end - self.waiting.from)).saturating_add(self.place.to - self.place.at)
+    }
+
+    /// Reads up to a segment, and compresses it if it is complete, or if `flush` asks for that. Everything from before has to
+    /// be handed out. If `output` has enough room for sure, the result goes there. Returns how many bytes that are.
+    fn advance(&mut self, input: &mut &[u8], mut flush: Flush, output: &mut [u8]) -> Result<usize, CompressError> {
+        let StreamCompressor { compressor, waiting, out, place } = self;
+        place.flushed.take().ok_or(NoMemory)?; // If there is an error below, it stays `None`.
+        let (now, rest) = input.split_at(input.len().min(waiting.from + SEGMENT - waiting.end));
+        waiting.append(now).ok_or(NoMemory)?;
+        *input = rest;
+        if !rest.is_empty() {
+            flush = Flush::None;
+        } else if flush == Flush::None {
+            place.flushed = Some(flush);
+            return Ok(0);
+        }
+        let segment = waiting.segment(flush == Flush::Finish);
+        let room = room(segment.input.len() - segment.from);
+        let direct = output.len() >= room;
+        let to = if direct { output } else { grow(out, at_least(room, self::room(SEGMENT))).ok_or(NoMemory)? };
+        place.segment(compressor, segment, flush, to)?;
+        let n = place.written();
+        waiting.from = waiting.end;
+        if flush == Flush::Full {
+            waiting.forget();
+        }
+        (place.at, place.to) = (0, if direct { 0 } else { n });
+        Ok(n - place.to)
+    }
+}
+
+/// Short streams get buffers of this size.
+const SHORT: usize = 1 << 14;
+/// The size of a buffer that needs so many bytes, and never more than `most`
+fn at_least(need: usize, most: usize) -> usize {
+    if need <= SHORT { SHORT } else { most }
+}
+
+impl Waiting {
+    /// Nothing refers to anything before this.
+    fn forget(&mut self) {
+        (self.from, self.end, self.base) = (0, 0, 0);
+    }
+
+    /// Adds these bytes, for which there has to be room in the segment. `None` if memory runs out
+    fn append(&mut self, new: &[u8]) -> Option<()> {
+        if self.from >= 2 * HISTORY || self.from > HISTORY && self.end + new.len() + PADDING > self.data.len() {
+            // What is still needed moves to the front. So it doesn't depend on the caller's pieces how long a segment gets, and
+            // a stream of short messages only uses two thirds of the memory.
+            let start = self.from - HISTORY;
+            self.data.copy_within(start..self.end, 0);
+            (self.from, self.end, self.base) = (HISTORY, self.end - start, self.base.wrapping_add(start));
+        }
+        let end = self.end + new.len();
+        let data = grow(&mut self.data, at_least(end + PADDING, HISTORY + SEGMENT + PADDING))?;
+        data[self.end..end].copy_from_slice(new);
+        (self.end, self.used) = (end, end.max(self.used));
+        Some(())
+    }
+
+    /// Everything that waits
+    fn segment(&mut self, last: bool) -> Segment<'_> {
+        // The finders may look at what is behind the end, so without this, the output would depend on what was there before.
+        self.data[self.end..self.used].fill(0);
+        self.used = self.end;
+        let Waiting { ref data, from, end, base, .. } = *self;
+        Segment { input: &data[..end], padded: data, from, base, last, known: false }
+    }
+}
+
+impl Place {
+    /// The start of a stream
+    pub(super) fn new(format: Format) -> Place {
+        Place {
+            format,
+            dictionary: None,
+            flushed: Some(Flush::None),
+            sum: (format == Format::Zlib) as u32, // of nothing
+            size: 0,
+            at: 0,
+            to: 0,
+            bits: Bits::default(),
+        }
+    }
+
+    /// Compresses a segment, with what has to be in front of it and behind it. [`written`](Self::written) says how large that is.
+    pub(super) fn segment(
+        &mut self,
+        compressor: &mut Compressor,
+        segment: Segment,
+        flush: Flush,
+        output: &mut [u8],
+    ) -> Result<(), CompressError> {
+        let mut out = BitWriter::after(output, self.bits);
+        if self.bits.size == 0 {
+            self.begin(compressor.level, &mut out);
+        }
+        let new = &segment.input[segment.from..];
+        self.size = self.size.wrapping_add(new.len() as u32);
+        if self.format != Format::Raw {
+            self.sum = if self.format == Format::Zlib { adler32 } else { crc32 }(self.sum, new);
+        }
+        compressor.segment(segment, &mut out)?;
+        match flush {
+            Flush::None => {}
+            Flush::Sync | Flush::Full => out.put_stored(false, 0),
+            Flush::Finish => {
+                let sum = if self.format == Format::Zlib { self.sum.swap_bytes() } else { self.sum };
+                let end = (sum as u64 | (self.size as u64) << 32).to_le_bytes();
+                out.put_bytes(&end[..4 * self.format as usize]);
+            }
+        }
+        out.fits()?;
+        (self.bits, self.flushed) = (out.bits(), Some(flush));
+        Ok(())
+    }
+
+    /// How many bytes of the last segment's output are complete
+    pub(super) fn written(&self) -> usize {
+        (self.bits.size / 8) as usize
+    }
+
+    /// Writes what comes in front of the compressed data.
+    fn begin(&self, level: u32, out: &mut BitWriter) {
+        let mut header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]; // gzip's. 255 is an unknown operating system.
+        let size = match self.format {
+            Format::Raw => 0,
+            Format::Gzip => 10,
+            Format::Zlib => {
+                let (named, id) = (self.dictionary.is_some(), self.dictionary.unwrap_or(0));
+                // How hard the compressor has tried, from 0 to 3. Two bits for each level give what zlib writes for that.
+                let tried = 0xffff_e550_u32.wrapping_shr(2 * level) & 3;
+                // The second byte for each of these, and then with a dictionary. With the first one, it's a multiple of 31.
+                let flags = 0xf9bb_7d3f_da9c_5e01_u64.wrapping_shr(8 * tried + 32 * named as u32);
+                [header[0], header[1]] = [0x78, flags as u8];
+                header[2..6].copy_from_slice(&id.to_be_bytes());
+                2 + 4 * named as usize
+            }
+        };
+        out.put_bytes(&header[..size]);
+    }
+}

@@ -2,10 +2,11 @@
 use super::super::batches::REACH;
 use super::super::bits::BitWriter;
 use super::super::block::{HISTORY, Memory};
-use super::super::tests::{Random, check, mixed_input, random_case};
+use super::super::tests::{Random, check, mixed_input, old_positions, random_case};
 use super::super::{ALONE, Compressor, compress_bound};
 use super::*;
 use crate::Format;
+use crate::mem::{Junk, spoil};
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
@@ -58,6 +59,19 @@ fn noise(r: &mut Random, size: usize) -> Vec<u8> {
     (0..size).map(|_| r.next() as u8).collect()
 }
 
+impl FastAvx2 {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastAvx2 { table, used, lists, space } = self;
+        let order = lists.order;
+        spoil(lists, junk);
+        space.spoil(junk);
+        lists.order = order;
+        lists.start[..AHEAD].fill(0);
+        old_positions(table, used, POSITION_BITS, ROUND, junk);
+    }
+}
+
 /// How often to do something, and how often in Miri
 fn times(all: usize, miri: usize) -> usize {
     if cfg!(miri) { miri } else { all }
@@ -84,11 +98,12 @@ fn like_plain() {
         let step = seed as usize / 5 % 3 + 1;
         fast.table.fill(0);
         slow.table.fill(0);
-        for lists in [&mut fast.lists, &mut slow.lists] {
-            lists.long = seed % 4 == 0;
-        }
+        fast.lists.long = seed % 4 == 0;
         let mut output = vec![0; compress_bound(Format::Raw, input.len())];
+        let mut r = Random(seed);
         let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
+            // Some batches are done like tables of numbers, whatever they are.
+            let b = &Batch { table: b.table || r.below(4) == 0, ..*b };
             let what = format!("seed {seed}, step {}, batch at {} of {}", step, b.base + b.from, input.len());
             avx2::compare_with_plain(
                 cpu,
@@ -102,7 +117,7 @@ fn like_plain() {
         };
         let mut out = BitWriter::new(&mut output);
         let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        batches::compress(&mut stream, &mut space, &mut passes).unwrap();
+        batches::compress(step == 1, &mut stream, &mut space, &mut passes).unwrap();
         let n = stream.finish();
         check(&output[..n], &input, &format!("seed {seed}"));
     }
