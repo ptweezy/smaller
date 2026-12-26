@@ -27,6 +27,8 @@ How many times as fast zmash is as the best other library, on each CPU. "Best ot
 | High levels, as small as libdeflate -10 to -12 | 2× (planned) |
 | Smallest output | smaller than ECT's, several times as fast (planned) |
 | CRC-32, 1 MB, on Zen 5 | 1.5× |
+| Checksums of messages with 1 to 64 bytes, at random | 2× |
+| Checksums of messages with 1 to 1024 bytes, at random | 1.2× |
 | All other checksums | more than a tie |
 
 ### Speed and size of every level
@@ -222,13 +224,13 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 
 ### 6. Checksums
 
-**CRC-32 on x86-64** folds with carry-less multiplications, on 16, 32 or 64 bytes at a time, whatever the CPU has. The message is cut so that it ends in whole vectors, and the bytes before them go into the first one with a single multiplication by a power of x for their number, so no input has a tail. Up to 256 bytes move onto the vector after them at once, each vector with the keys for its own distance, so that none waits for another.
+**CRC-32 on x86-64** folds with carry-less multiplications, on 16, 32 or 64 bytes at a time, whatever the CPU has. The message is cut so that it ends in whole vectors, and the bytes before them go into the first one with a single multiplication by a power of x for their number, so no input has a tail. With AVX-512, a load with a mask puts them at the end of a vector instead, so inputs of 2 to 64 bytes all take the same way, without a branch that depends on their length. The state from the bytes before the message moves by itself and only joins at the end. So a call that waits for the result of the last one doesn't have to wait for all of its multiplications. Up to 256 bytes move onto the vector after them at once, each vector with the keys for its own distance, so that none waits for another.
 
-**On 64-bit ARM**, there are two ways at once: ARM's own cores take eight bytes per cycle with a chain of CRC32 instructions, and fold as many with multiplications, in other units. So one loop does both, for every other block of 64 bytes, and reaches 13 bytes per cycle on a Neoverse N2 or V3. Apple's cores start four multiplications per cycle, so there the loop only folds, with sixteen sums.
+**On 64-bit ARM**, a chain of CRC32 instructions takes eight bytes per cycle, and ARM's own cores fold as many with multiplications, in other units. So from 225 bytes on, one loop does both. Of each 128 bytes, the last 64 are folded, and the chain takes the others. The chain alone takes what is more than whole rounds, in short inputs first, so that it overlaps with the first rounds. From 4 KB on, it's 64 of each 160 bytes, because a Neoverse V3 can start two multiplications per cycle. Cores without the SHA-3 instructions, like the Cortex-A76 of a Raspberry Pi 5, start only one and run up to four instructions per cycle. They keep 128 bytes for all long inputs, and the chain alone takes up to 479. A loop of up to eight instructions has to lie within 32 bytes of code there, or each round takes a cycle more, so the short loops of both checksums begin at a multiple of 32 bytes. Apple's cores start four multiplications per cycle, but an instruction of the chain takes them three. So there, everything from 17 bytes on is folded, up to 16 chunks side by side, and in long inputs, one of five blocks goes through the unit for CRC32, which has time for it.
 
-**Adler-32** adds up bytes, and bytes times their place in a block, with the dot product instructions of the CPU if it has some. It also ends in whole blocks.
+**Adler-32** adds up bytes, and bytes times their place in a block, with the dot product instructions of the CPU if it has some. It also ends in whole blocks, and the bytes before them are a block with zeros in it. On x86-64, no branch depends on the length up to 64 bytes, and with AVX-512 up to 256, so that lengths at random cause hardly any wrong guesses. There, four loads with masks get whatever there is. The numbers that the masks come from are the weights of the bytes at the same time.
 
-**CPUs without such instructions** use small tables for short inputs of CRC-32. From 48 bytes on, they fold with shifts and XORs alone, because the polynomial has a multiple with only five terms.
+**CPUs without such instructions** use small tables for short inputs of CRC-32. From 48 bytes on, they fold with shifts and XORs alone, because the polynomial has a multiple with only five terms. From 1 KB on, they use the eighth power of that multiple. Its terms are whole bytes apart, so it needs no shifts at all.
 
 ## What is planned
 
@@ -247,11 +249,11 @@ The block encoder decides which finder is at work. It knows how many bytes a lit
 - **Language**: Rust, without dependencies and without its standard library. It needs Rust 1.100 or newer, because recent versions can do more without unsafe code. A thin layer (`capi/`) makes a C library out of it.
 - **Unsafe code** is denied by default. Most code gets by without it at no cost: arrays of a fixed size with an index that can't be too large, one check in front of a loop instead of one inside, and small wrappers for SIMD loads and stores. What remains is in a few small modules with safe interfaces.
 - **CPU support**: every solution should work on as many CPUs as possible. So each part has a good version in plain code for all of them, including 32-bit and big-endian ones, and versions for the instructions that most CPUs have (AVX2, NEON). The best one is chosen at run time.
-- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. **The goal is at most 78 KB of code and read-only data on x86-64 and 61 KB on 64-bit ARM**, with all levels and decompression in pieces. zmash has 76 KB and 57 KB. Decompression in pieces and the highest levels are still to come, so all parts are being made smaller.
+- **Binary size** isn't the primary goal, but a priority. With everything in it, the library has to stay smaller than libdeflate, ISA-L and zlib, the libraries that are most like it, and it may only grow where that clearly pays off in speed or output size. **The goal is at most 78 KB of code and read-only data on x86-64 and 61 KB on 64-bit ARM**, with all levels and decompression in pieces. zmash has 75 KB and 58 KB. Decompression in pieces and the highest levels are still to come, so all parts are being made smaller.
 
   | KB of code and read-only data | x86-64 | 64-bit ARM |
   |---|---:|---:|
-  | zmash | 76 | 57 |
+  | zmash | 75 | 58 |
   | libdeflate 1.25, its own settings with gcc | 78 | 58 |
   | libdeflate, newest source, its own settings with gcc | 90 | 62 |
   | libdeflate 1.23 in Ubuntu 26.04 (for newer CPUs) | 79 (73) | 61 |

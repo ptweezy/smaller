@@ -21,34 +21,38 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | 2 | Compression, 1 KB: others are faster, with larger output | EPYC 7763 | **0.30×** | a win | ISA-L -0, ratio 1.40 | every CPU |
 | 3 | Decompression, files of 1 MB | Cortex-A72 | **0.77×** | 1.7× | libdeflate | every CPU |
 | 4 | Decompression, 64 KB | Cortex-A72 | **0.78×** | 1.7× | libdeflate | 11 of 13 CPUs |
-| 5 | Checksums, CRC-32, 64 bytes | Apple M1 | **0.54×** | a win | zlib-ng | 7 of 13 CPUs |
-| 6 | Compression, 4 KB: others are faster, with larger output | Cortex-A72 | **0.55×** | a win | libslz -1, ratio 1.52 | every CPU |
-| 7 | Decompression, 4 KB | Cortex-A72 | **0.81×** | 1.5× | libdeflate + PRs | every CPU |
-| 8 | Compression, 4 KB, level 1 | Cortex-A72 | **0.81×** | 1.5× | libdeflate + PRs -1 | every CPU |
-| 9 | Compression, files of 1 MB: others are faster, with larger output | Cortex-A72 | **0.68×** | a win | libslz -1, ratio 1.89 | 5 of 13 CPUs |
-| 10 | Checksums, CRC-32, 1 KB | Core i7-8700B | **0.77×** | a win | ISA-L | 9 of 13 CPUs |
-| 11 | Checksums, Adler-32, 64 bytes | Cortex-A72 | **0.77×** | a win | ISA-L | 10 of 13 CPUs |
-| 12 | Checksums, CRC-32, 1 MB | Core i7-8700B | **0.81×** | a win | ISA-L | 10 of 13 CPUs |
-| 13 | Checksums, Adler-32, 1 KB | Ryzen 7 9800X3D | **0.84×** | a win | zlib-ng | 10 of 13 CPUs |
-| 14 | Checksums, Adler-32, 1 MB | Ryzen 7 9800X3D | **0.96×** | a win | libdeflate | 5 of 13 CPUs |
+| 5 | Compression, 4 KB: others are faster, with larger output | Cortex-A72 | **0.55×** | a win | libslz -1, ratio 1.52 | every CPU |
+| 6 | Decompression, 4 KB | Cortex-A72 | **0.81×** | 1.5× | libdeflate + PRs | every CPU |
+| 7 | Compression, 4 KB, level 1 | Cortex-A72 | **0.81×** | 1.5× | libdeflate + PRs -1 | every CPU |
+| 8 | Compression, files of 1 MB: others are faster, with larger output | Cortex-A72 | **0.68×** | a win | libslz -1, ratio 1.89 | 5 of 13 CPUs |
+| 9 | Checksums, CRC-32, 64 bytes | Cortex-A76 | **0.77×** | a win | zlib-ng | Cortex-A72, Apple M4, Apple M1 |
+| 10 | Checksums, Adler-32, 64 bytes | Cortex-A72 | **0.79×** | a win | ISA-L | Core i5-12400T, Cortex-A76, Apple M1 |
+| 11 | Checksums, CRC-32, 1 KB | Cortex-A72 | **0.89×** | a win | ISA-L | 5 of 13 CPUs |
+| 12 | Checksums, CRC-32, 1 MB | Cortex-A72 | **0.92×** | a win | zlib | Ryzen 7 9800X3D, Apple M1, Core i5-12400T |
+| 13 | Checksums, Adler-32, 1 KB | Cortex-A72 | **0.96×** | a win | libdeflate | Core i5-12400T, Cortex-A76, Ryzen 7 9800X3D |
 
 ### Ties: within 3% of the best other library
 
 | | What | Where it is worst | Now | Goal | Best other library there | Below the goal on |
 |---:|---|---|---:|---:|---|---|
-| 15 | Decompression, 1 KB | Core i7-8700B | **0.99×** | 1.5× | libdeflate + PRs | every CPU |
-| 16 | Compression, 256 bytes, level 1 | Cortex-A72 | **1.02×** | 1.5× | libdeflate + PRs -1 | every CPU |
+| 14 | Decompression, 1 KB | Core i7-8700B | **0.99×** | 1.5× | libdeflate + PRs | every CPU |
+| 15 | Compression, 256 bytes, level 1 | Cortex-A72 | **1.02×** | 1.5× | libdeflate + PRs -1 | every CPU |
+| 16 | Checksums, Adler-32, 1 to 1024 bytes | Core i5-12400T | **1.03×** | 1.2× | libdeflate | Cortex-A72 |
+| 17 | Checksums, Adler-32, 1 MB | Cortex-A72 | **0.99×** | a win | libdeflate | only there |
 
 ### Wins that are below the goal
 
-<details><summary>4 of them</summary>
+<details><summary>7 of them</summary>
 
 | | What | Where it is worst | Now | Goal | Best other library there | Below the goal on |
 |---:|---|---|---:|---:|---|---|
-| 17 | Compression, 64 bytes, level 1 | Ryzen 7 9800X3D | **1.72×** | 5× | libdeflate + PRs -1 | every CPU |
-| 18 | Compression, 64 bytes, level 8 | Ryzen 7 9800X3D | **1.78×** | 5× | libdeflate + PRs -1 | every CPU |
-| 19 | Decompression, 256 bytes | Core i7-8700B | **1.32×** | 1.5× | libdeflate + PRs | 5 of 13 CPUs |
-| 20 | Decompression, 64 bytes | Core i7-8700B | **1.48×** | 1.5× | libdeflate | only there |
+| 18 | Compression, 64 bytes, level 1 | Ryzen 7 9800X3D | **1.72×** | 5× | libdeflate + PRs -1 | every CPU |
+| 19 | Compression, 64 bytes, level 8 | Ryzen 7 9800X3D | **1.78×** | 5× | libdeflate + PRs -1 | every CPU |
+| 20 | Checksums, CRC-32, 1 to 64 bytes | Cortex-A72 | **1.18×** | 2× | dougallj's zlib | Core i5-12400T, Cortex-A76 |
+| 21 | Checksums, Adler-32, 1 to 64 bytes | Ryzen 7 9800X3D | **1.22×** | 2× | libdeflate | Cortex-A72, Cortex-A76, Core i5-12400T |
+| 22 | Decompression, 256 bytes | Core i7-8700B | **1.32×** | 1.5× | libdeflate + PRs | 5 of 13 CPUs |
+| 23 | Checksums, CRC-32, 1 to 1024 bytes | Cortex-A76 | **1.09×** | 1.2× | dougallj's zlib | Cortex-A72 |
+| 24 | Decompression, 64 bytes | Core i7-8700B | **1.48×** | 1.5× | libdeflate | only there |
 
 </details>
 <!-- end -->
@@ -63,7 +67,7 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | What | Now | Goal |
 |---|---|---|
 | Smallest output, files of 1 MB | a ratio of 2.883 at level 8 | more than ECT, which has 2.943 with -9, and 2.946 with its strongest settings |
-| Size of the library, x86-64 | 76 KB | at most 78 KB with everything that is planned |
+| Size of the library, x86-64 | 75 KB | at most 78 KB with everything that is planned |
 | Size of the library, macOS | 59 KB | less than libdeflate, which has 52 KB |
 | Decompression in pieces | planned | faster than ISA-L and zlib-ng |
 
@@ -110,12 +114,16 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | 256 bytes, level 8 | smallest | smallest | smallest | smallest | smallest | smallest | smallest |
 | 64 bytes, level 8 | 1.78× | 1.79× | 1.88× | 1.84× | 1.86× | 1.78× | 1.94× |
 | **Checksums** |  |  |  |  |  |  |  |
-| CRC-32, 1 MB | 1.00× | 1.00× | 1.00× | 1.00× | 1.00× | **0.97×** | **0.81×** |
-| CRC-32, 1 KB | 1.05× | 1.03× | 1.00× | 0.99× | 1.02× | **0.97×** | **0.77×** |
-| CRC-32, 64 bytes | 1.16× | 1.18× | 1.26× | 1.05× | 1.32× | 1.29× | **0.75×** |
-| Adler-32, 1 MB | **0.96×** | 1.13× | 1.02× | 1.00× | 1.26× | 0.98× | 1.12× |
-| Adler-32, 1 KB | **0.84×** | 1.02× | 1.03× | 0.97× | 0.99× | **0.89×** | 1.07× |
-| Adler-32, 64 bytes | **0.94×** | **0.78×** | 1.06× | 1.02× | **0.83×** | 1.00× | 1.00× |
+| CRC-32, 1 MB | 1.00× | - | - | - | 1.00× | - | - |
+| CRC-32, 1 KB | 1.03× | - | - | - | 1.02× | - | - |
+| CRC-32, 64 bytes | 1.24× | - | - | - | 1.09× | - | - |
+| CRC-32, 1 to 1024 bytes | 1.35× | - | - | - | 1.25× | - | - |
+| CRC-32, 1 to 64 bytes | 2.82× | - | - | - | 1.23× | - | - |
+| Adler-32, 1 MB | 1.03× | - | - | - | 1.23× | - | - |
+| Adler-32, 1 KB | 1.00× | - | - | - | 0.99× | - | - |
+| Adler-32, 64 bytes | 1.09× | - | - | - | **0.96×** | - | - |
+| Adler-32, 1 to 1024 bytes | 1.43× | - | - | - | 1.03× | - | - |
+| Adler-32, 1 to 64 bytes | 1.22× | - | - | - | 1.87× | - | - |
 
 | Times as fast as the best other library | Apple M4 | Apple M1 | Neoverse V3 | Neoverse N2 | Cortex-A76 | Cortex-A72 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -145,12 +153,16 @@ Everything that is below [its goal](docs/design.md#where-it-stands) on any CPU: 
 | 256 bytes, level 8 | smallest | smallest | smallest | smallest | smallest | smallest |
 | 64 bytes, level 8 | 2.08× | 2.03× | 1.81× | 1.89× | 2.05× | 1.91× |
 | **Checksums** |  |  |  |  |  |  |
-| CRC-32, 1 MB | 1.05× | **0.96×** | **0.94×** | 1.51× | 1.44× | **0.96×** |
-| CRC-32, 1 KB | **0.93×** | **0.89×** | 1.17× | 1.23× | 1.09× | **0.86×** |
-| CRC-32, 64 bytes | **0.74×** | **0.54×** | **0.89×** | **0.71×** | **0.90×** | **0.82×** |
-| Adler-32, 1 MB | 1.38× | 1.37× | 1.35× | 1.27× | 1.27× | 1.00× |
-| Adler-32, 1 KB | 1.15× | 1.00× | 1.27× | 1.03× | 0.99× | **0.94×** |
-| Adler-32, 64 bytes | 1.04× | 1.00× | 1.17× | 1.03× | 0.97× | **0.77×** |
+| CRC-32, 1 MB | 1.09× | 0.99× | - | - | 1.43× | **0.92×** |
+| CRC-32, 1 KB | 0.99× | **0.90×** | - | - | 1.07× | **0.89×** |
+| CRC-32, 64 bytes | **0.89×** | **0.90×** | - | - | **0.77×** | **0.89×** |
+| CRC-32, 1 to 1024 bytes | 1.62× | 1.55× | - | - | 1.09× | 1.11× |
+| CRC-32, 1 to 64 bytes | 2.74× | 2.52× | - | - | 1.37× | 1.18× |
+| Adler-32, 1 MB | 1.38× | 1.37× | - | - | 1.26× | 0.99× |
+| Adler-32, 1 KB | 1.13× | 1.04× | - | - | 1.00× | **0.96×** |
+| Adler-32, 64 bytes | 1.16× | 1.00× | - | - | 0.98× | **0.79×** |
+| Adler-32, 1 to 1024 bytes | 1.46× | 1.43× | - | - | 1.33× | 1.13× |
+| Adler-32, 1 to 64 bytes | 2.05× | 2.04× | - | - | 1.87× | 1.40× |
 <!-- end -->
 
 </details>
@@ -278,6 +290,8 @@ Files of 1 MB, compressed by zlib -6:
 | Cortex-A76 | A76 | Raspberry Pi 5 | NEON |
 | Cortex-A72 | A72 | Raspberry Pi 4 | NEON |
 <!-- end -->
+
+**Sizes at random.** If all messages have the same size, a CPU learns when each one ends, and never guesses wrong. That flatters every checksum. Real messages have different sizes, so there are also tests with 1 to 64 and 1 to 1024 bytes at random, in another order in each round. The servers and the Core i7 still have to time the checksums, so there is a dash.
 
 Not measured here: CPUs without AVX2 or NEON, large files, other kinds of data, and libraries that are rarely the fastest, such as zlib-rs, miniz_oxide and QPL.
 
