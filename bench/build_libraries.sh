@@ -14,7 +14,9 @@ NASM=$(PATH="${NASM_DIR:-/nonexistent}:$PATH" command -v nasm) || NASM=${NASM_DI
 [ -f "$NASM" ] && NASM_DIR=$(dirname "$NASM")
 case $TAG in clang*) CC=clang CXX=clang++;; *) CC=gcc CXX=g++;; esac
 NAT=; case $TAG in gccn | clangn) NAT=-march=native;; esac
-[ "$OS" = Darwin ] && { CC=clang; CXX=clang++; [ -n "$NAT" ] && NAT=-mcpu=native; }
+[ "$OS" = Darwin ] && CC=clang CXX=clang++
+# On ARM, Clang takes the CPU's name and most of its features from -mcpu only.
+case $ARCH in arm64 | aarch64) NAT=${NAT:+-mcpu=native};; esac
 OPT= RUSTOPT=; case $TAG in *-O?) OPT="-${TAG##*-} -ffunction-sections -fdata-sections -DNDEBUG" RUSTOPT=-Copt-level=${TAG##*-O};; esac
 F="${OPT:--O3} -fPIC $NAT"
 if [ "$OS" = Darwin ]; then SO=dylib; LD="-dynamiclib -Wl,-exported_symbol,_library_get"; else SO=so; LD="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections"; fi
