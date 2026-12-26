@@ -181,6 +181,8 @@ pub(crate) struct Segment<'a> {
     pub(crate) padded: &'a [u8],
     /// If this is 0, then nothing may be left of what a match finder knows. Otherwise, it has seen everything before.
     pub(crate) from: usize,
+    /// So many bytes in front of that aren't in the output yet, because they are going to be stored.
+    pub(crate) unwritten: usize,
     /// The position of `input` in the stream. Tables have positions in the stream, so that they stay right when the input
     /// comes from somewhere else in the next segment.
     pub(crate) base: usize,
@@ -193,7 +195,7 @@ pub(crate) struct Segment<'a> {
 impl<'a> Segment<'a> {
     /// A stream that is there from the start to the end
     pub(crate) fn whole(input: &'a [u8]) -> Segment<'a> {
-        Segment { input, padded: input, from: 0, base: 0, last: true, known: false }
+        Segment { input, padded: input, from: 0, unwritten: 0, base: 0, last: true, known: false }
     }
 }
 
@@ -224,7 +226,7 @@ pub(crate) struct Stream<'a, 'o> {
     start: u64,
     /// How much of the input is in blocks that are written. What is between this and the first piece is going to be stored,
     /// in blocks as large as possible.
-    written: usize,
+    pub(crate) written: usize,
     /// So many pieces wait, in the order of the input. The next one starts where they end.
     waiting: usize,
     pieces: &'a mut [Piece; PIECES],
@@ -250,8 +252,8 @@ impl<'a, 'o> Stream<'a, 'o> {
     ) -> Option<Stream<'a, 'o>> {
         let Work { pieces, scratch } = get(work)?;
         let (learns, price) = (false, 900);
-        let (start, written) = (out.position(), segment.from);
-        (pieces[0].at, pieces[0].word) = (written, 0);
+        let (start, written) = (out.position(), segment.from - segment.unwritten);
+        (pieces[0].at, pieces[0].word) = (segment.from, 0);
         Some(Stream {
             segment,
             out,
@@ -280,6 +282,9 @@ impl<'a, 'o> Stream<'a, 'o> {
         debug_assert!(end - at <= BLOCK_MAX);
         let mut maker = Maker::new(self.segment.padded, [at, end], matches);
         loop {
+            if by_chance(4) {
+                self.write(true);
+            }
             if self.waiting == PIECES - 1
                 || self.pieces[self.waiting % PIECES].word as usize + most_words(end - maker.at) > CAPACITY
             {
@@ -289,6 +294,7 @@ impl<'a, 'o> Stream<'a, 'o> {
             // In a dictionary, only the symbols can be of interest.
             let known = self.segment.known;
             let [done, long] = if known && !self.learns { [true; 2] } else { self.take(&mut maker) };
+            let long = long ^ by_chance(4);
             if known {
                 (self.pieces[0].at, self.written) = (end, end);
                 break;
@@ -297,9 +303,9 @@ impl<'a, 'o> Stream<'a, 'o> {
             // It does the same piece again.
             if long != self.long && self.segment.input.len() - end > 1 << 14 {
                 if !long {
-                    // For this one, the segment ends here.
-                    (self.segment.input, self.segment.last) = (&self.segment.input[..self.at()], false);
+                    // For this one, the segment ends here. What is going to be stored is left to the next one.
                     self.write(true);
+                    (self.segment.input, self.segment.last) = (&self.segment.input[..self.at()], false);
                 }
                 self.long = long;
                 break;
@@ -435,8 +441,10 @@ impl<'a, 'o> Stream<'a, 'o> {
         let start = self.out.position();
         let coded = start + self.stored_size(from, false) + bits;
         let stored = start + self.stored_size(end, last);
-        // Even if everything after this block gets stored, it all has to stay below the limit.
-        let limit = self.start + (end - self.segment.from) as u64 * 8;
+        // Even if everything after this block gets stored, it all has to stay below the limit. Stored, the bytes up to here would take
+        // so many bits at least.
+        let bytes = end - self.segment.from + self.segment.unwritten;
+        let limit = self.start + bytes as u64 * 8 + (bytes / STORED_MAX) as u64 * 40;
         let coded_is_less = coded < stored && (coded <= limit || done);
         if coded_is_less || done {
             // Everything in front of this block, or this one, too
@@ -561,6 +569,24 @@ fn stored_size(position: u64, len: usize, last: bool) -> u64 {
     let blocks = (len as u64).div_ceil(STORED_MAX as u64).max(last as u64);
     let to_whole_byte = (position + 3).wrapping_neg() % 8;
     len as u64 * 8 + if blocks == 0 { 0 } else { 3 + to_whole_byte + 32 + (blocks - 1) * 40 }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A random number if blocks have to end, and match finders to take turns, at random places. With 0, they don't.
+    pub(crate) static CHANCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// This is true for one of `n` calls in unit tests that have set `CHANCE`, and otherwise never.
+#[inline(always)]
+#[allow(unused_variables)]
+fn by_chance(n: u64) -> bool {
+    #[cfg(test)]
+    if CHANCE.get() != 0 {
+        CHANCE.set(CHANCE.get().wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1) | 1 << 63);
+        return CHANCE.get() >> 33 & 0x3fff_ffff < 0x4000_0000 / n;
+    }
+    false
 }
 
 /// Appends stored blocks.

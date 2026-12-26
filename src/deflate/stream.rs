@@ -305,7 +305,7 @@ impl Waiting {
         self.data[self.end..self.used].fill(0);
         self.used = self.end;
         let Waiting { ref data, from, end, base, .. } = *self;
-        Segment { input: &data[..end], padded: data, from, base, last, known: false }
+        Segment { input: &data[..end], padded: data, from, unwritten: 0, base, last, known: false }
     }
 }
 

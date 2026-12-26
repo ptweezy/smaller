@@ -376,6 +376,7 @@ impl Compressor {
         if stream.long {
             get(repeats).ok_or(NoMemory)?.compress(!*long, level, stream)?;
             rest.from = stream.segment.input.len();
+            rest.unwritten = rest.from - stream.written;
             *long = rest.from == end;
             if !*long {
                 *least = least.saturating_mul(2);

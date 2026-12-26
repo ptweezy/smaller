@@ -510,7 +510,7 @@ fn in_segments(c: &mut Compressor, input: &[u8], ends: &[usize], forget: &[usize
         let last = i + 1 == ends.len();
         let (input, padded) = (&memory[..to - first], &memory[..]);
         let base = first - start + skipped;
-        let segment = Segment { input, padded, from: from - first, base, last, known: false };
+        let segment = Segment { input, padded, from: from - first, unwritten: 0, base, last, known: false };
         let len = to - from;
         let room = (bits.size % 8).div_ceil(8) as usize + len + 5 * len.div_ceil(STORED_MAX).max(last as usize);
         let whole = out.len() - (bits.size % 8 != 0) as usize;
@@ -601,6 +601,53 @@ fn long_matches() {
     }
     let packed = in_segments(&mut Compressor::new(2).unwrap(), &input, &[36_100, 38_100, input.len()], &[], &mut r);
     check(&packed, &input, "long matches");
+}
+
+/// Blocks end and finders take turns at random places, whatever the data is like: nothing gets lost, and there is always enough
+/// room for the output.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long, and finders_in_turn runs the same code")]
+fn finders_by_chance() {
+    for_all_levels(|level, mut c| {
+        for seed in seeds(level) {
+            let (mut r, mut input) = (Random::new(seed), Vec::<u8>::new());
+            let noise = 150_000;
+            while input.len() < 400_000 {
+                input.extend((0..r.size(noise)).map(|_| r.next() as u8));
+                match r.below(3) {
+                    0 => input.extend((0..r.size(noise)).map(|_| b"etaoin shrdlu"[r.below(13)])),
+                    1 => {
+                        // So few short matches that it's hardly worth a block
+                        for _ in 0..r.size(noise) / 200 {
+                            let from = input.len().saturating_sub(r.size(20_000));
+                            input.extend_from_within(from..input.len().min(from + r.size(8)));
+                            input.extend((0..r.below(200)).map(|_| r.next() as u8));
+                        }
+                    }
+                    _ => {
+                        let end = input.len() + r.size(noise);
+                        while input.len() < end {
+                            let from = input.len().saturating_sub(r.size(32768));
+                            input.extend_from_within(from..input.len().min(from + r.size(400)));
+                            input.push(r.next() as u8);
+                        }
+                    }
+                }
+            }
+            // A whole number of stored blocks of the largest size leaves the least room.
+            if r.below(3) == 0 {
+                input.truncate(input.len() / 65535 * 65535);
+            }
+            let what = format!("level {level}, seed {seed}");
+            block::CHANCE.set(seed << 20 | 1 << 63);
+            let mut packed = vec![0; compress_bound(Format::Raw, input.len())];
+            let len = c.compress(Format::Raw, &input, &mut packed).expect(&what);
+            check(&packed[..len], &input, &what);
+            let ends = [r.size(input.len()), input.len()];
+            check(&in_segments(&mut c, &input, &ends, &[], &mut r), &input, &format!("{what}, in segments"));
+            block::CHANCE.set(0);
+        }
+    });
 }
 
 /// Long matches and other data in turn, so that one finder takes over from another one again and again
