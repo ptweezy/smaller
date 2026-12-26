@@ -9,18 +9,18 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
         let to = b.limit.min(b.from + BATCH);
         // A short message or the end of the input has few matches in any case. So it gets looked up like others, and says nothing
         // about the batch after it.
-        let (long, short) = (lists.long, to - b.from < BATCH / 2);
-        lists.long &= !short;
+        let short = to - b.from < BATCH / 2;
+        let step = step_for(b, lists.long && !short, step);
         let n = prof!(find, find(step, b, base, to, table, lists));
         if !known {
             let rows = prof!(compare, compare(b, n, lists));
             prof!(choose, choose(cost(b, BATCH), rows, lists));
             prof!(trace, trace(rows, lists));
-            prof!(collect, collect(b, rows, lists, found));
+            let long = prof!(collect, collect(b, rows, lists, found));
+            if !short {
+                lists.long = long;
+            }
             count!(hits, n);
-        }
-        if short {
-            lists.long = long;
         }
         to
     }
@@ -60,18 +60,20 @@ fn all32(v: u32) -> __m256i {
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
 #[cfg_attr(feature = "prof", inline(never))]
 pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, lists: &mut Lists) -> usize {
-    let Lists { start, offset, order, long, new, old, .. } = lists;
-    let step = if *long { LONG } else { step };
+    let Lists { start, offset, new, old, .. } = lists;
+    let orders = &b.constants.orders;
     let steps = all16(step as u16);
     // Where 4 slots have the 4 bytes of up to 3 positions. If there are fewer, the last one is there again.
     let each = _mm256_broadcastsi128_si256(_mm_setr_epi32(0, 0x0101_0101, 0x0202_0202, 0x0303_0303));
-    let x = _mm256_add_epi8(_mm256_mullo_epi16(each, steps), all32(0x0302_0100));
+    // For strings of 3 bytes, a number above 127 stands for a byte that is 0.
+    let places = 0x0302_0100 | (b.table as u32) << 31;
+    let x = _mm256_add_epi8(_mm256_mullo_epi16(each, steps), all32(places));
     let z = _mm256_add_epi8(x, all8((step - 1) as u8));
     let y = _mm256_avg_epu8(x, z); // It rounds up.
     // Where the bytes begin that get compared for each of 8 slots. The numbers 0 to 7 are the start of what leaves 16 bytes where
     // they are.
     let steps = _mm256_castsi256_si128(steps);
-    let starts = _mm_mullo_epi16(_mm_cvtepu8_epi16(load128(&order[255])), steps);
+    let starts = _mm_mullo_epi16(_mm_cvtepu8_epi16(load128(&orders[255])), steps);
     let mut here = _mm_add_epi16(starts, _mm_set1_epi16((b.from + step - 1 - BACK) as i16));
     // The number in the table of the position after the next one of each slot's first one
     let mut third = _mm256_add_epi32(_mm256_cvtepu16_epi32(here), all32(base.wrapping_add((BACK + 3 - step) as u32)));
@@ -88,7 +90,7 @@ pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Tab
             let (x, y) = (_mm256_cmpeq_epi32(bytes, x), _mm256_cmpeq_epi32(bytes, y));
             let place = _mm256_add_epi32(third, _mm256_add_epi32(_mm256_or_si256(x, y), x));
             store256(new, _mm256_add_epi32(_mm256_slli_epi32::<{ POSITION_BITS as i32 }>(bytes), place));
-            store256(hash, _mm256_mullo_epi32(bytes, all32(FACTOR)));
+            store256(hash, _mm256_and_si256(_mm256_mullo_epi32(bytes, all32(FACTOR)), all32(b.hash)));
             third = _mm256_add_epi32(third, all32(8 * step as u32));
             at += 8 * step;
         }
@@ -114,7 +116,7 @@ pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Tab
             let same = _mm_cmpeq_epi16(back, _mm_alignr_epi8::<14>(back, before));
             let good = _mm_andnot_si128(same, _mm_sub_epi16(_mm_setzero_si128(), back));
             let set = _mm_movemask_epi8(_mm_packs_epi16(good, good)) as u8;
-            let order = load128(&order[set as usize]);
+            let order = load128(&orders[set as usize]);
             store128(part_mut::<_, 8, _>(start, hits, AHEAD), _mm_shuffle_epi8(here, order));
             store128(part_mut::<_, 8, _>(offset, hits, 0), _mm_shuffle_epi8(_mm_sub_epi16(here, back), order));
             hits += set.count_ones() as usize;
@@ -285,8 +287,9 @@ pub(super) fn trace(mut row: usize, lists: &mut Lists) {
 /// Does what `plain::collect` does.
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
 #[cfg_attr(feature = "prof", inline(never))]
-pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Found) {
-    let Lists { start: starts, both: ends, offset: offsets, chosen, order, long, open, .. } = lists;
+pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Found) -> bool {
+    let Lists { start: starts, both: ends, offset: offsets, chosen, open, .. } = lists;
+    let orders = &b.constants.orders;
     // Moves those that were chosen to the start of the lists, with their first byte and their end so far, and makes a list of
     // those that may go on
     let (mut n, mut count, mut i, mut from) = (0, 0, 0, 0);
@@ -304,14 +307,14 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         let end = _mm_add_epi16(at, length);
         let offset = load128(part::<_, 8, _>(offsets, i, 0));
         let all = _mm_cmpeq_epi16(length, _mm_set1_epi16(31));
-        let moves = load128(&order[set as usize]);
+        let moves = load128(&orders[set as usize]);
         store128(part_mut::<_, 8, _>(starts, n, AHEAD), _mm_shuffle_epi8(start, moves));
         store128(part_mut::<_, 8, _>(ends, n, 0), _mm_shuffle_epi8(end, moves));
         store128(part_mut::<_, 8, _>(offsets, n, 0), _mm_shuffle_epi8(offset, moves));
         let all = _mm_movemask_epi8(_mm_packs_epi16(_mm_shuffle_epi8(all, moves), all)) as u32;
         let all = _bzhi_u32(all, set.count_ones()) as u8;
-        // The entries of `order` have the numbers in the upper 7 bits, too.
-        let numbers = _mm_srli_epi16::<9>(load128(&order[all as usize]));
+        // Each entry has a number in the upper 7 bits, too.
+        let numbers = _mm_srli_epi16::<9>(load128(&orders[all as usize]));
         store128(part_mut::<_, 8, _>(open, count, 0), _mm_add_epi16(numbers, _mm_set1_epi16(n as i16)));
         count += all.count_ones() as usize;
         n += set.count_ones() as usize;
@@ -354,9 +357,9 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         let most = _mm_max_epu16(_mm_max_epu16(most, _mm_bslli_si128::<8>(most)), done);
         let start = _mm_max_epu16(load128(part::<_, 8, _>(starts, i, AHEAD)), _mm_alignr_epi8::<14>(most, done));
         done = _mm_shuffle_epi8(most, all16(0x0f0e));
-        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_add_epi16(start, all16(MIN_MATCH))), end);
+        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_adds_epu16(start, all16(MIN_MATCH))), end);
         let set = _mm_movemask_epi8(_mm_packs_epi16(good, good)) as u8;
-        let order = load128(&order[set as usize]);
+        let order = load128(&orders[set as usize]);
         let put = |list: &mut [u32; MATCHES + 16], v| {
             store256(part_mut::<_, 8, _>(list, to, 1), _mm256_cvtepu16_epi32(_mm_shuffle_epi8(v, order)));
         };
@@ -367,8 +370,7 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         i += 8;
         if i >= n {
             found.count = to;
-            *long = are_long(to, more);
-            return;
+            return are_long(to, more);
         }
     }
 }
@@ -380,6 +382,7 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
         let (table, lists, found) = fast;
         let (plain_table, plain, other) = slow;
         let to = b.limit.min(b.from + BATCH);
+        let step = step_for(b, lists.long, step);
         let n = find(step, b, base, to, table, lists);
         assert_eq!(n, plain::find(step, b, base, to, plain_table, plain), "{what}");
         assert!(*table == *plain_table, "{what}");
@@ -398,12 +401,11 @@ simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
         trace(rows, lists);
         plain::trace(rows, plain);
         assert!(lists.chosen[..rows / 8] == plain.chosen[..rows / 8], "{what}");
-        collect(b, rows, lists, found);
+        lists.long = collect(b, rows, lists, found);
         other.count = 0;
-        plain::collect(b, rows, plain, other);
+        assert_eq!(lists.long, plain::collect(b, rows, plain, other), "{what}");
         let matches = |f: &Found| (1..=f.count).map(|i| [f.start[i], f.end[i], f.offset[i]]).collect::<alloc::vec::Vec<_>>();
         assert_eq!(matches(found), matches(other), "{what}");
-        assert_eq!(lists.long, plain.long, "{what}");
         to
     }
 }

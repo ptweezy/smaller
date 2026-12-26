@@ -130,19 +130,15 @@ impl<'a> BitWriter<'a> {
     pub(crate) fn append(&mut self, entry: u64) {
         self.last = self.last.wrapping_shr(entry as u32) | entry & !63;
         self.size += entry & 63;
-        let end = self.size.div_ceil(8) as usize;
-        // The last 8 bytes
-        let mut bits = self.last.wrapping_shr(self.size.wrapping_neg() as u32 % 8);
-        let Some(out) = self.out.get_mut(..end) else { return };
-        if let Some(to) = out.last_chunk_mut() {
-            *to = bits.to_le_bytes();
-            return;
-        }
-        // At the start of the output, there are fewer.
-        for to in out.iter_mut().rev() {
-            no_unrolling();
-            *to = (bits >> 56) as u8;
-            bits <<= 8;
+        // The last 8 bytes, or the first ones while there aren't so many
+        let start = self.size.div_ceil(8).saturating_sub(8);
+        let bits = self.last.wrapping_shr((start * 8).wrapping_sub(self.size) as u32).to_le_bytes();
+        let Some(out) = self.out.get_mut(start as usize..) else { return };
+        if let Some(to) = out.first_chunk_mut() {
+            *to = bits;
+        } else if start == 0 {
+            // There is only room for fewer.
+            out.copy_from_slice(&bits[..out.len()]);
         }
     }
 
@@ -172,18 +168,23 @@ impl<'a> BitWriter<'a> {
         self.put(last as u64 | (BLOCK_STORED as u64) << 1 | (len | (len ^ 0xffff) << 16) << before, before + 32);
     }
 
-    /// Goes on to the next whole byte and appends these. If that isn't the first one here, the byte in front of it has to be there
-    /// already.
+    /// Goes on to the next whole byte and appends these.
     #[inline(never)]
     pub(crate) fn put_bytes(&mut self, bytes: &[u8]) {
         let start = self.size.div_ceil(8);
+        self.last >>= start * 8 - self.size;
         let end = start + bytes.len() as u64;
         self.size = end * 8;
-        let Some(out) = self.out.get_mut(..end as usize) else { return };
-        out[start as usize..].copy_from_slice(bytes);
-        for &byte in &out[out.len().saturating_sub(8)..] {
-            no_unrolling();
-            self.last = self.last >> 8 | (byte as u64) << 56;
+        if let Some(last) = bytes.last_chunk() {
+            self.last = u64::from_le_bytes(*last);
+        } else {
+            for &byte in core::hint::black_box(bytes) {
+                no_unrolling();
+                self.last = self.last >> 8 | (byte as u64) << 56;
+            }
+        }
+        if let Some(out) = self.out.get_mut(start as usize..end as usize) {
+            out.copy_from_slice(bytes);
         }
     }
 

@@ -1,6 +1,6 @@
 //! Decodes the symbols of a block one after the other.
 use super::DecompressError::{self, BadData, NoSpace, Truncated};
-use super::input::Input;
+use super::input::{Input, position};
 use super::tables::*;
 use crate::common::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -24,7 +24,7 @@ enum Stop {
     Limit,
     /// The block has ended.
     End,
-    /// The next symbol needs [`one_step`].
+    /// The next symbol needs [`careful`].
     Rare,
 }
 /// A round of the loops writes up to so many bytes, if there is no match of more than 16 bytes: two entries with up to 3
@@ -37,8 +37,9 @@ pub(super) const ROOM: usize = 7 + 32;
 /// already, but if there is a literal, that was for nothing. On Neoverse N2, this costs more than it saves.
 const EARLY: bool = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
 
-/// Decodes up to the end of the block. After `NoSpace`, it can go on with a larger `out.max`: `s` and `out` are in front of a symbol
-/// that isn't decoded yet, which could be the end.
+/// Decodes up to the end of the block. After `NoSpace`, it can go on with a larger `out.max`, and after `Truncated`, with more input if
+/// this was a piece: `s` and `out` are in front of a symbol that isn't decoded yet, which could be the end.
+#[inline(never)]
 pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
     if t.litlen.is_empty() {
         return Err(BadData); // It never is. If `fast` had to find that out, there would be two loops here.
@@ -48,46 +49,77 @@ pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), Dec
         // `fast` can go past the real ends of the input and the output, but it stops right after the output's. If it is past
         // both, the stream isn't complete, and there may be too little room for it as well.
         if s.pos > s.end {
+            if s.more {
+                go_back(t, s, out);
+            }
             return Err(Truncated);
         }
         if out.at > out.max {
             return Err(NoSpace);
         }
-        if stop == Stop::End || one_step(t, s, out)? {
+        if stop == Stop::End || careful(t, s, out)? {
             return Ok(());
         }
+    }
+}
+
+/// Goes back to the last symbol that is there as a whole, after `fast` has gone past the end of a piece. After a match, `fast` always
+/// asks whether that has happened. So behind the last place that wasn't past the end, only literals can still be complete, and those
+/// are in the output already.
+#[inline(never)]
+fn go_back(t: View, s: &mut Input, out: &mut Output) {
+    (out.at, s.pos) = s.before;
+    loop {
+        let b = s.peek();
+        let look_up = |b: u64| t.litlen[b as usize & (t.litlen.len() - 1)];
+        let e = look_up(b);
+        let literals = e >> 6 & 3;
+        let pos = s.pos + (e & 63) as u64;
+        if e & NO_OFFSET == 0 || literals == 3 || pos > s.end {
+            // Behind the end, all bits are 0. If the entry starts with the same literal when they are 1, that is there as a whole.
+            let other = look_up(b | !0 << (s.end - s.pos).min(63));
+            let has_one = |e: u32| matches!(e >> 6 & 3, 1 | 2);
+            s.half = has_one(e) && has_one(other) && (e ^ other) >> 16 & 0xff == 0;
+            return;
+        }
+        (s.pos, out.at) = (pos, out.at + literals as usize);
     }
 }
 
 /// Decodes one litlen entry, so one or two symbols, with all checks. Returns whether the block has ended.
 #[cold]
 #[inline(never)]
-fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, DecompressError> {
-    s.enter_tail();
-    let bad = |pos: u64| if pos + MAX_CODELEN as u64 > s.end { Truncated } else { BadData };
-    let x = t.step(s.peek()).map_err(|n| bad(s.pos + n as u64))?;
+fn careful(t: View, s: &mut Input, out: &mut Output) -> Result<bool, DecompressError> {
+    let b = s.peek();
+    let x = t.step(b);
     let pos = s.pos + x.bits as u64;
-    if pos > s.end {
-        return Err(Truncated);
+    let start = out.at;
+    let at = start + x.num_literals;
+    let end = at + x.len;
+    let error = if pos > s.end {
+        Truncated
+    } else if x.len != 0 && x.offset.wrapping_sub(1) >= at {
+        BadData
+    } else if end > out.max {
+        NoSpace
+    } else {
+        (s.pos, out.at) = (pos, end);
+        let mut text = x.entry >> 16;
+        for i in start..end {
+            no_unrolling();
+            if i >= at {
+                text = out.data[i.wrapping_sub(x.offset)] as u32;
+            }
+            out.data[i] = text as u8;
+            text >>= 8;
+        }
+        return Ok(start == end);
+    };
+    if error != NoSpace {
+        s.before = (out.at, s.pos);
+        go_back(t, s, out);
     }
-    if x.end {
-        s.pos = pos;
-        return Ok(true);
-    }
-    let at = out.at + x.num_literals;
-    if x.offset > at {
-        return Err(BadData);
-    }
-    if at + x.len > out.max {
-        return Err(NoSpace);
-    }
-    out.data[out.at..at].copy_from_slice(&x.literals[..x.num_literals]);
-    for i in at..at + x.len {
-        no_unrolling();
-        out.data[i] = out.data[i - x.offset];
-    }
-    (s.pos, out.at) = (pos, at + x.len);
-    Ok(false)
+    Err(error)
 }
 
 /// Decodes as long as there is so much input and room for output that nothing has to be checked.
@@ -99,6 +131,12 @@ fn fast(t: View, s: &mut Input, out: &mut Output) -> Stop {
         return fast_avx2(cpu, cpu, t, s, out);
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
+    fast_plain(t, s, out)
+}
+/// This would need so many registers in its caller that small streams would take longer on other CPUs.
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
+#[inline(never)]
+fn fast_plain(t: View, s: &mut Input, out: &mut Output) -> Stop {
     fast_loop((), t, s, out)
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -301,9 +339,10 @@ fn at_once(t: &View, nines: bool, buf: u64, window: &mut [u8; ROUND]) -> (u32, u
 
 #[inline(always)]
 fn fast_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
-    let data = s.data;
+    let all = s.data;
     let Output { data: out, at: out_at, max } = out;
     let (mut at, mut next) = (*out_at, (s.pos >> 3) as usize);
+    let Some(data) = all.get(..s.near) else { return Stop::Limit };
     let (Some(last), Some(limit)) = (data.len().checked_sub(8), out.len().checked_sub(ROUND)) else {
         return Stop::Limit;
     };
@@ -311,26 +350,35 @@ fn fast_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
     let Some(mask) = t.litlen.len().checked_sub(1) else { return Stop::Limit };
     let look_up = |b: u64| t.litlen[b as usize & mask];
     let limit = limit.min(*max);
-    if next > last {
-        return Stop::Limit;
-    }
+    let Some(first) = all.get(next..).and_then(|d| d.first_chunk()) else { return Stop::Limit };
     // The low 6 bits of `left` say how many bits of `buf` are valid at least. `next` is the byte that the bits behind those
     // come from.
-    let mut buf = load64(data, next) >> (s.pos & 7);
+    let mut buf = u64::from_le_bytes(*first) >> (s.pos & 7);
     let mut left = 56 - (s.pos & 7) as u32;
     next += 7;
     let mut e = look_up(buf);
     // For static blocks: the last literals weren't all of 8 bits.
     let mut nines = false;
 
+    /// Fills `buf`. Then all 64 bits are valid, although `left` only counts whole bytes.
+    macro_rules! refill {
+        ($rounds:lifetime) => {
+            let more = if likely(next <= last) {
+                load64(data, next)
+            } else {
+                match s.load_behind(at, next, left) {
+                    Some(more) => more,
+                    None => break $rounds Stop::Limit,
+                }
+            };
+            buf |= more << (left & 63);
+            next += (!left >> 3 & 7) as usize;
+            left |= 56;
+        };
+    }
+
     let stop = 'rounds: loop {
-        if next > last {
-            break Stop::Limit;
-        }
-        // Now all 64 bits are valid, although `left` only counts whole bytes.
-        buf |= load64(data, next) << (left & 63);
-        next += (!left >> 3 & 7) as usize;
-        left |= 56;
+        refill!('rounds);
 
         if t.flat != 0 {
             // First, as many literals as possible at once
@@ -349,12 +397,7 @@ fn fast_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
             }
             nines = bits & 7 != 0 || e & SPECIAL != SPECIAL;
             // The next one is different. That can take more than what is left in `buf`.
-            if next > last {
-                break Stop::Limit;
-            }
-            buf |= load64(data, next) << (left & 63);
-            next += (!left >> 3 & 7) as usize;
-            left |= 56;
+            refill!('rounds);
         }
 
         // Two entries without a match use up to 24 bits. One and a match use up to 12 + 12 + 5 + 8 + 13, and the next index
@@ -421,6 +464,6 @@ fn fast_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
         }
     };
     *out_at = at;
-    s.pos = 8 * next as u64 - (left & 63) as u64;
+    s.pos = position(next, left);
     stop
 }

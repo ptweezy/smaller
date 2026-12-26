@@ -6,30 +6,25 @@ use alloc::vec::Vec;
 /// fourth byte. That picks the same places in another copy of the text most of the time, and prefers letters to spaces at the end.
 /// If the result has another offset than the one before, it is written down. Returns how many of those there are.
 ///
+/// In tables of numbers, it only looks at 3 bytes. The hit is then one place earlier, so that the 16th of the bytes that get compared
+/// is in the match, as always.
+///
 /// `base` is the position of the window. This goes on behind `to` until the last 8 slots are done.
-pub(super) fn find(
-    step: usize,
-    w: &Window,
-    base: u32,
-    from: usize,
-    to: usize,
-    table: &mut Table,
-    hits: &mut Hits,
-) -> usize {
-    let bytes = |p: usize| load32(w, p);
+pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, hits: &mut Hits) -> usize {
+    let bytes = |p: usize| load32(b.window, p) & if b.table { !0 >> 8 } else { !0 };
     let (mut n, mut last) = (0, 0);
-    for slot in 0..(to - from).div_ceil(8 * step) * 8 {
-        let p = from + step * slot;
+    for slot in 0..(to - b.from).div_ceil(8 * step) * 8 {
+        let p = b.from + step * slot;
         let at = (p + 1..p + step).fold(p, |best, p| if bytes(p) >> 16 > bytes(best) >> 16 { p } else { best });
         let hash = bytes(at).wrapping_mul(FACTOR);
         let new = hash << POSITION_BITS | base.wrapping_add(at as u32) & ((1 << POSITION_BITS) - 1);
-        let old = core::mem::replace(&mut table[(hash >> (32 - HASH_BITS)) as usize], new);
+        let old = core::mem::replace(&mut table[((hash & b.hash) >> (32 - HASH_BITS)) as usize], new);
         // The number is only small if both have the same bits of the hash, too.
         let offset = new.wrapping_sub(old);
         let offset = if offset <= WINDOW_SIZE as u32 { offset as u16 } else { 0 };
         if offset != 0 && offset != last {
-            hits.here[n] = (p - BACK) as u16;
-            hits.there[n] = (p - BACK) as u16 - offset;
+            hits.here[n] = (p - BACK - b.table as usize) as u16;
+            hits.there[n] = hits.here[n] - offset;
             n += 1;
         }
         last = offset;

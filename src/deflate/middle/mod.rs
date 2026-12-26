@@ -133,49 +133,6 @@ impl Lists {
         self.end[self.count - 1] = end as u32;
     }
 
-    /// So many more are in the lists now. What belongs together becomes one.
-    #[inline(always)]
-    fn add(&mut self, more: usize) {
-        let mut i = self.count.max(1);
-        self.count = (self.count + more).min(LIST);
-        // That's rare: mostly, the path hands a match on as one.
-        while i < self.count {
-            no_unrolling();
-            if self.any_goes_on(i) {
-                return self.join(i);
-            }
-            i += 16;
-        }
-    }
-
-    /// Whether any of the 16 matches from this one on goes on with the one in front of it. It also looks at those behind the last.
-    #[inline(always)]
-    fn any_goes_on(&self, at: usize) -> bool {
-        let part = |list: &[u32; LIST], at: usize| -> [u32; 16] { *list[at.min(LIST - 16)..].first_chunk().unwrap() };
-        let (starts, ends) = (part(&self.start, at), part(&self.end, at - 1));
-        let (offsets, last) = (part(&self.offset, at), part(&self.offset, at - 1));
-        (0..16).fold(false, |any, i| any | (starts[i] == ends[i]) & (offsets[i] == last[i]))
-    }
-
-    /// Joins the matches from this one on with those in front of them.
-    #[cold]
-    #[inline(never)]
-    fn join(&mut self, from: usize) {
-        let mut n = from - 1;
-        for i in from..self.count.min(LIST) {
-            no_unrolling();
-            let (start, end, offset) = (self.start[i], self.end[i], self.offset[i]);
-            let last = n.min(LIST - 2);
-            let goes_on = start == self.end[last] && offset == self.offset[last];
-            n = last + !goes_on as usize;
-            if !goes_on {
-                self.start[n] = start;
-            }
-            (self.end[n], self.offset[n]) = (end, offset);
-        }
-        self.count = n + 1;
-    }
-
     /// The last matches may go on behind the end of the input, or even begin there.
     #[inline(always)]
     fn cut(&mut self, end: u32) {
@@ -236,8 +193,10 @@ impl Middle {
         (stream.learns, stream.price) = (true, 500); // The time for a block matters less here.
         self.lists.count = 0;
         // Tables of numbers have cheap literals like texts, but many matches of 3 bytes. Once these have been found, literals
-        // aren't cheap any more. So where the data begins or changes, the look-ups are for both kinds.
-        let mut unsure = from == 0;
+        // aren't cheap any more. So where the data begins or changes, the look-ups are for both kinds, unless it begins with bytes
+        // from 9 to 127 like a text: there, they would take up to 30% longer.
+        let first = u64::from_ne_bytes(*input.first_chunk().unwrap_or(&[0; 8]));
+        let mut unsure = from == 0 && (first | first.wrapping_sub(0x0909_0909_0909_0909)) & 0x8080_8080_8080_8080 != 0;
         // There's nothing in front of the first bytes of a stream to compare. So they aren't part of any chunk.
         let mut next = from.max(find::FRONT).min(input.len());
         // How far the matches go, which can be behind the last chunk's end. What is known needs none. Positions in front of

@@ -17,7 +17,11 @@ mod files;
 mod flushes;
 mod interface;
 mod itself;
+#[cfg(not(miri))]
+mod pieces;
 mod plain;
+#[cfg(all(feature = "std", not(miri)))]
+mod readers;
 #[cfg(not(miri))]
 mod seeds;
 #[cfg(not(miri))]

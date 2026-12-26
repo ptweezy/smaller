@@ -183,6 +183,20 @@ fn fold512(x: __m512i, k: __m512i, next: __m512i) -> __m512i {
     )
 }
 
+/// Moves the first `r` bytes of a vector to its end, with zeros in front of them.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi2")]
+#[inline]
+fn to_end(x: __m512i, r: usize) -> __m512i {
+    #[cfg(miri)] // It doesn't know the instruction.
+    {
+        let mut bytes = [[0u8; 64]; 2];
+        crate::mem::store512(&mut bytes[1], x);
+        load512(bytes.as_flattened()[r..].first_chunk::<64>().unwrap())
+    }
+    #[cfg(not(miri))]
+    _mm512_maskz_expand_epi8(!0 << (64 - r), x)
+}
+
 simd_fn! { Avx512 = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,avx2,vpclmulqdq,pclmulqdq,sse4.1,bmi1,bmi2,lzcnt,popcnt";
 /// Continues a CRC. Up to 64 bytes go to the end of a vector, and the state moves there with a key of its own. If there are more,
 /// an instruction moves the first ones to the end of a vector, with the state on them. What is left of the state if they are
@@ -194,7 +208,7 @@ pub(super) fn crc_avx512(crc: u32, data: &[u8]) -> u32 {
     } else {
         let Some((first, r, vectors)) = split::<64>(data) else { return crc };
         let Some((next, vectors)) = vectors.split_first() else { return crc };
-        let x = _mm512_maskz_expand_epi8(!0 << (64 - r), _mm512_xor_si512(load512(first), _mm512_zextsi128_si512(state)));
+        let x = to_end(_mm512_xor_si512(load512(first), _mm512_zextsi128_si512(state)), r);
         let mut next = load512(next);
         if r < 4 {
             next = _mm512_xor_si512(next, _mm512_zextsi128_si512(_mm_cvtsi32_si128((!crc >> (8 * r)) as i32)));

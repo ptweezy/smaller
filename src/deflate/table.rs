@@ -2,91 +2,146 @@
 //!
 //! An entry has a codeword at the top, with the first bit to send at the bottom of it, and its number of bits in the
 //! lowest 6 bits. Extra bits belong to the codeword. Those of an offset are zeros and get filled in by the token.
-use super::codes::Part;
+use super::codes::Code;
+use super::simd::VECTORS;
 use super::tables::*;
 use super::tokens::*;
 use crate::common::no_unrolling;
 use crate::mem::{Constant, Once};
+use core::hint::black_box;
 
 pub(crate) type Table = [u64; ENTRIES];
+
+/// The numbers from 0 on with their lowest bit at the top
+pub(crate) type Reversed = [u64; 256 + 8];
 
 zeroable! {
     /// What never changes, and takes more room in the library than what makes it
     pub(crate) struct Constants {
         /// The table of the static codes
         pub(crate) table: Table,
+        pub(crate) reversed: Reversed,
+        /// For each set of 8 bits: the numbers of those that are set, times 2 and times 2 plus 1, and how many there are. With these,
+        /// the fast match finders move the entries of a list with 16 bits each to where they belong.
+        pub(crate) orders: [[u8; 16]; 256],
+        pub(crate) ones: [u8; 256],
+        code: Code,
     }
 }
 pub(crate) static CONSTANTS: Once<Constants> = Once::new();
 
 impl Constant for Constants {
     fn make(&mut self) {
-        let litlen = [[0, 144, 8, 0], [144, 256, 9, 0], [256, 280, 7, 0], [280, 288, 8, 0]];
-        fill(&mut self.table, &litlen, &[[OFFSETS as u32, SYMBOLS as u32, 5, 0]], !0);
+        let Constants { table, reversed, orders, ones, code } = self;
+        if VECTORS {
+            for (set, (order, ones)) in orders.iter_mut().zip(ones).enumerate() {
+                for i in 0..8 {
+                    no_unrolling();
+                    order.as_chunks_mut().0[*ones as usize % 8] = [2 * i, 2 * i + 1];
+                    *ones += (set >> i) as u8 & 1;
+                }
+            }
+        }
+        for i in 0..reversed.len() {
+            no_unrolling();
+            reversed[i] = reversed[i / 2] >> 1 | (i as u64) << 63;
+        }
+        code.set(0, &[[144, 8], [256, 9], [280, 7], [288, 8]]);
+        write_entries(table, reversed, code, LENGTHS + 8);
+        code.set(OFFSETS as u32, &[[SYMBOLS as u32, 5]]);
+        write_entries(table, reversed, code, OFFSETS + 4);
+        fill_rows(table, !0, SYMBOLS);
     }
 }
 
-/// Writes the entries of all symbols to the table, with room for their extra bits.
+/// Writes the entries of all symbols of a code to the table, with room for their extra bits. From `extra` on, some have them.
+/// Returns the symbol after the last one.
 #[inline(never)]
-pub(crate) fn write_entries(table: &mut Table, parts: &[Part]) {
-    // Codewords of the same length are consecutive numbers. This list first has how many there are of the length before
-    // each one, and then the first codeword of each length, with its lowest bit at the top: the highest one is sent first.
-    let (mut codes, mut code) = ([0; 17], 0);
-    for &[start, end, len, _] in parts {
+pub(crate) fn write_entries(table: &mut Table, reversed: &Reversed, code: &Code, extra: usize) -> usize {
+    // How many codewords of each length there are, and then the next one of each length, as they are consecutive numbers
+    let (mut codes, mut start) = ([0; 16], code.first);
+    for &[end, len] in code.parts() {
         no_unrolling();
-        codes[len as usize % 16 + 1] += (end - start) as u64;
+        codes[len as usize % 16] += end - start;
+        start = end;
     }
-    for next in &mut codes {
-        no_unrolling();
-        code = (code + *next) << 1;
-        *next = ((code as u32).reverse_bits() as u64) << 32;
+    let mut next = 0;
+    for i in 1..black_box(16) {
+        next = (next + core::mem::replace(&mut codes[i % 16], next)) << 1;
     }
-    for &[start, end, len, _] in parts {
-        let mut code = codes[len as usize % 16];
-        for symbol in start as usize..end as usize {
-            let extra = EXTRA.get(symbol.wrapping_sub(LENGTHS)).map_or(0, |&extra| extra as u32);
-            table[symbol % ENTRIES] = code >> (extra & 63) | (len + extra) as u64;
-            // The next number: all ones at the top become zeros, and the zero after them becomes a one.
-            let ones = (!code | 1).leading_zeros();
-            code ^= (i64::MIN >> (ones & 63)) as u64;
+    start = code.first;
+    for &[end, len] in code.parts() {
+        let next = &mut codes[len as usize % 16];
+        let mut code = *next;
+        *next += end - start;
+        // Unused symbols can get anything.
+        let mut at = if len == 0 { end } else { start };
+        loop {
+            // 8 at a time, because the compiler makes vectors of that. What is behind the last one gets written later, or isn't used.
+            // All of them have the same highest bits, up to the next multiple of 256.
+            let low = code as usize % 256;
+            let more = reversed[(code >> 8) as usize % 256] >> 8 | len as u64;
+            let from: &[u64; 8] = reversed[low..].first_chunk().unwrap();
+            let to: &mut [u64; 8] = table[at as usize % ROOM..].first_chunk_mut().unwrap();
+            *to = core::array::from_fn(|i| from[i] | more);
+            let done = (256 - low as u32).min(8);
+            (at, code) = (at + done, code + done);
+            if at >= end {
+                break;
+            }
         }
-        codes[len as usize % 16] = code;
+        start = end;
     }
+    for (i, &extra) in (extra..start as usize).zip(EXTRA.get(extra - LENGTHS..).unwrap_or_default()) {
+        no_unrolling();
+        let entry = &mut table[i % ROOM];
+        *entry = *entry >> (extra & 63) & !63 | entry.wrapping_add(extra as u64) & 63;
+    }
+    start as usize
 }
+/// More than there are symbols, and a power of two, so that indices can't be too large
+const ROOM: usize = 512;
 
 /// Fills in the entries for a block's symbols.
-pub(crate) fn fill(table: &mut Table, litlen: &[Part], offset: &[Part], rows: u32) {
-    write_entries(table, litlen);
-    write_entries(table, offset);
-    let end = offset.last().map_or(0, |part| part[1] as usize - OFFSETS);
-    fill_rows(table, rows, end.div_ceil(2));
+pub(crate) fn fill(table: &mut Table, reversed: &Reversed, litlen: &Code, offset: &Code, rows: u32) {
+    write_entries(table, reversed, litlen, LENGTHS + 8);
+    let end = write_entries(table, reversed, offset, OFFSETS + 4);
+    fill_rows(table, rows, end);
 }
 
-/// Fills in the entries for matches. They take the longest, so only the lengths that occur get theirs, and only the
-/// first groups of 2 columns, as many as needed.
+/// Fills in the entries for matches with offsets below this symbol. They take the longest, so only the lengths that occur get theirs.
+fn fill_rows(table: &mut Table, rows: u32, end: usize) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(cpu) = crate::cpu::Avx2::get() {
+        return rows_avx2(cpu, table, rows, end - OFFSETS);
+    }
+    // Without AVX2, x86 CPUs only have shifts by the same number of bits for all lanes. They are rare.
+    rows_in::<{ if cfg!(target_arch = "x86_64") { 1 } else { 4 } }>(table, rows, end - OFFSETS);
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
+fn rows_avx2(table: &mut Table, rows: u32, columns: usize) { rows_in::<4>(table, rows, columns) }}
+
+/// The compiler makes vectors out of `N` steps.
 #[inline(always)]
-fn fill_rows(table: &mut Table, rows: u32, groups: usize) {
+fn rows_in<const N: usize>(table: &mut Table, mut rows: u32, columns: usize) {
     let (symbols, matches) = table.split_at_mut(MATCHES);
-    // 2^32, moved down by the bits of each offset
-    let factors: [u64; COLUMNS] = core::array::from_fn(|i| {
-        no_unrolling();
-        (1u64 << 32) >> (symbols[OFFSETS + i] & 63) & 0xffff_ffff
-    });
-    let (factors, offsets) = (factors.as_chunks::<2>().0, symbols[OFFSETS..].as_chunks::<2>().0);
-    for (len, row) in matches.as_chunks_mut::<COLUMNS>().0.iter_mut().take(ROWS).enumerate() {
-        if rows >> len & 1 == 0 {
-            continue;
-        }
+    let offsets = symbols[OFFSETS..].as_chunks::<N>().0;
+    while rows != 0 {
+        let len = rows.trailing_zeros() as usize;
+        rows &= rows - 1;
         let slot = LENGTH_SLOT[len] as usize;
         let extra = EXTRA[slot] as u32;
         // The first length of each symbol, minus 3, ends in zeros.
         let length = symbols[LENGTHS + slot] | (len as u64 & ((1 << extra) - 1)).rotate_right(extra);
-        for ((row, factors), offsets) in row.as_chunks_mut::<2>().0.iter_mut().zip(factors).zip(offsets).take(groups) {
+        let row = matches[len * COLUMNS..][..COLUMNS].as_chunks_mut::<N>().0.iter_mut();
+        for (row, offsets) in row.zip(offsets).take(columns.div_ceil(N)) {
             no_unrolling();
-            for i in 0..2 {
+            for i in 0..N {
                 // The length comes first, so it gets moved down by the bits of the offset.
-                row[i] =
-                    ((length >> 32) * (factors[i] & 0xffff_ffff)).wrapping_add(offsets[i]).wrapping_add(length & 63);
+                let entry = ((length & !63) >> (offsets[i] & 63)).wrapping_add(offsets[i]);
+                row[i] = entry.wrapping_add(length & 63);
             }
         }
     }
