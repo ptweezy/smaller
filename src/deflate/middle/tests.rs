@@ -1,7 +1,5 @@
 //! Each stage against simple code for the same, for all kinds of CPUs
 use super::super::ALONE;
-use super::super::bits::{BitWriter, Bits};
-use super::super::block::Scratch;
 use super::super::tests::Random;
 use super::find::*;
 use super::simd::*;
@@ -16,9 +14,9 @@ fn levels() -> core::ops::RangeInclusive<u32> {
     ALONE + 4..=if cfg!(miri) { ALONE + 4 } else { ALONE + MAX_LEVEL }
 }
 
-/// Runs `f` with what this CPU can do, and with loops.
+/// Runs `f` with what this CPU can do, and with loops. In Miri, it can do nothing in one round, and more in another one.
 fn for_all_cpus(mut f: impl FnMut(Cpu)) {
-    Cpu::get().into_iter().chain([Cpu::Loops]).for_each(&mut f);
+    Cpu::get().into_iter().chain([Cpu::Loops]).take(if cfg!(miri) { 1 } else { 2 }).for_each(&mut f);
 }
 
 /// Bytes with many matches of all lengths, and some far apart
@@ -70,8 +68,8 @@ fn for_all_chunks(seed: u64, input: &[u8], mut f: impl FnMut(&Segment, usize) ->
     }
 }
 
-fn some_rounds(r: &mut Random) -> &'static [Round] {
-    LEVELS[r.below(LEVELS.len())].rounds
+fn some_effort(r: &mut Random) -> &'static Effort {
+    &LEVELS[r.below(LEVELS.len())]
 }
 
 /// Parts of the input that are the same as those before them for long, which aren't searched
@@ -99,57 +97,6 @@ fn long_repeats() {
     if !cfg!(miri) {
         let packed = c[0].compress_to_vec(Format::Raw, &vec![0; 1 << 20]).len();
         assert!(packed < 1200, "{packed}");
-    }
-}
-
-/// The chains, also for streams in segments of any size. What they have done before doesn't change the output.
-#[test]
-fn chains_find_matches() {
-    let new = || (chains::Chains::new().unwrap(), zeroed::<Scratch>().unwrap());
-    let mut used = new();
-    for seed in 0..if cfg!(miri) { 3 } else { 300 } {
-        let mut r = Random::new(seed);
-        let len = if cfg!(miri) { r.below(900) } else { lens(&mut r) - 1 };
-        let input = some_input(&mut r, len);
-        let [packed, again] = [&mut used, &mut new()].map(|(chains, scratch)| {
-            let mut r = Random::new(seed);
-            let mut out = vec![0; len + len / 100 + 200];
-            let (mut bits, mut from, mut bytes) = (Bits::default(), 0, 0);
-            loop {
-                let end = if r.below(3) == 0 { len } else { from + r.size(len - from) };
-                let segment = Segment { from, last: end == len, ..Segment::whole(&input[..end]) };
-                let mut stream = Stream::go_on(segment, BitWriter::after(&mut out[bytes..], bits), scratch);
-                chains.compress(1 << r.below(7), &mut stream).unwrap();
-                bits = stream.out.bits();
-                bytes += bits.size as usize / 8;
-                if end == len {
-                    out.truncate(bytes + (bits.size % 8 != 0) as usize);
-                    return out;
-                }
-                from = end;
-            }
-        });
-        assert!(packed == again, "{seed}");
-        let mut back = vec![0; len];
-        let done = Decompressor::new().decompress(Format::Raw, &packed, &mut back).unwrap();
-        assert_eq!((done.read, done.written), (packed.len(), len), "{seed}");
-        assert!(back == input, "{seed}");
-    }
-}
-
-/// If the last match ends where the input does, nothing may come after it.
-#[test]
-fn chains_end_with_a_match() {
-    let (mut chains, mut scratch) = (chains::Chains::new().unwrap(), zeroed::<Scratch>().unwrap());
-    for len in PART + 10..PART + if cfg!(miri) { 11 } else { 30 } {
-        let (input, mut out) = (vec![7; len], vec![0; 1000]);
-        let mut stream = Stream::new(&input, &mut out, &mut scratch);
-        chains.compress(1, &mut stream).unwrap();
-        let size = stream.out.bits().bytes();
-        let mut back = vec![0; len];
-        let done = Decompressor::new().decompress(Format::Raw, &out[..size], &mut back).unwrap();
-        assert_eq!((done.read, done.written), (size, len));
-        assert!(back == input);
     }
 }
 
@@ -216,7 +163,7 @@ fn matches_end_at_chunks() {
         let mut c = Compressor::new(level).unwrap();
         // The first chunk begins behind the first bytes of the stream.
         for end in [find::FRONT + CHUNK - ROWS, find::FRONT + CHUNK] {
-            for to in (end - 20..end + 5).step_by(if cfg!(miri) { 19 } else { 1 }) {
+            for to in (end - 20..end + 5).step_by(if cfg!(miri) { 25 } else { 1 }) {
                 let mut input = noise[..4000].to_vec();
                 (4000..to).for_each(|i| input.push(input[i - 4000]));
                 input.push(!input[to - 4000]);
@@ -236,10 +183,10 @@ fn matches_end_at_chunks() {
 fn chunks_fit_into_the_window() {
     let mut found = zeroed::<Found>().unwrap();
     let input = vec![7; WINDOW + CHUNK];
-    found.start(LEVELS[1].rounds, input.len());
+    found.start(&LEVELS[1][2], input.len());
     for_all_cpus(|cpu| {
-        for rest in (1..=2 * PIECE).step_by(if cfg!(miri) { 255 } else { 1 }) {
-            let chunk = found.chunk(cpu, LEVELS[1].rounds, 1, &Segment::whole(&input), WINDOW - rest, 0);
+        for rest in (1..=2 * PIECE).step_by(if cfg!(miri) { 2 * PIECE } else { 1 }) {
+            let chunk = found.chunk(cpu, &LEVELS[1][2], &Segment::whole(&input), WINDOW - rest, 0);
             assert_eq!(chunk.size, rest);
         }
     });
@@ -249,18 +196,17 @@ fn chunks_fit_into_the_window() {
 #[test]
 fn candidates_are_matches() {
     let mut found = zeroed::<Found>().unwrap();
-    let rounds = if cfg!(miri) { 2 } else { 60 };
+    let rounds = if cfg!(miri) { 1 } else { 60 };
     for seed in 0..rounds {
         let mut r = Random::new(seed);
         let len = if cfg!(miri) { 900 } else { lens(&mut r) };
-        let (input, rounds) = (some_input(&mut r, len), some_rounds(&mut r));
+        let (input, effort) = (some_input(&mut r, len), some_effort(&mut r));
         for_all_cpus(|cpu| {
             for_all_chunks(seed, &input, |segment, from| {
                 if from == find::FRONT {
-                    found.start(rounds, len);
+                    found.start(&effort[2], len);
                 }
-                let more = (from % 5) as u8;
-                let (input, chunk) = (segment.input, found.chunk(cpu, rounds, more, segment, from, 0));
+                let (input, chunk) = (segment.input, found.chunk(cpu, &effort[from % 3], segment, from, 0));
                 for i in 0..chunk.end() {
                     let at = chunk.from + i;
                     let (offset, bytes, front) = (found.offset[i], found.len[i], found.front[i]);
@@ -290,16 +236,15 @@ fn steps_are_matches() {
     for seed in 0..rounds {
         let mut r = Random::new(seed);
         let len = if cfg!(miri) { 900 } else { lens(&mut r) };
-        let (input, rounds) = (some_input(&mut r, len), some_rounds(&mut r));
+        let (input, effort) = (some_input(&mut r, len), some_effort(&mut r));
         for_all_cpus(|cpu| {
             let mut r = Random::new(seed);
             for_all_chunks(seed, &input, |segment, from| {
                 let Middle { found, longs, priced, path, .. } = &mut *middle;
                 if from == find::FRONT {
-                    found.start(rounds, len);
+                    found.start(&effort[2], len);
                 }
-                let more = (from % 5) as u8;
-                let (input, chunk) = (segment.input, &found.chunk(cpu, rounds, more, segment, from, 0));
+                let (input, chunk) = (segment.input, &found.chunk(cpu, &effort[from % 3], segment, from, 0));
                 long::find(cpu, longs, found, chunk, input.len() - from);
                 let prices = some_prices(&mut r);
                 price::price(cpu, priced, found, &prices, chunk);
@@ -333,14 +278,13 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
     };
     let (a, b, mask, small) = (list(0), list(1), list(2), list(3));
     let mut to = [0; CHUNK + 64];
-    let functions: [Two<S>; 14] = [
+    let functions: [Two<S>; 13] = [
         |cpu, a, _| cpu.look_up_16(cpu.table(b"What's in a name"), cpu.and(a, cpu.all(15))),
         |cpu, a, b| cpu.and(a, b),
         |cpu, a, b| cpu.or(a, b),
         |cpu, a, b| cpu.without(a, b),
         |cpu, a, b| cpu.max(a, b),
         |cpu, a, b| cpu.add(a, b),
-        |cpu, a, b| cpu.sub(a, b),
         |cpu, a, b| cpu.plus(a, b),
         |cpu, a, b| cpu.minus(a, b),
         |cpu, a, b| cpu.above(a, b),
@@ -437,6 +381,7 @@ fn operations<S: Simd>(cpu: S, r: &mut Random) -> Vec<u8> {
 #[test]
 fn operations_are_the_same() {
     for seed in 0..if cfg!(miri) { 1 } else { 20 } {
+        #[allow(unused_variables)] // There may be nothing to compare it with.
         let want = operations(loops::Loops, &mut Random::new(seed));
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(cpu) = crate::cpu::Avx2::get() {

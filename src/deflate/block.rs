@@ -7,15 +7,19 @@
 //! The matches become tokens right away, and those get counted. A block consists of one or more pieces: neighbours are
 //! joined as long as that makes the output smaller, which can be told well enough from their counts.
 use super::NoSpace;
-use super::bits::{BitWriter, Window};
-use super::codes::Code;
+use super::bits::BitWriter;
+use super::codes::{Code, Runs};
 use super::counts::*;
 use super::header::Header;
-use super::table;
+#[cfg(test)]
+use super::table::CONSTANTS;
+use super::table::{self, Constants, Table};
 use super::tables::SYMBOLS;
 use super::tokens::*;
 use super::write::write;
 use crate::common::*;
+use crate::mem::{get, grow};
+use alloc::boxed::Box;
 
 /// The matches of one piece of the input, in its order, which don't overlap.
 ///
@@ -40,19 +44,6 @@ pub(crate) struct Matches<'a> {
 impl Matches<'_> {
     pub(crate) const SLACK: usize = BATCH;
 
-    /// Whether so many bytes have at most `most` tokens with these matches
-    fn few(&self, bytes: usize, most: usize) -> bool {
-        let (mut tokens, count) = (bytes + self.count, self.count);
-        if bytes > 4096 || count > most {
-            return false;
-        }
-        for (end, start) in self.end[..count].iter().zip(&self.start[..count]) {
-            no_unrolling();
-            tokens -= (end - start) as usize;
-        }
-        tokens <= most
-    }
-
     #[cfg(test)]
     pub(crate) const NONE: Matches<'static> = Matches {
         base: 0,
@@ -66,84 +57,63 @@ impl Matches<'_> {
 /// One more than the pieces that wait at most until it's decided which of them become a block together
 const PIECES: usize = 16;
 
+/// Memory for what a stream is working on
+#[derive(Default)]
+pub(crate) struct Memory {
+    /// The tokens of all pieces that wait, with 4 bytes each. This is only as long as the largest segment so far has needed: new memory
+    /// has to be cleared, and all of it would take longer than a small input.
+    pub(super) list: Box<[u8]>,
+    pub(super) work: Option<Box<Work>>,
+}
+
 zeroable! {
-    /// Memory for what a stream is working on
-    pub(crate) struct Scratch {
-        /// The tokens of all pieces that wait
-        list: List,
-        /// The counts of a piece are at its number.
-        counts: [Counts; PIECES],
-        batch: Batch,
+    pub(super) struct Work {
+        pieces: [Piece; PIECES],
+        scratch: Scratch,
+    }
+}
+zeroable! {
+    struct Scratch {
         counter: Counter,
+        runs: Runs,
         litlen: Code,
         offset: Code,
         /// The latest symbols, for the levels that want to know what they cost. Behind them is how many bytes they are from.
         recent: Counts,
+        /// The counts of an empty piece
+        nothing: Counts,
         header: Header,
-        table: table::Table,
-        /// The table of the static codes, once a block has needed it
-        static_table: table::Table,
-        has_static: bool,
-        spare: Window,
+        table: Table,
     }
 }
 
-/// For up to so many words, codes are only made if they seem to be worth it, because this takes longer than everything else. In
-/// messages of 256 bytes, half of the blocks get smaller with them. Their header has about so many bits, and 2 for each symbol.
-const FEW_WORDS: usize = 400;
+/// Codes are only made if they seem to be worth it. In messages of 256 bytes, half of the blocks get smaller with them, and they
+/// take longer than everything else. The header has about so many bits, and 2 for each symbol.
 const HEADER: u32 = 215;
 
 impl Scratch {
     /// Makes the codes and the header for a piece, and returns its size without the 3 bits at the start of a block and
     /// extra bits.
     #[inline(never)]
-    fn make_codes(&mut self, piece: usize, smooth: [u32; 2]) -> u64 {
-        let counts = &self.counts[piece % PIECES];
-        // The last 32 symbols are the columns of offsets.
-        self.litlen.make(counts, 0..SYMBOLS / 64, !0 >> 32, LITLEN_LIMIT, smooth[0])
-            + self.offset.make(counts, OFFSETS / 64..SYMBOLS / 64, OFFSET_COLUMNS, MAX_CODELEN as u32, smooth[1])
-            + self.header.make(&self.litlen, &self.offset)
+    fn make_codes(&mut self, counts: &Counts, smooth: bool) -> u64 {
+        self.litlen.make(&mut self.runs, &counts[..OFFSETS], [0, LITLEN_LIMIT], smooth)
+            + self.offset.make(&mut self.runs, &counts[OFFSETS..SYMBOLS], [OFFSETS as u32, MAX_CODELEN as u32], smooth)
+            + self.header.make(&mut self.runs, &self.litlen, &self.offset)
     }
 
-    /// Chooses codes for a piece with so many words. Returns the size of the block's tokens with them, with a header, and
-    /// that with the static codes. If it's `quick`, there may be no others for a small piece.
-    fn choose_codes(&mut self, piece: usize, words: usize, all: bool, quick: bool) -> (u64, u64) {
-        let counts = &mut self.counts[piece % PIECES];
+    /// Chooses codes for a piece with so many words. Returns the size of the block's tokens with them, with a header, and that with
+    /// the static codes. If the first one seems to be at least `least` without the extra bits, and that isn't below the other one,
+    /// then there are no codes.
+    fn choose_codes(&mut self, counts: &mut Counts, words: usize, least: u32) -> (u64, u64) {
         counts[EOB] = 1;
         let [litlens, offsets] = [0..OFFSETS, OFFSETS..SYMBOLS].map(|symbols| sum(&counts[symbols]));
         let extra = extra_size(counts);
         let fixed = extra + static_size(counts, litlens, offsets);
-        if quick && words < FEW_WORDS && extra + (size(counts, HEADER) / 256) as u64 >= fixed {
+        if extra + least as u64 >= fixed {
             return (u64::MAX, fixed);
         }
         // If there are many tokens, a shorter header isn't worth longer codewords.
-        let mut best = if all || words < 8192 { [16; 2] } else { [0; 2] };
-        let (mut now, mut dynamic) = (best, self.make_codes(piece, best));
-        for i in 0..if all { 6 } else { 0 } {
-            // First for literals and lengths, then for offsets
-            now = best;
-            now[i / 3] = [0, 8, 32][i % 3];
-            let bits = self.make_codes(piece, now);
-            if bits < dynamic {
-                (dynamic, best) = (bits, now);
-            }
-        }
-        if now != best {
-            self.make_codes(piece, best);
-        }
-        (extra + dynamic, fixed)
-    }
-
-    /// Makes the table of the static codes.
-    fn set_static(&mut self) {
-        let Scratch { litlen, offset, static_table, has_static, .. } = self;
-        if !*has_static {
-            litlen.set(&[[0, 144, 8, 0], [144, 256, 9, 0], [256, 280, 7, 0], [280, 288, 8, 0]]);
-            let [first, nothing, end] = [OFFSETS, NOTHING, SYMBOLS].map(|symbol| symbol as u16);
-            offset.set(&[[first, nothing, 5, 0], [nothing + 1, end, 5, 0]]);
-            table::fill(static_table, litlen, offset, !0);
-            *has_static = true;
-        }
+        (extra + self.make_codes(counts, words < 8192), fixed)
     }
 }
 
@@ -163,19 +133,21 @@ const _: () = assert!(CAPACITY / 2 + most_words(BLOCK_MAX) <= CAPACITY);
 const JOINED_MAX: usize = 1 << 23;
 const JOINED_SIZE: u32 = 1 << 30;
 
-/// A part of the input whose tokens are in the list. It becomes a block, or a part of one.
-#[derive(Clone, Copy)]
-struct Piece {
-    /// Where it starts in the input, and its first word in the list. It ends where the next one starts.
-    at: usize,
-    word: usize,
-    number: usize,
-    /// A bit for each row of matches that it needs in the table
-    rows: u32,
-    /// About how many bits it takes as a block, times 256, and how many less if it is joined with the next one. The number 0
-    /// and [`UNKNOWN`] stand for what hasn't been calculated yet.
-    size: u32,
-    gain: u32,
+zeroable! {
+    /// A part of the input whose tokens are in the list. It becomes a block, or a part of one.
+    #[derive(Clone, Copy)]
+    struct Piece {
+        /// Where it starts in the input, and its first word in the list. It ends where the next one starts.
+        at: usize,
+        word: u32,
+        /// A bit for each row of matches that it needs in the table
+        rows: u32,
+        /// About how many bits it takes as a block, times 256, and how many less if it is joined with the next one, or
+        /// [`UNKNOWN`] as long as that hasn't been calculated
+        size: u32,
+        gain: u32,
+        counts: Counts,
+    }
 }
 const UNKNOWN: u32 = !0;
 
@@ -185,7 +157,7 @@ pub(crate) struct Segment<'a> {
     /// The bytes to compress are those from `from` on. Matches can refer to the ones in front of them, too: that's either the
     /// last [`HISTORY`] bytes of the stream so far, or more, or else all that there are.
     pub(crate) input: &'a [u8],
-    /// The same bytes, and then as many zeros as there are for sure behind them in memory
+    /// The same bytes, and then either nothing, or [`PADDING`] zeros or more
     pub(crate) padded: &'a [u8],
     /// If this is 0, then nothing may be left of what a match finder knows. Otherwise, it has seen everything before.
     pub(crate) from: usize,
@@ -205,28 +177,29 @@ impl<'a> Segment<'a> {
     }
 }
 
+/// So many zeros behind the input are enough for all match finders.
+pub(crate) const PADDING: usize = 2240;
 /// More than the largest offset, so that match finders can also compare some bytes in front of a match
 pub(crate) const HISTORY: usize = WINDOW_SIZE + 16;
 
 /// A segment on its way into the output
 pub(crate) struct Stream<'a, 'o> {
     pub(crate) segment: Segment<'a>,
-    pub(crate) out: BitWriter<'o>,
+    pub(crate) out: &'a mut BitWriter<'o>,
+    list: &'a mut List,
     scratch: &'a mut Scratch,
-    /// Whether to try several codes for each block, which takes some ten thousand cycles more. It makes blocks of 1 KB
-    /// 0.2% smaller, those of 4 KB 0.1%, and those of 64 KB 0.02%.
-    pub(crate) best: bool,
-    /// Whether small segments may get the static codes without a look at others: with few tokens right away, and otherwise if
-    /// an estimate says that others aren't worth their header
-    pub(crate) quick: bool,
-    /// How many tokens are few, at most 1024. With 64, the header of other codes would nearly always take more than they save. 192 is
-    /// for speed: messages of 128 to 512 bytes take 20 to 60% less time, but get 2 to 4% larger.
-    pub(crate) few: usize,
+    constants: &'a Constants,
     /// Whether [`lengths`](Self::lengths) has to know the symbols
     pub(crate) learns: bool,
+    /// Whether the last piece and the one before are better as two blocks. Then the data has changed.
+    pub(crate) changed: bool,
     /// What one more block costs in bits, except for the 2 for each symbol in its header. For the fast levels, half of this
     /// stands for the time that it takes, because more matches can be found in the same time.
     pub(crate) price: u32,
+    /// Whether the match finder is the one for long matches, or has to be that from the next piece on
+    pub(crate) long: bool,
+    /// How many bytes a token has to stand for on average before that one takes over, or goes on
+    pub(crate) least: u32,
     /// The segment begins behind so many bits of the output.
     start: u64,
     /// How much of the input is in blocks that are written. What is between this and the first piece is going to be stored,
@@ -234,147 +207,159 @@ pub(crate) struct Stream<'a, 'o> {
     written: usize,
     /// So many pieces wait, in the order of the input. The next one starts where they end.
     waiting: usize,
-    pieces: [Piece; PIECES],
+    pieces: &'a mut [Piece; PIECES],
 }
 
 impl<'a, 'o> Stream<'a, 'o> {
     /// A stream with a single segment
     #[cfg(test)]
-    pub(crate) fn new(input: &'a [u8], out: &'o mut [u8], scratch: &'a mut Scratch) -> Stream<'a, 'o> {
-        Stream::go_on(Segment::whole(input), BitWriter::new(out), scratch)
+    pub(crate) fn new(input: &'a [u8], out: &'a mut BitWriter<'o>, memory: &'a mut Memory) -> Stream<'a, 'o> {
+        let segment = Segment::whole(input);
+        let list = list_for(&segment, &mut memory.list).unwrap();
+        Stream::go_on(segment, CONSTANTS.for_ever(), out, list, &mut memory.work).unwrap()
     }
 
-    pub(crate) fn go_on(segment: Segment<'a>, out: BitWriter<'o>, scratch: &'a mut Scratch) -> Stream<'a, 'o> {
-        let (at, start) = (segment.from, out.position());
-        let pieces = core::array::from_fn(|number| Piece { at, word: 0, number, rows: 0, size: 0, gain: UNKNOWN });
-        let (best, quick, few, learns, price) = (false, false, 64, false, 900);
-        Stream { segment, out, scratch, best, quick, few, learns, price, start, written: at, waiting: 0, pieces }
+    /// Returns `None` if there isn't enough memory.
+    #[inline(always)]
+    pub(crate) fn go_on(
+        segment: Segment<'a>,
+        constants: &'a Constants,
+        out: &'a mut BitWriter<'o>,
+        list: &'a mut List,
+        work: &'a mut Option<Box<Work>>,
+    ) -> Option<Stream<'a, 'o>> {
+        let Work { pieces, scratch } = get(work)?;
+        let (learns, price) = (false, 900);
+        let (start, written) = (out.position(), segment.from);
+        (pieces[0].at, pieces[0].word) = (written, 0);
+        Some(Stream {
+            segment,
+            out,
+            list,
+            scratch,
+            constants,
+            learns,
+            changed: false,
+            price,
+            long: false,
+            least: u32::MAX,
+            start,
+            written,
+            waiting: 0,
+            pieces,
+        })
     }
 
-    /// Goes on with the next piece, which is everything up to `end`. Pieces of 16 KB are best, and [`BLOCK_MAX`] is the most.
-    /// The last one ends where the input does: with it, everything gets written.
+    /// Goes on with the next piece, which is everything up to `end`. Pieces of 16 KB are best. [`BLOCK_MAX`] is the most, of
+    /// which up to 190,000 bytes may be literals: their counts have 16 bits. The last one ends where the input does: with it,
+    /// everything gets written.
     ///
     /// The output never gets larger than if the whole segment were stored, however the pieces are cut.
     pub(crate) fn add(&mut self, end: usize, matches: &Matches) -> Result<(), NoSpace> {
-        let alone = self.waiting == 0 && end == self.segment.input.len() && !self.segment.known;
-        if self.quick && alone && matches.few(end - self.written, self.few) {
-            return self.write_few(matches);
-        }
         let at = self.pieces[self.waiting % PIECES].at;
         debug_assert!(end - at <= BLOCK_MAX);
-        let mut maker = Maker::new(&self.segment.input[..end], at, matches);
+        let mut maker = Maker::new(self.segment.padded, [at, end], matches);
         loop {
             if self.waiting == PIECES - 1
-                || self.pieces[self.waiting % PIECES].word + most_words(end - maker.at) > CAPACITY
+                || self.pieces[self.waiting % PIECES].word as usize + most_words(end - maker.at) > CAPACITY
             {
-                self.write(false)?;
+                self.write(false);
+                self.out.fits()?;
             }
             // In a dictionary, only the symbols can be of interest.
             let known = self.segment.known;
-            let done = known && !self.learns || self.take(&mut maker);
+            let [done, long] = if known && !self.learns { [true; 2] } else { self.take(&mut maker) };
             if known {
                 (self.pieces[0].at, self.written) = (end, end);
-                return Ok(());
-            }
-            self.waiting += 1;
-            if done {
-                return if end == self.segment.input.len() { self.write(true) } else { Ok(()) };
-            }
-        }
-    }
-
-    /// Writes the rest of the input as a block with the static codes, straight from the matches. In messages of 64 bytes, this takes
-    /// a third of the time of a list whose tokens get counted.
-    #[inline(never)]
-    fn write_few(&mut self, matches: &Matches) -> Result<(), NoSpace> {
-        self.scratch.set_static();
-        let Scratch { static_table: table, spare, .. } = &mut *self.scratch;
-        let (input, last, mut tail) = (self.segment.input, self.segment.last, self.out.tail(spare));
-        let (mut at, mut i) = (self.written, 0);
-        let (mut word, mut bits) = ((last as u64 | (BLOCK_STATIC as u64) << 1) << 61, 3);
-        loop {
-            no_unrolling();
-            tail.append(word, bits);
-            if at > input.len() {
                 break;
             }
-            if i < matches.count && at >= matches.base + matches.start[i] as usize {
-                let (rest, offset) = (matches.base + matches.end[i] as usize - at, matches.offset[i]);
-                let len = next_len(rest);
-                (word, bits) = match_entry(table, len, offset);
-                (at, i) = (at + len, i + (len == rest) as usize);
-            } else {
-                word = table[input.get(at).map_or(EOB, |&byte| byte as usize)];
-                bits = word;
-                at += 1;
+            // Another match finder takes over if it is the better one for data like this, and if enough is left to pay for the change.
+            // It does the same piece again.
+            if long != self.long && self.segment.input.len() - end > 1 << 14 {
+                if !long {
+                    // For this one, the segment ends here.
+                    (self.segment.input, self.segment.last) = (&self.segment.input[..self.at()], false);
+                    self.write(true);
+                }
+                self.long = long;
+                break;
+            }
+            self.changed = self.waiting > 0 && self.gain(self.waiting - 1) == 0;
+            self.waiting += 1;
+            if done {
+                if end == self.segment.input.len() {
+                    self.write(true);
+                }
+                break;
             }
         }
-        let state = tail.state();
-        let bits = self.out.appended(state);
-        if bits >= self.stored_size(input.len(), last) {
-            return self.store(input.len(), last);
-        }
-        self.out.reserve(bits)?;
-        self.out.advance(state, &self.scratch.spare);
-        self.written = input.len();
-        Ok(())
+        self.out.fits()
+    }
+
+    /// Where the next piece begins
+    pub(crate) fn at(&self) -> usize {
+        self.pieces[self.waiting % PIECES].at
     }
 
     /// The same as [`add`](Self::add), but the block ends there, too.
     #[allow(dead_code)] // for the high levels
     pub(crate) fn block(&mut self, end: usize, matches: &Matches) -> Result<(), NoSpace> {
         self.add(end, matches)?;
-        self.write(true)
+        self.write(true);
+        self.out.fits()
     }
 
     /// Makes one more piece, as large as there is room for in the list, but doesn't add it to the others yet. Returns whether
-    /// this was all.
-    fn take(&mut self, maker: &mut Maker) -> bool {
-        let Scratch { list, counts, batch, counter, recent, .. } = &mut *self.scratch;
-        let Piece { at, word, number, .. } = self.pieces[self.waiting % PIECES];
-        let (next, done) = maker.fill(list, word, batch);
-        let (words, block) = (&list[word..next], &self.segment.input[at..maker.at]);
-        let counts = &mut counts[number % PIECES];
-        self.pieces[self.waiting % PIECES].rows = counter.count(words, block, at, maker.direct, counts);
+    /// this was all, and whether its tokens are so long that the match finder for long matches is the better one. That one isn't
+    /// as fast as the others where a match goes on and on.
+    fn take(&mut self, maker: &mut Maker) -> [bool; 2] {
+        let Scratch { counter, recent, nothing, .. } = &mut *self.scratch;
+        let rest = self.pieces.get_mut(self.waiting..);
+        let Some([piece, after]) = rest.and_then(|pieces| pieces.first_chunk_mut()) else { return [true; 2] };
+        let word = piece.word as usize;
+        let (next, done) = prof!(list, maker.fill(self.list, word));
+        count!(tokens, next - word);
+        count!(matches, maker.matches.count);
+        count!(starts, 1);
+        let (words, input) = (&self.list[word..next], self.segment.input);
+        piece.rows = prof!(count, counter.count(words, input, maker.direct, &mut piece.counts));
         if self.learns {
-            learn(recent, counts, block.len());
+            learn(recent, &piece.counts, maker.at - piece.at);
         }
-        let after = &mut self.pieces[(self.waiting + 1) % PIECES];
-        *after = Piece { at: maker.at, word: next, size: 0, gain: UNKNOWN, ..*after };
-        done
+        (piece.size, piece.gain) = (estimate(&piece.counts, nothing, self.price), UNKNOWN);
+        (after.at, after.word) = (maker.at, next as u32);
+        let (least, single) = ((next - word + maker.direct) as u64 * self.least as u64, maker.matches.count <= 1);
+        let bytes = if single { 0 } else { (maker.at - piece.at) as u64 };
+        [done, bytes >= least]
+    }
+
+    /// How much smaller the output gets if a piece is joined with the next one, which is there, too
+    #[inline(never)]
+    fn gain(&mut self, i: usize) -> u32 {
+        let Some([a, b, next]) = self.pieces.get_mut(i..).and_then(|rest| rest.first_chunk_mut()) else { return 0 };
+        if a.gain == UNKNOWN {
+            let apart = a.size.saturating_add(b.size);
+            let long = next.at - a.at > JOINED_MAX || apart > JOINED_SIZE;
+            a.gain = if long { 0 } else { apart.saturating_sub(estimate(&a.counts, &b.counts, self.price)) };
+        }
+        a.gain
     }
 
     /// Joins neighbours as long as this makes the output smaller, those first that gain the most.
     fn join(&mut self) {
-        let price = self.price;
         while self.waiting > 1 {
-            let (pieces, counts) = (&mut self.pieces, &mut self.scratch.counts);
             let (mut best, mut most) = (0, 0);
-            for i in 0..self.waiting {
-                let counts = |piece: &Piece| &counts[piece.number % PIECES];
-                let piece = &mut pieces[i % PIECES];
-                if piece.size == 0 {
-                    piece.size = size(counts(piece), price);
-                }
-                let Some([a, b, next]) = pieces.get_mut(i.wrapping_sub(1)..).and_then(|rest| rest.first_chunk_mut())
-                else {
-                    continue;
-                };
-                if a.gain == UNKNOWN {
-                    let apart = a.size.saturating_add(b.size);
-                    let long = next.at - a.at > JOINED_MAX || apart > JOINED_SIZE;
-                    a.gain = if long { 0 } else { apart.saturating_sub(size_together(counts(a), counts(b), price)) };
-                }
-                if a.gain > most {
-                    (best, most) = (i, a.gain);
+            for i in 1..self.waiting {
+                let gain = self.gain(i - 1);
+                if gain > most {
+                    (best, most) = (i, gain);
                 }
             }
+            let pieces = &mut self.pieces;
             let Some([a, b]) = pieces.get_mut(best.wrapping_sub(1)..).and_then(|rest| rest.first_chunk_mut()) else {
                 return;
             };
-            if let Ok([to, more]) = counts.get_disjoint_mut([a.number, b.number]) {
-                add_all(to, more);
-            }
+            add_all(&mut a.counts, &b.counts);
             (a.rows, a.size, a.gain) = (a.rows | b.rows, a.size + b.size - most, UNKNOWN);
             if let Some(before) = pieces.get_mut(best.wrapping_sub(2)) {
                 before.gain = UNKNOWN;
@@ -383,68 +368,78 @@ impl<'a, 'o> Stream<'a, 'o> {
         }
     }
 
-    /// Removes a piece from those that wait. Its number is free again.
+    /// Removes a piece from those that wait.
     #[inline(never)]
     fn remove(&mut self, i: usize) {
-        let piece = self.pieces[i % PIECES];
-        self.pieces.copy_within(i % PIECES + 1.., i % PIECES);
-        self.pieces[PIECES - 1] = piece;
-        self.waiting -= 1;
+        if i < self.waiting && self.waiting < PIECES {
+            self.pieces.copy_within(i + 1..self.waiting + 1, i);
+            self.waiting -= 1;
+        }
     }
 
     /// Writes all blocks, except for the last one if it may go on in the next piece.
     #[inline(never)]
-    fn write(&mut self, all: bool) -> Result<(), NoSpace> {
-        self.join();
-        while self.waiting > 1 || self.waiting == 1 && (all || self.pieces[1].word - self.pieces[0].word > CAPACITY / 2)
+    fn write(&mut self, all: bool) {
+        prof!(join, self.join());
+        while self.waiting > 1
+            || self.waiting == 1 && (all || self.pieces[1].word - self.pieces[0].word > CAPACITY as u32 / 2)
         {
-            self.write_block()?;
+            self.write_block();
             self.remove(0);
         }
         // The tokens that are left move to the front.
         let pieces = &mut self.pieces[..=self.waiting % PIECES];
         let (first, end) = (pieces[0].word, pieces[pieces.len() - 1].word);
-        self.scratch.list.copy_within(first..end, 0);
+        let words = first as usize..end as usize;
+        // This is always so, but the compiler doesn't know that.
+        if words.start <= words.end && words.end <= self.list.len() {
+            self.list.copy_within(words, 0);
+        }
         for piece in pieces {
             piece.word -= first;
         }
-        Ok(())
     }
 
     /// Writes the first piece as a block.
-    fn write_block(&mut self) -> Result<(), NoSpace> {
-        let [Piece { at: from, word, number, rows, .. }, Piece { at: end, word: next, .. }, ..] = self.pieces;
+    fn write_block(&mut self) {
+        let [Piece { at: from, word, rows, size, .. }, Piece { at: end, word: next, .. }, ..] = *self.pieces;
         let done = end == self.segment.input.len();
         let last = done && self.segment.last;
-        let (dynamic, fixed) = self.scratch.choose_codes(number, next - word, self.best, self.quick);
+        // An estimate is enough to save time, but with few different symbols, a header is much shorter.
+        let least = if self.learns { 0 } else { (size / 256 + HEADER).saturating_sub(self.price) };
+        let (word, next) = (word as usize, next as usize);
+        let counts = &mut self.pieces[0].counts;
+        let (dynamic, fixed) = prof!(codes, self.scratch.choose_codes(counts, next - word, least));
+        count!(blocks, 1);
         let bits = 3 + dynamic.min(fixed);
         let start = self.out.position();
         let coded = start + self.stored_size(from, false) + bits;
         let stored = start + self.stored_size(end, last);
         // Even if everything after this block gets stored, it all has to stay below the limit.
         let limit = self.start + (end - self.segment.from) as u64 * 8;
-        if coded >= stored || coded > limit && !done {
-            return if done { self.store(end, last) } else { Ok(()) };
+        let coded_is_less = coded < stored && (coded <= limit || done);
+        if coded_is_less || done {
+            // Everything in front of this block, or this one, too
+            let end = if coded_is_less { from } else { end };
+            store(&self.segment.input[self.written..end], last && !coded_is_less, self.out);
         }
-        self.store(from, false)?;
-        self.out.reserve(bits)?;
+        if !coded_is_less {
+            return;
+        }
         let kind = if dynamic < fixed { BLOCK_DYNAMIC } else { BLOCK_STATIC };
         self.out.put(last as u64 | (kind as u64) << 1, 3);
-        let Scratch { litlen, offset, header, table, spare, .. } = &mut *self.scratch;
-        if dynamic < fixed {
-            header.write(table, &mut self.out, spare);
-            table::fill(table, litlen, offset, rows);
+        let Scratch { litlen, offset, header, table, .. } = &mut *self.scratch;
+        let table = if dynamic < fixed {
+            prof!(header, header.write(table, self.out));
+            prof!(tables, table::fill(table, litlen.parts(), offset.parts(), rows));
+            table
         } else {
-            self.scratch.set_static();
-        }
-        let Scratch { list, table, static_table, spare, .. } = &mut *self.scratch;
-        let table = if dynamic < fixed { table } else { static_table };
-        write(table, &list[word..next], &self.segment.input[from..end], from, &mut self.out, spare);
-        let entry = table[EOB];
-        self.out.put(entry >> (entry.wrapping_neg() & 63), entry as u32 & 63);
+            &self.constants.table
+        };
+        prof!(write, write(table, &self.list[word..next], self.segment.input, self.out));
+        self.out.append(table[EOB]);
         debug_assert_eq!(self.out.position(), coded);
         self.written = end;
-        Ok(())
     }
 
     /// Forgets the symbols of earlier streams. Whoever asks for [`lengths`](Self::lengths) has to do this when a stream begins.
@@ -453,42 +448,56 @@ impl<'a, 'o> Stream<'a, 'o> {
     }
 
     /// Takes about 1024 of the first bytes for the latest symbols, and returns how many different ones there are.
-    pub(crate) fn sample(&mut self) -> u32 {
+    fn sample(&mut self) -> u32 {
         let (recent, bytes) = (&mut self.scratch.recent, self.segment.input);
         let (bytes, mut used) = (&bytes[..bytes.len().min(8192)], 0);
         recent.fill(0);
         // The distance is odd, because many files have records of 2, 4 or 8 bytes.
-        for &byte in bytes.iter().step_by(bytes.len() / 1024 | 1) {
-            no_unrolling();
+        let mut rest = bytes;
+        while let Some(&byte) = rest.first() {
             let count = &mut recent[byte as usize];
             used += (*count == 0) as u32;
             *count += 1;
+            rest = rest.get(bytes.len() / 1024 | 1..).unwrap_or_default();
         }
+        recent[SYMBOLS] = 4096;
         used
     }
 
     /// How long the codewords of the latest symbols would be, how many bits a byte takes with them on average, and how many 16ths
     /// of a bit a literal
     ///
-    /// Matches make literals more expensive, and then even more matches seem to be worth it. If all bytes would take less as
-    /// literals, that has gone too far, and this only tells about literals. In hexadecimal numbers, it saves a tenth.
-    pub(crate) fn lengths(&self) -> (Lengths, u32, u32) {
+    /// Before anything is known, literals have typical lengths, which depend on how many different bytes there are, and the
+    /// others have none. How often each byte comes would be misleading, because matches take away what is common.
+    pub(crate) fn lengths(&mut self) -> (Lengths, u32, u32) {
+        let new = self.scratch.recent[SYMBOLS] == 0;
+        let used = if new { self.sample() } else { 0 };
         let recent = &self.scratch.recent;
-        let bytes = recent[SYMBOLS].max(1) as u64;
+        let bytes = recent[SYMBOLS].max(1);
         let mut lens = lengths(recent);
-        let mut size = bits(&recent[..SYMBOLS], &lens) + extra_size(recent);
+        // At most some million bytes are known, so 32 bits are enough.
+        let size = (bits(&recent[..SYMBOLS], &lens) + extra_size(recent)) as u32;
         let mut literals = *recent;
         literals[EOB..].fill(0);
-        let (alone, count) = (lengths(&literals), literals.iter().sum::<u32>() as u64);
-        let alone_bits = bits(&literals[..SYMBOLS], &alone);
-        let size_alone = alone_bits * bytes / count.max(1);
-        if count > 0 && size_alone < size {
-            (lens, size) = (alone, size_alone);
+        let (alone, count) = (lengths(&literals), sum(&literals));
+        let alone_bits = bits(&literals[..SYMBOLS], &alone) as u32;
+        let mut average = (size + bytes / 2) / bytes;
+        let mut literals = 16 * alone_bits / count.max(1);
+        if new {
+            self.forget();
+            // The logarithm, rounded, but at least 1
+            let len = (used * used | 2).ilog2().div_ceil(2) as u8;
+            for (symbol, to) in lens.iter_mut().enumerate() {
+                no_unrolling();
+                *to = if symbol < EOB { len } else { 0 };
+            }
+            average = 4;
+            literals += 12; // That's what they take without matches. With them, it becomes a bit more.
         }
-        let (litlen, columns) = lens.split_first_chunk().unwrap();
-        let offset = core::array::from_fn(|symbol| columns[symbol + (symbol >= 2) as usize]);
-        let average = ((size + bytes / 2) / bytes) as u32;
-        (Lengths { litlen: *litlen, offset }, average, (16 * alone_bits / count.max(1)) as u32)
+        let mut all = Lengths { litlen: [0; OFFSETS], offset: [0; 32] };
+        all.litlen.copy_from_slice(&lens[..OFFSETS]);
+        all.offset.copy_from_slice(&lens[OFFSETS..][..32]);
+        (all, average, literals)
     }
 
     /// The size in bits of what isn't written yet up to `end`, if that is stored
@@ -496,17 +505,33 @@ impl<'a, 'o> Stream<'a, 'o> {
         stored_size(self.out.position(), end - self.written, last)
     }
 
-    /// Stores what isn't written yet up to `end`.
-    pub(crate) fn store(&mut self, end: usize, last: bool) -> Result<(), NoSpace> {
-        let bytes = &self.segment.input[self.written..end];
-        self.written = end;
-        store(bytes, last, &mut self.out)
-    }
-
     /// The size of the output in bytes
     #[cfg(test)]
     pub(crate) fn finish(self) -> usize {
         self.out.bits().bytes()
+    }
+}
+
+/// The list for a segment, in steps of 1 KB, so that inputs that get a bit larger each time don't need new memory each time
+#[inline(always)]
+pub(super) fn list_for<'a>(segment: &Segment, memory: &'a mut Box<[u8]>) -> Option<&'a mut List> {
+    Some(grow(memory, 4 * list_len((segment.input.len() - segment.from) | 1023))?.as_chunks_mut().0)
+}
+
+/// Writes a segment as a single block with the static codes, or stores it if that isn't larger. Without a look at how often there is
+/// what, messages of 64 bytes take half as many instructions.
+#[inline(always)]
+pub(crate) fn write_few(segment: &Segment, matches: &Matches, table: &Table, list: &mut List, out: &mut BitWriter) {
+    let Segment { input, padded, from, last, .. } = *segment;
+    let words = Maker::new(padded, [from, input.len()], matches).fill(list, 0).0;
+    let before = out.bits();
+    out.put(last as u64 | (BLOCK_STATIC as u64) << 1, 3);
+    write(table, list.get(..words).unwrap_or_default(), input, out);
+    out.append(table[EOB]);
+    let bytes = input.get(from..).unwrap_or_default();
+    if out.position() >= before.size + stored_size(before.size, bytes.len(), last) {
+        out.back(before);
+        store(bytes, last, out);
     }
 }
 
@@ -519,16 +544,12 @@ fn stored_size(position: u64, len: usize, last: bool) -> u64 {
 }
 
 /// Appends stored blocks.
-pub(super) fn store(mut bytes: &[u8], last: bool, out: &mut BitWriter) -> Result<(), NoSpace> {
-    out.reserve(stored_size(out.position(), bytes.len(), last))?;
+pub(super) fn store(mut bytes: &[u8], last: bool, out: &mut BitWriter) {
     let mut done = bytes.is_empty() && !last;
     while !done {
         let (now, rest) = bytes.split_at(bytes.len().min(STORED_MAX));
         (bytes, done) = (rest, rest.is_empty());
-        out.put((last & done) as u64 | (BLOCK_STORED as u64) << 1, 3);
-        let n = now.len() as u16;
-        out.put_bytes(&(n as u32 | (!n as u32) << 16).to_le_bytes());
+        out.put_stored(last & done, now.len());
         out.put_bytes(now);
     }
-    Ok(())
 }

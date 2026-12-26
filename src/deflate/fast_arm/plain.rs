@@ -26,7 +26,7 @@ pub(super) fn find(
         let old = core::mem::replace(&mut table[(hash >> (32 - HASH_BITS)) as usize], new);
         // The number is only small if both have the same bits of the hash, too.
         let offset = new.wrapping_sub(old);
-        let offset = if offset < WINDOW_SIZE as u32 { offset as u16 } else { 0 };
+        let offset = if offset <= WINDOW_SIZE as u32 { offset as u16 } else { 0 };
         if offset != 0 && offset != last {
             hits.here[n] = (p - BACK) as u16;
             hits.there[n] = (p - BACK) as u16 - offset;
@@ -43,11 +43,11 @@ pub(super) fn compare(w: &Window, step: usize, n: usize, hits: &mut Hits) {
     for i in 0..n {
         let (here, there) = (hits.here[i], hits.there[i]);
         let same = |k: &usize| w[here as usize + k] == w[there as usize + k];
-        let from = 15 - (1..16).rev().take_while(same).count();
+        let front = (1..16).rev().take_while(same).count();
         let to = 15 + (16..32).take_while(same).count();
         let slots = ((here - last) as usize / step).min(FAR);
-        let cheaper = CHEAPER[(here - there).leading_zeros() as usize];
-        hits.reach[i] = [16 * slots as u8 + from as u8, 8 * to as u8 + cheaper];
+        let cheaper = CHEAPER[(((here - there) >> 8) as u8).leading_zeros() as usize];
+        hits.reach[i] = [16 * slots as u8 + front as u8, 8 * to as u8 + cheaper];
         last = here;
     }
 }
@@ -63,21 +63,21 @@ struct Way {
 
 /// Goes through the `n` hits of each lane, and finds out which of them are worth it after the best one of three ways up to
 /// there. Each time, a new way begins, which is better than all before it.
-pub(super) fn choose(hits: &Hits, step: usize, n: usize, rows: &mut Rows) {
+pub(super) fn choose(hits: &Hits, step: usize, cost: u8, n: usize, rows: &mut Rows) {
     for lane in 0..LANES {
         let mut ways = [Way { more: 0, reach: 0 }, Way { more: 255, reach: 0 }, Way { more: 255, reach: 0 }];
         for row in 0..n {
             let [near, far] = hits.reach[lane * n + row];
             ways.iter_mut().for_each(|w| w.reach = w.reach.saturating_sub(DISTANCES[step][near as usize / 16]));
             // The match starts after the end of the way's last one. All bytes up to there are a loss.
-            let costs = ways.map(|w| w.reach.max(8 * (near % 16)).saturating_add(w.more));
+            let costs = ways.map(|w| w.reach.max(8 * (15 - near % 16)).saturating_add(w.more));
             let mut best = 0;
             for w in 1..3 {
                 if costs[w] < costs[best] {
                     best = w;
                 }
             }
-            let gain = far.saturating_sub(COST).saturating_sub(costs[best]);
+            let gain = far.saturating_sub(cost).saturating_sub(costs[best]);
             rows.both[row][0][lane] = if gain != 0 { !0 } else { 0 };
             rows.both[row][1][lane] = (best as u8).wrapping_neg();
             if gain != 0 {
@@ -116,7 +116,7 @@ pub(super) fn collect(b: &Batch, to: usize, hits: &Hits, n: usize, rows: &Rows, 
     for lane in 0..LANES {
         for i in (0..n).filter(|row| rows.taken[row / 8][lane] >> (row % 8) & 1 != 0).map(|row| lane * n + row) {
             let (here, [near, far]) = (hits.here[i] as usize + 1, hits.reach[i]);
-            let (start, end) = (here + near as usize % 16, here + far as usize / 8);
+            let (start, end) = (here + 15 - near as usize % 16, here + far as usize / 8);
             chosen.push((start, end, (hits.here[i] - hits.there[i]) as usize, far / 8 == 31));
         }
     }
@@ -136,14 +136,14 @@ pub(super) fn collect(b: &Batch, to: usize, hits: &Hits, n: usize, rows: &Rows, 
         }
         chosen[i].1 = done;
     }
-    let mut done = found.end[found.count].wrapping_sub(b.shift) as i32 as usize;
+    let mut done = b.from;
     for (start, end, offset, _) in chosen {
         let (start, end) = (start.max(done), end.min(b.limit));
         done = done.max(end);
         if end >= start + 3 {
             found.count += 1;
-            found.start[found.count] = b.shift.wrapping_add(start as u32);
-            found.end[found.count] = b.shift.wrapping_add(end as u32);
+            found.start[found.count] = start as u32;
+            found.end[found.count] = end as u32;
             found.offset[found.count] = offset as u32;
         }
     }

@@ -27,7 +27,7 @@ zeroable! {
     }
 }
 
-/// The entry, the rest and x of a step. (See `replay.rs`.)
+/// The entry, the rest and x of a step. (See `replay/mod.rs`.)
 type Record = [u32; 3];
 
 /// The record of a step without an offset that the tables can't resolve. `rest` is such that there isn't another literal.
@@ -185,12 +185,6 @@ impl Store {
     pub(super) fn records(&self, lane: u32, steps: Range<u32>) -> Records<'_> {
         let end = STRIDE.min(steps.end as usize);
         let start = end.min(steps.start as usize);
-        let part = |i: usize| &self.lanes[lane as usize].as_chunks::<STRIDE>().0[i][start..end];
-        Records {
-            entry: part(0),
-            rest: part(1),
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            x: part(2),
-        }
+        Records(from_fn(|i| &self.lanes[lane as usize].as_chunks::<STRIDE>().0[i][start..end]))
     }
 }

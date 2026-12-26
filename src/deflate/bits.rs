@@ -1,6 +1,6 @@
 //! Writes bits to a buffer, the lowest one of each byte first.
 use super::NoSpace;
-use crate::common::no_unrolling;
+use crate::common::{BLOCK_STORED, likely, no_unrolling};
 
 pub(crate) struct BitWriter<'a> {
     out: &'a mut [u8],
@@ -21,89 +21,79 @@ pub(crate) struct Bits {
 
 impl Bits {
     /// How many bytes they take. If the last one isn't complete, the rest of it are zeros.
+    #[cfg(test)]
     pub(crate) fn bytes(self) -> usize {
         self.size.div_ceil(8) as usize
     }
 }
 
-/// A piece of the output that is as long as this can be written without checks, because all positions in it are
-/// 16-bit numbers of bits, and up to 64 bytes are written at once.
-pub(crate) type Window = [u8; 8192 + 64];
-
-/// The end of the output during a batch: it begins in the ninth byte of the window.
+/// The end of the output, for a loop that keeps it in registers
 pub(crate) struct Tail<'a> {
-    window: &'a mut Window,
-    /// Where the 8 bytes with the last bits start, in bits. Only the lowest 16 bits count.
+    out: &'a mut [u8],
+    /// The last place in it where 8 bytes can start
+    most: usize,
+    /// How many bits there are, minus 57. Eight times less than that is where the last 8 bytes start.
     at: u64,
     last: u64,
     /// The number 7, but the compiler doesn't know that. Otherwise it wouldn't use the instruction for "and not".
     seven: u64,
 }
 
-impl<'a> Tail<'a> {
-    /// How many bits can be appended at least to a new one
-    pub(crate) const BITS: usize = (1 << 16) - 15;
-    /// How many can be appended now
-    pub(crate) fn room(&self) -> usize {
-        !self.at as u16 as usize
+/// Joins the codewords of some entries. Returns them at the top of a word, and their number of bits in the lowest byte of another
+/// one. What is in the lowest 6 bits of the first one, or above that byte, means nothing.
+#[inline(always)]
+pub(crate) fn join<const N: usize>(entries: [u64; N]) -> (u64, u64) {
+    let (mut word, mut bits) = (entries[0], entries[0]);
+    for &e in &entries[1..] {
+        word = word.wrapping_shr(e as u32) | e;
+        bits = bits.wrapping_add(e);
     }
+    (word, bits)
+}
+
+impl Tail<'_> {
     /// How many can be appended at once: a byte of a word may already have 7 others.
     pub(crate) const MOST: u64 = 57;
 
-    /// Appends the highest n bits of a word, where n is the lowest 6 bits of `bits` and at most 57. The lowest 6 bits
-    /// of the word can be anything; those between have to be zeros, as well as bits 6 to 15 of `bits`.
+    /// Appends codewords that are [`join`]ed, which have to have at most [`MOST`](Self::MOST) bits.
+    ///
+    /// Returns whether that was possible. It isn't while the output has fewer than 8 bytes. Then [`BitWriter::append`] has to be
+    /// used.
     #[inline(always)]
-    pub(crate) fn append(&mut self, word: u64, bits: u64) {
-        self.last = self.last.wrapping_shr(bits as u32) | word & !63;
-        self.at = self.at.wrapping_add(bits);
-        let at = (self.at as u16 >> 3) as usize;
-        *self.window[at..].first_chunk_mut().unwrap() = (self.last >> (!self.at & self.seven & 7)).to_le_bytes();
+    pub(crate) fn append(&mut self, (word, bits): (u64, u64)) -> bool {
+        let at = self.at.wrapping_add(bits as u8 as u64);
+        // The last of these 8 bytes has the last bit, so nothing is written behind it.
+        let from = (at >> 3) as usize;
+        // On ARM, this makes the check of the range shorter. Other CPUs have no register left for one more number.
+        let fits = !cfg!(target_arch = "aarch64") || from <= self.most;
+        let to = self.out.get_mut(from..from.wrapping_add(8));
+        if likely(fits && to.is_some())
+            && let Some(to) = to
+        {
+            self.last = self.last.wrapping_shr(bits as u32) | word & !63;
+            self.at = at;
+            to.copy_from_slice(&self.last.wrapping_shr((!at & self.seven) as u32).to_le_bytes());
+            return true;
+        }
+        false
     }
 
-    /// The same end of the output, for a loop that keeps it in registers. [`set`](Self::set) takes over its new state.
+    /// Whether the number in the lowest byte, which is at most 185, is one that can be appended at once
     #[inline(always)]
-    pub(crate) fn copy(&mut self) -> Tail<'_> {
-        Tail { window: self.window, ..*self }
-    }
-    #[inline(always)]
-    pub(crate) fn set(&mut self, state: (u64, u64)) {
-        (self.at, self.last) = state;
+    pub(crate) fn fits(bits: u64) -> bool {
+        if cfg!(target_arch = "aarch64") {
+            // A test of one bit is one instruction less than one of a byte.
+            bits.wrapping_add(127 - Tail::MOST) & 128 == 0
+        } else {
+            bits as u8 <= Tail::MOST as u8
+        }
     }
 
-    /// What the writer has to know
+    /// What the writer has to know: see [`BitWriter::set`]
     #[inline(always)]
     pub(crate) fn state(&self) -> (u64, u64) {
         (self.at, self.last)
     }
-
-    /// Appends the codewords of a few entries of the table, together if they fit in one word. `fit` says that they do.
-    #[inline(always)]
-    pub(crate) fn append_all<const N: usize>(&mut self, entries: [u64; N], fit: bool) {
-        let (mut word, mut bits) = (entries[0], entries[0]);
-        for &e in &entries[1..] {
-            word = word.wrapping_shr(e as u32) | e;
-            bits = bits.wrapping_add(e);
-        }
-        if fit || bits as u8 <= Tail::MOST as u8 {
-            self.append(word, bits);
-        } else {
-            // Only the copy has to be in memory, and it isn't made in the usual case.
-            let (state, copy) = (self.state(), entries);
-            (self.at, self.last) = append_each(self.window, state, &copy);
-        }
-    }
-}
-
-/// Appends the codewords of some entries one after the other, and returns the new state.
-#[cold]
-#[inline(never)]
-fn append_each(window: &mut Window, (at, last): (u64, u64), entries: &[u64]) -> (u64, u64) {
-    let mut tail = Tail { window, at, last, seven: 7 };
-    // The compiler knows that there are always 3, and would write this down as often.
-    for &e in core::hint::black_box(entries) {
-        tail.append(e, e);
-    }
-    tail.state()
 }
 
 impl<'a> BitWriter<'a> {
@@ -122,78 +112,82 @@ impl<'a> BitWriter<'a> {
         self.size
     }
 
-    /// Fails if there is no room for this many bits after those that are already there.
-    pub(crate) fn reserve(&self, bits: u64) -> Result<(), NoSpace> {
-        let end = (self.size + bits).div_ceil(8);
-        if end <= self.out.len() as u64 { Ok(()) } else { Err(NoSpace) }
+    /// Fails if there was no room for all of them. Nothing else here tells about that: what doesn't fit isn't written.
+    pub(crate) fn fits(&self) -> Result<(), NoSpace> {
+        if self.size <= self.out.len() as u64 * 8 { Ok(()) } else { Err(NoSpace) }
     }
 
-    /// Appends the lowest `count` bits (1 to 57), for which there has to be room. The others have to be zeros.
+    /// Appends the lowest `count` bits (1 to 57). The others have to be zeros.
     #[inline(never)]
     pub(crate) fn put(&mut self, bits: u64, count: u32) {
         debug_assert!((1..=57).contains(&count) && bits >> count == 0);
-        let from = self.size / 8;
-        self.last = self.last >> (count & 63) | bits << (count.wrapping_neg() & 63);
-        self.size += count as u64;
-        // All bits from the first byte on that changes
-        let mut now = self.last >> ((8 * from).wrapping_sub(self.size) & 63);
-        for to in &mut self.out[from as usize..self.size.div_ceil(8) as usize] {
+        self.append(bits << (count.wrapping_neg() & 63) | count as u64);
+    }
+
+    /// Appends the highest n bits of an entry, where n is the lowest 6 bits. The bits between have to be zeros. If there is no room,
+    /// they only get counted.
+    #[inline(never)]
+    pub(crate) fn append(&mut self, entry: u64) {
+        self.last = self.last.wrapping_shr(entry as u32) | entry & !63;
+        self.size += entry & 63;
+        let end = self.size.div_ceil(8) as usize;
+        // The last 8 bytes
+        let mut bits = self.last.wrapping_shr(self.size.wrapping_neg() as u32 % 8);
+        let Some(out) = self.out.get_mut(..end) else { return };
+        if let Some(to) = out.last_chunk_mut() {
+            *to = bits.to_le_bytes();
+            return;
+        }
+        // At the start of the output, there are fewer.
+        for to in out.iter_mut().rev() {
             no_unrolling();
-            *to = now as u8;
-            now >>= 8;
+            *to = (bits >> 56) as u8;
+            bits <<= 8;
         }
     }
 
-    /// The end of the output, where up to [`Tail::BITS`] bits can be appended, for which there has to be room. At the
-    /// ends of the output the window has to be somewhere else: that is `spare`. Pass the result of [`Tail::state`] to
-    /// [`advance`](BitWriter::advance) then.
-    #[inline(never)]
-    pub(crate) fn tail<'b>(&'b mut self, spare: &'b mut Window) -> Tail<'b> {
-        let (at, last) = (self.size % 8 + 7, self.last);
-        // What is in front of the window's first byte. That's right there already, if it is a part of the output.
-        *spare.first_chunk_mut().unwrap() = (last << (self.size % 8)).to_le_bytes();
-        Tail { window: self.window().unwrap_or(spare), at, last, seven: core::hint::black_box(7) }
-    }
-
-    /// The window that begins 8 bytes before the last incomplete byte
+    /// The end of the output, where [`Tail::append`] writes 8 bytes at a time, if there is room for so many
     #[inline(always)]
-    fn window(&mut self) -> Option<&mut Window> {
-        let start = (self.size / 8).checked_sub(8)?;
-        self.out.get_mut(start as usize..)?.first_chunk_mut()
+    pub(crate) fn tail(&mut self) -> Option<Tail<'_>> {
+        let most = self.out.len().checked_sub(8)?;
+        let at = self.size.wrapping_sub(Tail::MOST);
+        Some(Tail { out: self.out, most, at, last: self.last, seven: core::hint::black_box(7) })
     }
 
-    /// How many bits have been appended.
-    pub(crate) fn appended(&self, (at, _): (u64, u64)) -> u64 {
-        at as u16 as u64 - (self.size % 8 + 7)
+    /// Takes over what has been appended to the [`Tail`].
+    #[inline(always)]
+    pub(crate) fn set(&mut self, (at, last): (u64, u64)) {
+        (self.size, self.last) = (at.wrapping_add(Tail::MOST), last);
     }
 
-    /// Takes over what has been appended.
-    #[inline(never)]
-    pub(crate) fn advance(&mut self, (at, last): (u64, u64), spare: &Window) {
-        if self.window().is_none() {
-            let (from, bytes) = ((self.size / 8) as usize, at as u16 as usize / 8);
-            self.out[from..from + bytes].copy_from_slice(&spare[8..][..bytes]);
-        }
-        self.size += self.appended((at, last));
-        self.last = last;
+    /// Forgets everything behind what [`bits`](Self::bits) were there.
+    pub(crate) fn back(&mut self, to: Bits) {
+        (self.size, self.last) = (to.size, to.last);
     }
 
-    /// Goes on to the next whole byte and appends these.
+    /// Appends the start of a stored block with so many bytes, which begin at the next whole byte.
+    pub(crate) fn put_stored(&mut self, last: bool, len: usize) {
+        let before = 3 + (self.size as u32 + 3).wrapping_neg() % 8;
+        let len = len as u16 as u64;
+        self.put(last as u64 | (BLOCK_STORED as u64) << 1 | (len | (len ^ 0xffff) << 16) << before, before + 32);
+    }
+
+    /// Goes on to the next whole byte and appends these. If that isn't the first one here, the byte in front of it has to be there
+    /// already.
     #[inline(never)]
     pub(crate) fn put_bytes(&mut self, bytes: &[u8]) {
-        let missing = self.size.wrapping_neg() as u32 % 8;
-        if missing != 0 {
-            self.put(0, missing);
+        let start = self.size.div_ceil(8);
+        let end = start + bytes.len() as u64;
+        self.size = end * 8;
+        let Some(out) = self.out.get_mut(..end as usize) else { return };
+        out[start as usize..].copy_from_slice(bytes);
+        for &byte in &out[out.len().saturating_sub(8)..] {
+            no_unrolling();
+            self.last = self.last >> 8 | (byte as u64) << 56;
         }
-        let start = (self.size / 8) as usize;
-        let end = start + bytes.len();
-        self.out[start..end].copy_from_slice(bytes);
-        self.size = end as u64 * 8;
-        // Bits in complete bytes only matter if there are 8 of them.
-        self.last = self.out[..end].last_chunk().map_or(0, |last| u64::from_le_bytes(*last));
     }
 
-    pub(crate) fn bits(self) -> Bits {
+    pub(crate) fn bits(&self) -> Bits {
         Bits { size: self.size, last: self.last }
     }
 }
@@ -204,37 +198,60 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// Words of all sizes at all positions in a byte. The first of these batches begins where the output does, and the last
-    /// one near its end. All others are far enough from both to be written right there.
+    /// Some bytes, such as the header of zlib, and then bit by bit: the words that are written also have what is in front.
+    #[test]
+    fn after_bytes() {
+        for n in 0..20 {
+            let mut want: Vec<u8> = (0..n).map(|i: u8| 0xa5 ^ i.wrapping_mul(37)).collect();
+            let mut out = vec![0; n as usize + 10];
+            let mut w = BitWriter::new(&mut out);
+            w.put_bytes(&want);
+            (0..80).for_each(|_| w.put(1, 1));
+            want.resize(n as usize + 10, 0xff);
+            assert_eq!(out, want);
+        }
+    }
+
+    /// Entries of all sizes at all positions in a byte, one after the other and three at a time, up to the last byte of the output
     #[test]
     fn append() {
-        let mut spare = [0xaa; size_of::<Window>()];
         let mut random = 1u64;
-        let (batches, words, step) = if cfg!(miri) { (3, 50, 5) } else { (20, 100, 1) };
-        for n in (0..=Tail::MOST).step_by(step) {
+        let (rounds, step) = if cfg!(miri) { (10, 5) } else { (100, 1) };
+        for n in (1..=Tail::MOST).step_by(step) {
             for start in (0..8).step_by(step) {
-                let room = size_of::<Window>() + (2 * batches - 3) * words * n as usize / 16;
-                let (mut out, mut want) = (vec![0x55; room], Vec::new());
+                let size = start as usize + rounds * 3 * n as usize;
+                let (mut out, mut want) = (vec![0x55; size.div_ceil(8)], Vec::new());
                 let mut w = BitWriter::new(&mut out);
                 let mut add = |bits: u64, n: u64| want.extend((0..n).map(|i| (bits >> i & 1) as u8));
                 if start != 0 {
                     w.put(0x55 >> (8 - start), start);
                     add(0x55 >> (8 - start), start as u64);
                 }
-                for batch in 0..batches {
-                    assert!(n < 2 || w.window().is_some() == (1..batches - 1).contains(&batch));
-                    let mut tail = w.tail(&mut spare);
-                    for _ in 0..words {
+                for round in 0..rounds {
+                    let entries = [(); 3].map(|_| {
                         random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-                        let word = random & !(!0 >> n);
-                        tail.append(word | random >> 58, random << 16 | n);
+                        let word = random & !(!0 >> n) & !63;
                         add(word.rotate_left(n as u32), n);
-                    }
+                        word | n
+                    });
+                    let start = w.position();
+                    let Some(mut tail) = w.tail() else {
+                        // The output has less than 8 bytes. That's only so in Miri.
+                        entries.iter().for_each(|&entry| w.append(entry));
+                        continue;
+                    };
+                    let fits = 3 * n <= Tail::MOST;
+                    // 57 bits, which no token has, would get into the lowest byte.
+                    assert!(n > 56 || Tail::fits(join(entries).1) == fits);
+                    let done = round % 2 == 0 && fits && tail.append(join(entries));
                     let state = tail.state();
-                    w.advance(state, &spare);
+                    w.set(state);
+                    if !done {
+                        assert!(round % 2 == 1 || !fits || start + 3 * n < 64);
+                        entries.iter().for_each(|&entry| w.append(entry));
+                    }
                 }
-                let size = w.position() as usize;
-                assert_eq!(size, want.len());
+                assert_eq!(w.position() as usize, want.len());
                 let got = |i: usize| if i < size { out[i / 8] >> (i % 8) & 1 } else { 0 };
                 assert!(want.iter().enumerate().all(|(i, &b)| got(i) == b), "{n} bits after {start}");
             }

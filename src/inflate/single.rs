@@ -7,7 +7,6 @@ use crate::common::*;
 use crate::cpu::Avx2;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 use crate::cpu::Neon;
-use core::hint::select_unpredictable;
 
 /// Where the output goes
 pub(super) struct Output<'a> {
@@ -38,8 +37,12 @@ pub(super) const ROOM: usize = 7 + 32;
 /// already, but if there is a literal, that was for nothing. On Neoverse N2, this costs more than it saves.
 const EARLY: bool = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
 
-/// Decodes up to the end of the block.
+/// Decodes up to the end of the block. After `NoSpace`, it can go on with a larger `out.max`: `s` and `out` are in front of a symbol
+/// that isn't decoded yet, which could be the end.
 pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {
+    if t.litlen.is_empty() {
+        return Err(BadData); // It never is. If `fast` had to find that out, there would be two loops here.
+    }
     loop {
         let stop = fast(t, s, out);
         // `fast` can go past the real ends of the input and the output, but it stops right after the output's. If it is past
@@ -50,23 +53,8 @@ pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), Dec
         if out.at > out.max {
             return Err(NoSpace);
         }
-        if stop == Stop::End {
+        if stop == Stop::End || one_step(t, s, out)? {
             return Ok(());
-        }
-        if s.is_near_end() && s.enter_tail() {
-            continue;
-        }
-        loop {
-            if one_step(t, s, out)? {
-                return Ok(());
-            }
-            if out.at + ROUND <= out.data.len() {
-                break;
-            }
-            // This goes on to the end of the output.
-            if s.is_near_end() {
-                s.enter_tail();
-            }
         }
     }
 }
@@ -75,6 +63,7 @@ pub(super) fn decode(t: View, s: &mut Input, out: &mut Output) -> Result<(), Dec
 #[cold]
 #[inline(never)]
 fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, DecompressError> {
+    s.enter_tail();
     let bad = |pos: u64| if pos + MAX_CODELEN as u64 > s.end { Truncated } else { BadData };
     let x = t.step(s.peek()).map_err(|n| bad(s.pos + n as u64))?;
     let pos = s.pos + x.bits as u64;
@@ -93,13 +82,9 @@ fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decompress
         return Err(NoSpace);
     }
     out.data[out.at..at].copy_from_slice(&x.literals[..x.num_literals]);
-    if x.offset >= x.len {
-        out.data.copy_within(at - x.offset..at - x.offset + x.len, at);
-    } else {
-        for i in at..at + x.len {
-            no_unrolling();
-            out.data[i] = out.data[i - x.offset];
-        }
+    for i in at..at + x.len {
+        no_unrolling();
+        out.data[i] = out.data[i - x.offset];
     }
     (s.pos, out.at) = (pos, at + x.len);
     Ok(false)
@@ -108,29 +93,17 @@ fn one_step(t: View, s: &mut Input, out: &mut Output) -> Result<bool, Decompress
 /// Decodes as long as there is so much input and room for output that nothing has to be checked.
 fn fast(t: View, s: &mut Input, out: &mut Output) -> Stop {
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-    return fast_loops(Neon::get(), t, s, out);
+    return fast_loop(Neon::get(), t, s, out);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Some(cpu) = Avx2::get() {
-        return fast_avx2(cpu, t, s, out);
+        return fast_avx2(cpu, cpu, t, s, out);
     }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
-    fast_loops((), t, s, out)
-}
-#[inline(always)]
-fn fast_loops(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
-    match t {
-        View::Static(t) => static_loop(cpu, t, s, out),
-        View::Dynamic(t) => fast_loop(cpu, t, s, out),
-    }
+    fast_loop((), t, s, out)
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 simd_fn! { Avx2 = "avx2,bmi1,bmi2,lzcnt,popcnt";
-    fn fast_avx2(t: View, s: &mut Input, out: &mut Output) -> Stop {
-        match Avx2::get() {
-            Some(cpu) => fast_loops(cpu, t, s, out),
-            None => Stop::Limit,
-        }
-    }
+    fn fast_avx2(cpu: Avx2, t: View, s: &mut Input, out: &mut Output) -> Stop { fast_loop(cpu, t, s, out) }
 }
 
 /// What the loops do differently on some CPUs
@@ -218,7 +191,7 @@ simd_fn! { Neon = "neon";
     all(target_arch = "x86_64", target_feature = "sse2"),
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
 ))]
-static REPEAT: [[u8; 16]; 17] = {
+pub(super) static REPEAT: [[u8; 16]; 17] = {
     let mut t = [[0; 16]; 17];
     let mut i = 16;
     while i < 17 * 16 {
@@ -274,126 +247,60 @@ fn copy_patterns(
     true
 }
 
-/// [`fast`] for static blocks. Their literals have codes of 8 or 9 bits. Those of 8 bits stay at the same place within the bytes,
-/// so up to 7 are decoded at once. If some have 9 bits, the starts of the next 4 are found one after the other, but with a few
-/// simple steps.
-#[inline(always)]
-fn static_loop(cpu: impl Cpu, t: &StaticTables, s: &mut Input, out: &mut Output) -> Stop {
-    let data = s.data;
-    let Output { data: out, at: out_at, max } = out;
-    let (Some(last), Some(limit)) = (data.len().checked_sub(16), out.len().checked_sub(ROUND)) else {
-        return Stop::Limit;
-    };
-    let limit = limit.min(*max);
-    let (mut at, mut pos) = (*out_at, s.pos);
-    // The last literals weren't all of 8 bits.
-    let mut nines = false;
-
-    let stop = 'symbols: loop {
-        let mut byte = (pos >> 3) as usize;
-        if byte > last || at > limit {
-            break Stop::Limit;
+/// In the result of [`at_once`]: what comes next can be a literal, too.
+const ALL: u32 = 1 << 31;
+/// Decodes several literals at once in a block that has nearly nothing else, or in a static one. Returns how many bits they use and how
+/// many there are. `buf` has at least 57 bits. In static blocks, `nines` says that some of the literals probably have 9 bits.
+#[inline(never)]
+fn at_once(t: &View, nines: bool, buf: u64, window: &mut [u8; ROUND]) -> (u32, u32) {
+    let look_up = |b: u64| t.litlen[b as usize & (t.litlen.len() - 1)];
+    if t.flat != EIGHTS {
+        // Most entries use the same number of bits, so four of them can be looked up at once.
+        let (used, literals) = (t.flat & 63, t.flat >> 6 & 3);
+        let (mut n, mut is_same) = (0, true);
+        for i in 0..4 {
+            let e = look_up(buf >> (i * used & 63));
+            put(window, (i * literals) as usize, ((e >> 16) as u16).to_le_bytes());
+            is_same &= (e ^ t.flat) & FLAT_MASK == 0;
+            n += is_same as u32;
         }
-        // First some literals. What follows them starts `skip` bits behind the start of `now`, and `later` is 4 bytes behind that.
-        let (skip, done, now, later);
-        if !nines {
-            let next: &[u8; 16] = data[byte..].first_chunk().unwrap();
-            (now, later) = (load64(next, 0), load64(next, 4));
-            let b = now >> (pos & 7);
-            // The codes of 8 bits are 0x30 to 0xbf. So the first two bits aren't both 1, and if they are both 0, the next two are
-            // both 1.
-            let (second, third, fourth) = (b >> 1, b >> 2, b >> 3);
-            let other = (b & second | !(b | second | third & fourth)) & 0x0101_0101_0101_0101;
-            let codes = b.reverse_bits().swap_bytes();
-            put(out, at, codes.wrapping_sub(0x3030_3030_3030_3030).to_le_bytes());
-            if other & ((1 << 56) - 1) == 0 {
-                // If the CPU has guessed this, the next ones don't have to wait.
-                at += 7;
-                pos += 56;
-                continue;
-            }
-            let bits = other.trailing_zeros();
-            skip = (pos & 7) as u32 + bits;
-            done = (bits / 8) as usize;
-            pos += bits as u64;
-        } else {
-            let start = pos;
-            // One bit is set: where the next literal starts.
-            let mut first = 1u64 << (pos & 7);
-            loop {
-                let next: &[u8; 16] = data[byte..].first_chunk().unwrap();
-                let b = load64(next, 0);
-                // Codes from 0xc0 on are 8 lengths of 8 bits, and then the literals of 9 bits. Those below 0x30 have 7 bits.
-                let (both, any) = (b & b >> 1, b | b >> 1);
-                let above = any >> 2 | b >> 4;
-                let nine = both & above;
-                let other = !(any | both >> 2) | both & !above;
-                let window: &mut [u8; 4] = out[at..].first_chunk_mut().unwrap();
-                let (mut here, mut starts) = (first, 0);
-                for literal in window {
-                    *literal = (t.litlen[(b >> (here.trailing_zeros() & 63)) as usize % 512] >> 8) as u8;
-                    starts |= here;
-                    here = (here + (here & nine)) << 8;
-                }
-                if starts & other != 0 {
-                    skip = (starts & other).trailing_zeros();
-                    done = ((skip - first.trailing_zeros()) / 8) as usize;
-                    pos = 8 * byte as u64 + skip as u64;
-                    (now, later) = (b, load64(next, 4));
-                    nines = (pos ^ start) & 7 != 0;
-                    break;
-                }
-                (at, byte, first) = (at + 4, byte + 4, here >> 32);
-                // Four literals can start at up to bit 27, but the CPU guesses better if this comes up only now and then.
-                if first >= 1 << 24 {
-                    (byte, first) = (byte + 3, first >> 24);
-                }
-                if byte > last || at > limit {
-                    pos = 8 * byte as u64 + first.trailing_zeros() as u64;
-                    break 'symbols Stop::Limit;
-                }
-            }
+        // If the CPU has guessed this, the next ones don't have to wait.
+        if likely(is_same) {
+            return (4 * used, 4 * literals | ALL);
         }
-
-        // The other symbol needs up to 8 + 5 + 5 + 13 bits.
-        let b = select_unpredictable(skip & 32 != 0, later, now) >> (skip & 31);
-        let e = t.litlen[b as usize % 512];
-        let used = e as u32 & 15;
-        let c = b >> used;
-        let o = t.offset[c as usize % 32];
-        let to = at + done;
-        if e & STATIC_NO_OFFSET != 0 {
-            at = to;
-            if e & STATIC_INVALID != 0 {
-                break Stop::Rare;
-            }
-            pos += used as u64;
-            if e & STATIC_END != 0 {
-                break Stop::End;
-            }
-            out[at] = (e >> 8) as u8;
-            at += 1;
-            nines = true;
-            continue;
+        return (n * used, n * literals);
+    }
+    if !nines {
+        // The codes of 8 bits are 0x30 to 0xbf. So the first two bits aren't both 1, and if they are both 0, the next two are both 1.
+        let (second, third, fourth) = (buf >> 1, buf >> 2, buf >> 3);
+        let other = (buf & second | !(buf | second | third & fourth)) & 0x0101_0101_0101_0101;
+        let codes = buf.reverse_bits().swap_bytes();
+        put(window, 0, codes.wrapping_sub(0x3030_3030_3030_3030).to_le_bytes());
+        if likely(other & ((1 << 56) - 1) == 0) {
+            return (56, 7 | ALL);
         }
-        let len = (e >> 8) as usize + MIN_MATCH + (cpu.low_bits(b, used) >> static_code_bits(e)) as usize;
-        let offset = ((o >> 16) + cpu.extra(c, o)) as usize;
-        let from = to.wrapping_sub(offset); // too large if the offset is
-        let ok = o & LONG == 0 && from <= limit + 7;
-        if unlikely(!ok || !cpu.copy(out, at, done, offset, len)) {
-            at = to;
-            break Stop::Rare;
-        }
-        at = to + len;
-        pos += (used + (o & 63)) as u64;
-    };
-    *out_at = at;
-    s.pos = pos;
-    stop
+        let bits = other.trailing_zeros();
+        return (bits, bits / 8);
+    }
+    // Codes from 0xc0 on are 8 lengths of 8 bits, and then the literals of 9 bits. Those below 0x30 have 7 bits.
+    let (both, any) = (buf & buf >> 1, buf | buf >> 1);
+    let above = any >> 2 | buf >> 4;
+    let nine = both & above;
+    let other = !(any | both >> 2) | both & !above;
+    // One bit is set: where the next literal starts.
+    let (mut here, mut starts) = (1u64, 0);
+    for literal in &mut window[..6] {
+        no_unrolling();
+        *literal = (look_up(buf >> (here.trailing_zeros() & 63)) >> 16) as u8;
+        starts |= here;
+        here = (here + (here & nine)) << 8;
+    }
+    let bits = (starts & other | here).trailing_zeros();
+    (bits, bits / 8 | if bits >= 48 { ALL } else { 0 })
 }
 
 #[inline(always)]
-fn fast_loop(cpu: impl Cpu, t: Dynamic, s: &mut Input, out: &mut Output) -> Stop {
+fn fast_loop(cpu: impl Cpu, t: View, s: &mut Input, out: &mut Output) -> Stop {
     let data = s.data;
     let Output { data: out, at: out_at, max } = out;
     let (mut at, mut next) = (*out_at, (s.pos >> 3) as usize);
@@ -413,9 +320,8 @@ fn fast_loop(cpu: impl Cpu, t: Dynamic, s: &mut Input, out: &mut Output) -> Stop
     let mut left = 56 - (s.pos & 7) as u32;
     next += 7;
     let mut e = look_up(buf);
-    // What most entries have in common, or 0; and how many bits the first few of those use
-    let (flat, flat_literals) = (t.flat, (t.flat >> 6 & 3) as usize);
-    let flat_bits: [u32; 5] = core::array::from_fn(|i| i as u32 * flat & 63);
+    // For static blocks: the last literals weren't all of 8 bits.
+    let mut nines = false;
 
     let stop = 'rounds: loop {
         if next > last {
@@ -426,29 +332,22 @@ fn fast_loop(cpu: impl Cpu, t: Dynamic, s: &mut Input, out: &mut Output) -> Stop
         next += (!left >> 3 & 7) as usize;
         left |= 56;
 
-        if flat != 0 {
-            // Most entries use the same number of bits, so four of them can be looked up at once.
+        if t.flat != 0 {
+            // First, as many literals as possible at once
             if at > limit {
                 break Stop::Limit;
             }
-            let window: &mut [u8; ROUND] = out[at..].first_chunk_mut().unwrap();
-            let differs = |e: u32| (e ^ flat) & FLAT_MASK != 0;
-            let some = [e, look_up(buf >> flat_bits[1]), look_up(buf >> flat_bits[2]), look_up(buf >> flat_bits[3])];
-            for (i, e) in some.iter().enumerate() {
-                put(window, i * flat_literals, ((e >> 16) as u16).to_le_bytes());
-            }
-            let n = if likely(!some.iter().fold(false, |any, &e| any | differs(e))) {
-                4
-            } else {
-                some.iter().position(|&e| differs(e)).unwrap_or(0)
-            };
-            buf >>= flat_bits[n];
-            left = left.wrapping_sub(flat_bits[n]);
-            at += n * flat_literals;
+            let (bits, literals) = at_once(&t, nines, buf, out[at..].first_chunk_mut().unwrap());
+            let is_all = literals & ALL != 0;
+            let literals = (literals & !ALL) as usize;
+            buf >>= bits & 63;
+            left = left.wrapping_sub(bits);
+            at += literals;
             e = look_up(buf);
-            if n == 4 {
+            if is_all {
                 continue;
             }
+            nines = bits & 7 != 0 || e & SPECIAL != SPECIAL;
             // The next one is different. That can take more than what is left in `buf`.
             if next > last {
                 break Stop::Limit;

@@ -8,11 +8,12 @@
 //!    positions. Most hits in a row belong to the same match, so only those with a new offset go into a list.
 //! 2. [`compare`](neon::compare): where the match around each hit starts and ends, as far as 32 bytes show that.
 //! 3. [`choose`](neon::choose): which ones are worth it, from the first hit to the last one. This is a dynamic program that only
-//!    remembers a few ways, for 32 parts of the list at once.
+//!    remembers a few ways, for 32 parts of the list at once. Where there are only a few different bytes, literals have short
+//!    codes, so matches have to be longer there.
 //! 4. [`trace`](neon::trace): the best way, from its end to its start.
 //! 5. [`collect`](neon::collect): the matches on that way, and where the longer ones really end.
 use super::NoSpace;
-use super::batches::{self, Batch, Found, Space, Window};
+use super::batches::{self, Batch, Found, Space, Window, cost};
 use super::block::{Segment, Stream};
 use crate::common::*;
 use crate::cpu::Neon;
@@ -51,6 +52,19 @@ const _: () = assert!((BATCH + 8).next_multiple_of(ROWS * LANES) <= HITS);
 /// Room for so many hits, and for those that fill the lanes
 type List<T> = [T; HITS + ROWS * LANES];
 
+/// Each part of the first pass is so many rounds behind the one before. So what one of them stores is in the cache when the next one
+/// loads it: no CPU has to put it together from several stores that aren't done yet.
+const DELAY: usize = 4;
+/// 8 slots on their way through that pass
+#[derive(Clone, Copy)]
+struct Slots {
+    /// The upper halves of their hashes
+    hash: [u64; 2],
+    /// Their new entries in the table, and those that were there before
+    new: [[u32; 4]; 2],
+    old: [[u32; 4]; 2],
+}
+
 /// The hits of a batch. All places in here are less by [`BACK`] than those in the window.
 struct Hits {
     /// The first place of the hit's slot
@@ -59,9 +73,9 @@ struct Hits {
     there: List<u16>,
     /// What the second pass finds out, in two bytes, where the bytes that got compared have the numbers from 0 to 31:
     ///
-    /// - the last one in front of the match, at least 0, plus 16 times the distance from the hit before, in slots, or
-    ///   [`FAR`] if that is more
-    /// - the last one in the match, times 8, plus how much less than [`COST`] it costs because it is near
+    /// - how many bytes in front of number 16 are in the match, up to 15, plus 16 times the distance from the hit before, in
+    ///   slots, or [`FAR`] if that is more
+    /// - the last one in the match, times 8, plus how much less than [`cost`] it costs because it is near
     ///
     /// So the second byte is what the match is worth, in eighths of a literal, if nothing else covers any of the bytes.
     reach: List<[u8; 2]>,
@@ -79,11 +93,8 @@ const DISTANCES: [[u8; FAR + 1]; 4] = {
     }
     all
 };
-/// What a match costs at most, in eighths of a literal. That's always enough for 2 literals, so all matches that are worth it have
-/// 3 bytes or more.
-const COST: u8 = 29;
-/// How much less than [`COST`] a match costs, by the number of leading zeros of its offset
-const CHEAPER: [u8; 16] = [0, 0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 7, 7, 7];
+/// How much less than [`cost`] a match costs, by the number of leading zeros in the upper byte of its offset
+const CHEAPER: [u8; 16] = [0, 0, 1, 2, 3, 4, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0];
 
 /// What the third pass finds out. The first row is for the first hit of each lane, and so on.
 struct Rows {
@@ -113,12 +124,14 @@ const _: () = assert!((BATCH + LANES * 32) / 3 + LANES + 16 < CHOSEN);
 /// For each set of 8 bits: the numbers of those that are set, for the 8 halves of a vector of 16 bytes
 type Order = [[u8; 16]; 256];
 
+zeroable! { @check Slots { hash: [u64; 2], new: [[u32; 4]; 2], old: [[u32; 4]; 2] } }
 zeroable! { @check Hits { here: List<u16>, there: List<u16>, reach: List<[u8; 2]> } }
 zeroable! { @check Rows { both: [Row; HITS / LANES + ROWS], taken: [[u8; LANES]; HITS / LANES / 8] } }
 zeroable! { @check Chosen { here: [u16; CHOSEN], there: [u16; CHOSEN], reach: [[u8; 2]; CHOSEN], end: [u16; CHOSEN], long: [u16; CHOSEN] } }
 zeroable! {
     /// What the passes work with, apart from the table
     struct Work {
+        slots: [Slots; 2 * DELAY],
         hits: Hits,
         rows: Rows,
         chosen: Chosen,
@@ -165,15 +178,18 @@ impl FastArm {
         // What has to be added to a position in the stream
         let shift = used.wrapping_sub((base + from) as u64) as u32;
         *used += new;
-        batches::compress(stream, space, BATCH, &mut |b, found| {
+        batches::compress(stream, space, &mut |b, found, _| {
             let to = b.limit.min(b.from + BATCH);
-            let count = find(step, b, shift.wrapping_add(b.base as u32), to, table, work);
+            let count = prof!(find, find(step, b, shift.wrapping_add(b.base as u32), to, table, work));
+            count!(rounds, (to - b.from).div_ceil(8 * step));
+            count!(hits, count);
             if count != 0 && !known {
-                compare(b.window, step, count, &mut work.hits);
+                prof!(compare, compare(b.window, step, count, &mut work.hits));
                 let n = fill(count, &mut work.hits);
-                choose(step, n, work);
-                trace(n, work);
-                collect(b, to, n, work, found);
+                count!(segments, n);
+                prof!(choose, choose(step, cost(b, BATCH), n, work));
+                prof!(trace, trace(n, work));
+                prof!(collect, collect(b, to, n, work, found));
             }
             to
         })
@@ -182,15 +198,15 @@ impl FastArm {
 
 #[inline(never)]
 fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, work: &mut Work) -> usize {
-    neon::find(Neon::get(), step, b.window, base, b.from..to, table, &mut work.hits, &work.order)
+    neon::find(Neon::get(), step, b.window, base, b.from..to, table, work)
 }
 #[inline(never)]
 fn compare(w: &Window, step: usize, count: usize, hits: &mut Hits) {
     neon::compare(Neon::get(), w, step, count, hits)
 }
 #[inline(never)]
-fn choose(step: usize, n: usize, work: &mut Work) {
-    neon::choose(Neon::get(), &work.hits, step, n, &mut work.rows)
+fn choose(step: usize, cost: u8, n: usize, work: &mut Work) {
+    neon::choose(Neon::get(), &work.hits, step, cost, n, &mut work.rows)
 }
 #[inline(never)]
 fn trace(n: usize, work: &mut Work) {

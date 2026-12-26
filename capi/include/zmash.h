@@ -52,8 +52,8 @@ typedef struct zmash_compressor zmash_compressor;
 
 /* Returns NULL if the level doesn't exist or memory runs out. A new one is small
  * and costs next to nothing. It gets its memory when it first needs it, and
- * keeps it for the next buffers: up to 0.9 MB at levels 1 to 3, 1.4 MB from
- * level 4 on, and 0.3 MB more if there are small inputs as well as large ones.
+ * keeps it for the next buffers: up to 1.1 MB at levels 1 to 3, and 1.6 MB from
+ * level 4 on.
  *
  * Level 0 stores the data. Levels 1 to 3 are the fastest ones. Levels 4 to 8
  * make smaller output, which is the same on every CPU with AVX2 or NEON. */
@@ -62,7 +62,8 @@ ZMASH_API void zmash_compressor_free(zmash_compressor *c);
 
 /* Returns the compressed size, or 0 if it would be more than out_size. That
  * can't happen if out_size is at least zmash_compress_bound(format, in_size).
- * Then, 0 means that memory has run out. 'in' and 'out' must not overlap. */
+ * Then, 0 means that memory has run out. 'in' and 'out' must not overlap. What
+ * is behind the stream in 'out' can change, too. */
 ZMASH_API size_t zmash_compress(zmash_compressor *c, zmash_format format,
 				const void *in, size_t in_size, void *out, size_t out_size);
 ZMASH_API size_t zmash_compress_bound(zmash_format format, size_t in_size);
@@ -93,8 +94,9 @@ ZMASH_API void zmash_stream_compressor_free(zmash_stream_compressor *c);
 /*
  * Forgets the current stream, and gets ready for the start of the next one.
  *
- * 'dictionary' is NULL, or a preset dictionary: data that the stream refers to
- * as if it came before its start. Whoever decompresses it needs the same one.
+ * 'dictionary' is NULL with a size of 0, or a preset dictionary: data that the
+ * stream refers to as if it came before its start. Whoever decompresses it needs
+ * the same one.
  * Only its last 32 KB count, and what is needed most should be at the end. Gzip
  * streams can't have a dictionary, so there, it isn't used.
  */

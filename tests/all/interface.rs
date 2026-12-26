@@ -81,7 +81,7 @@ fn usual() {
         assert_eq!(StreamCompressor::new(1, format).unwrap().compress_bound(usize::MAX), usize::MAX);
     }
     let r = &mut Rng::new(1);
-    for level in MIN_LEVEL..=MAX_LEVEL {
+    for level in (MIN_LEVEL..=MAX_LEVEL).step_by(if small() { 3 } else { 1 }) {
         let mut c = Compressor::new(level).unwrap();
         for n in [0, 1, 100, if small() { 1000 } else { 100_000 }] {
             let (plain, format) = (data::any(r, n), r.pick(&FORMATS));
@@ -167,19 +167,21 @@ fn no_memory() {
     }
     // A static block with the letter a
     const TINY: [u8; 3] = [0x4b, 4, 0];
-    // With and without the first one, the largest comes first.
+    // The tables that all contexts share come with the first one that needs them, and stay. So they don't count.
+    let packed = Compressor::new(1).unwrap().compress_to_vec(Format::Raw, b"a");
+    assert_eq!(packed, TINY);
+    Decompressor::new().decompress(Format::Raw, &TINY, &mut [0; 1]).unwrap();
+    // The largest comes first.
     const SIZES: [usize; 4] = [300_000, 1000, 0, 1];
     all_cases(1, |t| {
         let mut a = [0; 2];
         let n = needs("a tiny stream", || Decompressor::new().decompress(Format::Raw, &TINY, &mut a).ok());
-        assert_eq!((n, a[0]), (0, b'a'));
-        // Only the first call can do without. The second one gets memory for all that follow.
+        assert_eq!((n, a[0]), (1, b'a')); // for the buffers
         let mut d = Decompressor::new();
         let mut tiny = |n| with_allocations(n, || d.decompress(Format::Raw, &TINY, &mut a).map(|r| r.written));
-        assert_eq!([tiny(0), tiny(0), tiny(1), tiny(0)], [Ok(1), Err(NoMemory), Ok(1), Ok(1)]);
-        // This takes all there is: tables for a block with codes of its own, and buffers for more than 256 bytes.
-        let mut blocks = std::iter::repeat_with(|| random::large_block(&mut t.rng, if small() { 500 } else { 1500 }));
-        let s = blocks.find(|s| s.bytes.len() > 256).unwrap();
+        assert_eq!([tiny(0), tiny(1), tiny(0)], [Err(NoMemory), Ok(1), Ok(1)]);
+        // This takes all there is: buffers, and tables for a block with codes of its own.
+        let s = random::large_block(&mut t.rng, if small() { 500 } else { 1500 });
         let mut out = vec![0; s.out.len()];
         let mut decompress = |d: &mut Decompressor| {
             let result = d.decompress(Format::Raw, &s.bytes, &mut out);
@@ -190,7 +192,7 @@ fn no_memory() {
         let mut d = Decompressor::new();
         decompress(&mut d);
 
-        let sizes = &SIZES[small() as usize..];
+        let sizes = if small() { &[300, 0, 1] } else { &SIZES[..] };
         let inputs: Vec<_> = sizes.iter().map(|&n| (data::any(&mut t.rng, n), t.rng.pick(&FORMATS))).collect();
         let mut packed = vec![0; zmash::compress_bound(Format::Gzip, sizes[0])];
         let mut check = |packed: &[u8], format, plain: &[u8]| {
@@ -199,7 +201,8 @@ fn no_memory() {
             assert_eq!(done, Ok(Decompressed { read: packed.len(), written: plain.len() }));
             assert!(out == plain);
         };
-        for level in MIN_LEVEL..=MAX_LEVEL {
+        // One level with each kind of match finder is enough for Miri.
+        for level in (MIN_LEVEL..=MAX_LEVEL).step_by(if small() { 3 } else { 1 }) {
             let what = format!("level {level}");
             let mut sizes = vec![0; inputs.len()];
             let n = needs_later(
@@ -345,7 +348,7 @@ fn small_stack() {
             let work = || {
                 let mut d = subject::Decompressor::new();
                 d.decompress(Format::Raw, &s.bytes, &mut out).unwrap();
-                for level in subject::levels() {
+                for level in subject::levels().step_by(if small() { 3 } else { 1 }) {
                     let mut c = subject::Compressor::new(level).unwrap();
                     let n = c.compress(Format::Gzip, &plain, &mut packed).unwrap();
                     d.decompress(Format::Gzip, &packed[..n], &mut vec![0; size]).unwrap();

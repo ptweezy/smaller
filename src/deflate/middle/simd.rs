@@ -11,7 +11,7 @@ use crate::cpu::Avx2;
 use crate::cpu::Neon;
 
 /// What the stages work with. In a build, there is never more than one kind, except for tests, which have loops, too. Where there
-/// is none, [`chains`](super::chains) stand in.
+/// is none, [`middle_plain`](super::super::middle_plain) stands in.
 #[derive(Clone, Copy)]
 pub(crate) enum Cpu {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -97,11 +97,18 @@ simd! {
         let mut count = 0;
         for (i, &mask) in masks.iter().enumerate() {
             let (mut mask, all) = (mask, mask.count_ones() as usize);
-            // How many there are can't be predicted, so it's faster to do this for some that don't exist.
-            for to in to[count.min(CHUNK)..].iter_mut().take(all.max(few)) {
-                no_unrolling();
-                *to = (64 * i) as u16 + mask.trailing_zeros() as u16;
+            let mut next = || {
+                let bit = mask.trailing_zeros();
                 mask &= mask.wrapping_sub(1);
+                bit
+            };
+            // How many there are can't be predicted, so it's faster to do this for some that don't exist.
+            let to = to[count.min(CHUNK)..].first_chunk_mut::<64>().unwrap().as_chunks_mut().0;
+            for to in &mut to[..all.max(few).div_ceil(2).min(32)] {
+                no_unrolling();
+                // One store for two
+                let two = (next() + (next() << 16)).wrapping_add(64 * 0x10001 * i as u32);
+                *to = [two as u16, (two >> 16) as u16];
             }
             count += all;
         }
@@ -146,7 +153,6 @@ pub(super) trait Simd: Copy + Into<Cpu> {
     /// Replaces each number below 16 by the table's entry for it.
     fn look_up_16(self, table: Self::V, x: Self::V) -> Self::V;
     fn add(self, a: Self::V, b: Self::V) -> Self::V;
-    fn sub(self, a: Self::V, b: Self::V) -> Self::V;
     /// `a + b`, but at most 255
     fn plus(self, a: Self::V, b: Self::V) -> Self::V;
     /// `a - b`, but at least 0
@@ -308,7 +314,6 @@ mod avx2 {
     fn table(x: &[u8; 16]) -> V { two(x, x) }
     fn look_up_16(table: V, x: V) -> V { _mm256_shuffle_epi8(table, x) }
     fn add(a: V, b: V) -> V { _mm256_add_epi8(a, b) }
-    fn sub(a: V, b: V) -> V { _mm256_sub_epi8(a, b) }
     fn plus(a: V, b: V) -> V { _mm256_adds_epu8(a, b) }
     fn minus(a: V, b: V) -> V { _mm256_subs_epu8(a, b) }
     fn above(a: V, b: V) -> V { _mm256_cmpgt_epi8(a, b) }
@@ -458,7 +463,6 @@ mod neon {
     fn table(x: &[u8; 16]) -> V { load128(x) }
     fn look_up_16(table: V, x: V) -> V { vqtbl1q_u8(table, x) }
     fn add(x: V, y: V) -> V { vaddq_u8(x, y) }
-    fn sub(x: V, y: V) -> V { vsubq_u8(x, y) }
     fn plus(x: V, y: V) -> V { vqaddq_u8(x, y) }
     fn minus(x: V, y: V) -> V { vqsubq_u8(x, y) }
     fn above(x: V, y: V) -> V { vcgtq_s8(vreinterpretq_s8_u8(x), vreinterpretq_s8_u8(y)) }
@@ -482,16 +486,12 @@ mod neon {
     fn twice(x: V) -> [V; 2] { [vzip1q_u8(x, x), vzip2q_u8(x, x)] }
     fn low_ones(x: V) -> V { vclzq_u8(vmvnq_u8(vrbitq_u8(x))) }
     fn symbols(offsets: [V; 2]) -> V {
-        let mut out = offsets;
-        for i in 0..2 {
-            // All but the two highest bits are extra bits.
-            let x = u(offsets[i]);
-            let zeros = vreinterpretq_s16_u16(vclzq_u16(vorrq_u16(x, vdupq_n_u16(2))));
-            let extra = vsubq_s16(zeros, vdupq_n_s16(14)); // negative
-            let symbols = vsubq_s16(vreinterpretq_s16_u16(vshlq_u16(x, extra)), vaddq_s16(extra, extra));
-            out[i] = vreinterpretq_u8_s16(symbols);
-        }
-        vuzp1q_u8(out[0], out[1])
+        // The two highest bits, and two for each bit behind them
+        let [x, y] = offsets.map(|x| u(x));
+        let [i, j] = [x, y].map(|x| vclzq_u16(vorrq_u16(x, vdupq_n_u16(2))));
+        let top = |x, zeros| b(vshlq_u16(x, vreinterpretq_s16_u16(zeros)));
+        let (top, zeros) = (vuzp2q_u8(top(x, i), top(y, j)), vuzp1q_u8(b(i), b(j)));
+        vsraq_n_u8::<6>(vsubq_u8(vsubq_u8(vdupq_n_u8(28), zeros), zeros), top)
     }
     fn look_up_32(table: &[u8; 32], x: V) -> V { vqtbl2q_u8(load256(table), x) }
     fn bits(x: [V; 4]) -> u64 {
@@ -513,19 +513,18 @@ mod neon {
         vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vpaddq_u8(sums, sums)))
     }
     fn look_up(table: &[u8; 256], bytes: &[u8], add: u8, out: &mut [u8]) {
+        // The table's numbers have only 4 bits: with two in a byte, 8 registers are enough. The upper half is for bytes from 128 on.
         let table = table.as_chunks::<16>().0;
-        let part = |i: usize| {
-            uint8x16x4_t(load128(&table[i]), load128(&table[i + 1]), load128(&table[i + 2]), load128(&table[i + 3]))
-        };
-        let (a, b, c, d) = (part(0), part(4), part(8), part(12));
-        let (less, add) = (vdupq_n_u8(64), vdupq_n_u8(add));
+        let both = |i: usize| vsliq_n_u8::<4>(load128(&table[i]), load128(&table[i + 8]));
+        let part = |i: usize| uint8x16x4_t(both(i), both(i + 1), both(i + 2), both(i + 3));
+        let (low, high, add) = (part(0), part(4), vdupq_n_u8(add));
         for (to, bytes) in out.as_chunks_mut::<16>().0.iter_mut().zip(bytes.as_chunks::<16>().0) {
-            // Numbers that are too large give 0, or in the other parts what there was before.
             let x = load128(bytes);
-            let (y, sum) = (vsubq_u8(x, less), vqtbl4q_u8(a, x));
-            let (z, sum) = (vsubq_u8(y, less), vqtbx4q_u8(sum, b, y));
-            let (last, sum) = (vsubq_u8(z, less), vqtbx4q_u8(sum, c, z));
-            store128(to, vaddq_u8(vqtbx4q_u8(sum, d, last), add));
+            // Numbers that are too large give 0, or in the second part what there was before.
+            let i = vandq_u8(x, vdupq_n_u8(127));
+            let both = vqtbx4q_u8(vqtbl4q_u8(low, i), high, veorq_u8(i, vdupq_n_u8(64)));
+            let shift = vandq_u8(vcgezq_s8(vreinterpretq_s8_u8(x)), vdupq_n_u8(4));
+            store128(to, vsraq_n_u8::<4>(add, vshlq_u8(both, vreinterpretq_s8_u8(shift))));
         }
     }
     fn two_parts(from: &List<u8>, at: usize, _next: usize) -> V { load128::<[u8; 16]>(part(from, at)) }
@@ -644,9 +643,6 @@ pub(super) mod loops {
         }
         fn add(self, a: V, b: V) -> V {
             each(|i| a[i].wrapping_add(b[i]))
-        }
-        fn sub(self, a: V, b: V) -> V {
-            each(|i| a[i].wrapping_sub(b[i]))
         }
         fn plus(self, a: V, b: V) -> V {
             each(|i| a[i].saturating_add(b[i]))

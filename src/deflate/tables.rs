@@ -5,9 +5,9 @@ use crate::common::*;
 pub(crate) const NUM_LITLEN_USED: usize = 286;
 /// Symbols for offsets
 pub(crate) const NUM_OFFSET_USED: usize = 30;
-/// Offsets are in 32 columns: column 2 is unused, and the symbols from 2 on are one further.
+/// There is a column for each offset symbol, and for the two that no offset has.
 pub(crate) const COLUMNS: usize = NUM_OFFSET;
-/// All symbols of a block in one row: the literals and lengths, then the columns of the offsets
+/// All symbols of a block in one row: the literals and lengths, then the offsets
 pub(crate) const SYMBOLS: usize = NUM_LITLEN + COLUMNS;
 /// The symbols of the precode are behind them.
 pub(crate) const PRECODE: usize = SYMBOLS;
@@ -23,7 +23,7 @@ pub(crate) static EXTRA: [u8; PRECODE + NUM_PRECODE - (EOB + 1)] = {
     }
     i = 2;
     while i < NUM_OFFSET_USED {
-        extra[NUM_LITLEN - (EOB + 1) + i + 1] = (i as u8 / 2).saturating_sub(1);
+        extra[NUM_LITLEN - (EOB + 1) + i] = offset_extra(i) as u8;
         i += 1;
     }
     let precode = PRECODE - (EOB + 1);
@@ -52,10 +52,10 @@ pub(crate) static PRECODE_PLACE: [u8; 32] =
 pub(crate) const LENGTH_EXTRA: [u8; NUM_LENGTH] =
     [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 
-/// For each length minus 3: its symbol minus 257
-pub(crate) static LENGTH_SLOT: [u8; 256] = {
-    let (mut slots, mut len) = ([0; 256], 0);
-    while len < 256 {
+/// For each length from 3 to 34, minus 3: its symbol minus 257
+pub(crate) static LENGTH_SLOT: [u8; 32] = {
+    let (mut slots, mut len) = ([0; 32], 0);
+    while len < 32 {
         slots[len] = length_slot(len).0 as u8;
         len += 1;
     }

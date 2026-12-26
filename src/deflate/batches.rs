@@ -1,23 +1,20 @@
-//! What the fast match finders have around their passes. They get the input in batches, with a window around each, and add
-//! their matches to a list. The rest happens here: windows at the end of the input, matches that go on behind their batch,
-//! and blocks.
+//! What the fast match finders have around their passes. They get the input in batches of about 16 KB, with a window around
+//! each, and the encoder gets the matches of each batch.
 use super::NoSpace;
-use super::block::{BLOCK_MAX, HISTORY, Matches, Segment, Stream};
+use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
 use crate::common::*;
 
 /// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
 pub(super) type Window = [u8; (1 << 16) + 192];
 /// So many bytes of a window are in use at most: nothing that gets added to a place may make it too large for 16 bits.
-/// Behind the end of the input, there are zeros.
 pub(super) const REACH: usize = (1 << 16) - (2 << 10);
-/// With so many zeros behind it, a segment never has to be copied.
-pub(super) const PADDING: usize = size_of::<Window>() - REACH;
+/// Then there are only zeros, if the input doesn't go on. Since they are the ones that a segment can have behind it, its last
+/// window needs no copy.
+const _: () = assert!(size_of::<Window>() - REACH == PADDING);
 /// No batch starts earlier in the stream. So the passes can always compare this many bytes in front of a place.
 pub(super) const FRONT: usize = HISTORY - WINDOW_SIZE;
 
-/// The encoder gets the matches as soon as they are from so many bytes: that's one batch of 16 KB, or a few smaller ones.
-pub(super) const PIECE: usize = 12 << 10;
-/// Room for the matches of a piece
+/// Room for the matches of a batch. The lists are a bit longer, because 8 matches are written at once.
 pub(super) const MATCHES: usize = 8 << 10;
 
 /// Where a batch starts, and what is around it. All places are in the window.
@@ -29,118 +26,142 @@ pub(super) struct Batch<'a> {
     pub(super) from: usize,
     /// The end of the segment, or of the window. Matches end here at the latest.
     pub(super) limit: usize,
-    /// What has to be added to a place to get a position in the piece
-    pub(super) shift: u32,
 }
 
 zeroable! {
-    /// The matches of a piece, with positions that count from its start. The first entry stands for what is in front of the
-    /// piece, so that there always is a last match.
+    /// The matches of a batch, with places in the window. The first entry stands for what is in front of the batch: it ends at 0
+    /// and has the offset of the last match, so that there always is one.
     pub(super) struct Found {
         /// How many there are, and so the number of the last one
         pub(super) count: usize,
-        pub(super) start: [u32; MATCHES],
-        pub(super) end: [u32; MATCHES],
-        pub(super) offset: [u32; MATCHES],
+        pub(super) start: [u32; MATCHES + 16],
+        pub(super) end: [u32; MATCHES + 16],
+        pub(super) offset: [u32; MATCHES + 16],
     }
 }
 zeroable! {
     /// Memory for [`compress`]
     pub(super) struct Space {
         found: Found,
-        /// The offset of a match that has ended where the last segment did, or 0
-        cut: u32,
-        /// A copy of the end of a segment that has nothing behind it, and how long it is. Everything behind it is 0.
+        /// A copy of the end of the input, and how long the last one was. Behind that, there are only zeros.
         copy: Window,
-        len: usize,
+        used: usize,
     }
 }
 
 /// Compresses a segment in batches.
 ///
-/// `passes` goes through one batch of up to `size` bytes, 16 KB at most, and returns where it ends. It adds its matches to the
-/// list, in order, and none may start before the last one ends that is there already. If the last one ends where the batch
-/// does, or behind it, then it is continued here.
+/// `passes` goes through one batch of up to 16 KB, and returns where it ends. It puts its matches into the list, in their
+/// order. None may start in front of the batch. If the last one goes on behind it, then the next batch starts there.
 #[inline(never)]
 pub(super) fn compress(
     stream: &mut Stream,
     space: &mut Space,
-    size: usize,
-    passes: &mut dyn FnMut(&Batch, &mut Found) -> usize,
+    passes: &mut dyn FnMut(&Batch, &mut Found, &mut Stream) -> usize,
 ) -> Result<(), NoSpace> {
-    debug_assert!(size <= 1 << 14);
-    stream.quick = true;
-    let Segment { input, padded, from, base: input_base, .. } = stream.segment;
-    let most = (size + FRONT) / 3 + 1; // matches per batch
-    let Space { found, cut, copy, len } = space;
-    let mut copied = usize::MAX; // where the part of the input in `copy` starts
-    // The last window with zeros at its end that aren't a copy
-    let last = padded.len().checked_sub(size_of::<Window>()).filter(|_| padded.len() - input.len() >= PADDING);
-    let (mut at, mut piece) = (from, from);
-    // The match that was cut goes on. The passes might not find it, because they don't know what is inside of long ones.
-    (found.start[1], found.end[1], found.offset[1]) = (0, 0, *cut);
-    found.count = (from > 0 && *cut != 0) as usize;
+    let Segment { input, from, .. } = stream.segment;
+    let Space { found, copy, used } = space;
+    let mut copied = input.len() + 1; // where the part of the input in `copy` starts
+    let mut at = from.max(FRONT).min(input.len());
+    if from == 0 {
+        found.offset[0] = 1;
+    }
     loop {
-        let (count, done) = (found.count, piece + found.end[found.count] as usize);
-        if count > 0 && done >= at {
-            // The next batch starts where this match ends.
-            let end = input.len().min(piece + BLOCK_MAX);
-            at = done + equal(&input[..end], done, found.offset[count] as usize);
-            found.end[count] = (at - piece) as u32;
-            if at - piece < MIN_MATCH {
-                (at, found.count) = (from, 0);
-            }
-        }
-        at = at.max(FRONT).min(input.len());
-        if at == input.len() || at - piece >= PIECE || found.count + most + Matches::SLACK >= MATCHES {
-            let Found { count, start, end, offset } = found;
-            let matches =
-                Matches { base: piece, count: *count, start: &start[1..], end: &end[1..], offset: &offset[1..] };
-            let done = piece + end[*count] as usize;
-            // The next match may start a bit in front of its batch.
-            let to = if at == input.len() { at } else { done.max(at - FRONT) };
-            prof!(encode, stream.add(to, &matches))?;
-            if at == input.len() {
-                *cut = if done == at { offset[*count] } else { 0 };
-                return Ok(());
-            }
-            (*count, start[0], end[0], offset[0]) = (0, 0, 0, 0);
-            piece = to;
-        }
-        let mut base = at.saturating_sub(HISTORY).min(last.unwrap_or(usize::MAX));
-        let window = match padded[base..].first_chunk() {
-            Some(window) => window,
-            None => {
-                if copied > base || at + size > copied + REACH {
-                    copied = base;
-                    let part = &input[base..input.len().min(base + copy.len())];
-                    copy[..part.len()].copy_from_slice(part);
-                    if let Some(old) = copy.get_mut(part.len()..*len) {
-                        old.fill(0);
+        let Segment { input, padded, base: before, .. } = stream.segment;
+        let (mut start, last) = (at, found.offset[0]);
+        found.count = 0;
+        if input.len() - at < 8 {
+            at = input.len(); // The passes would look up more behind the end than in front of it.
+        } else {
+            // The last match may have been cut at the end of a window or segment. The passes might not find it again, because
+            // they don't know what is inside of long ones. In a new stream, the encoder also gets the bytes in front of `FRONT`.
+            let more = equal(input, at + (BLOCK_MAX - FRONT), at, last as usize);
+            if more >= MIN_MATCH {
+                found.count = 1;
+                (found.start[1], found.end[1], found.offset[1]) = (0, more as u32, last);
+            } else {
+                start = at.saturating_sub(HISTORY).min(input.len().saturating_sub(REACH));
+                let window = match padded[start..].first_chunk() {
+                    Some(window) => window,
+                    None => {
+                        // One copy is enough for the last few batches.
+                        if copied != start {
+                            copied = start;
+                            let rest = &padded[start..];
+                            copy[..rest.len()].copy_from_slice(rest);
+                            // The passes may look at all of it, but that must not make a difference.
+                            if let Some(old) = copy.get_mut(rest.len()..*used) {
+                                old.fill(0);
+                            }
+                            *used = rest.len();
+                        }
+                        &*copy
                     }
-                    *len = part.len();
-                }
-                base = copied;
-                &*copy
+                };
+                let (from, limit) = (at - start, REACH.min(input.len() - start));
+                at = start + passes(&Batch { window, base: before + start, from, limit }, found, stream);
             }
-        };
-        let limit = REACH.min(input.len() - base);
-        let shift = base.wrapping_sub(piece) as u32;
-        at = base + passes(&Batch { window, base: input_base + base, from: at - base, limit, shift }, found);
+        }
+        let Found { count, start: starts, end: ends, offset: offsets } = &mut *found;
+        let last = *count % MATCHES;
+        offsets[0] = offsets[last];
+        at = at.max(start + ends[last] as usize);
+        let matches = Matches { base: start, count: last, start: &starts[1..], end: &ends[1..], offset: &offsets[1..] };
+        prof!(encode, stream.add(at, &matches))?;
+        if at == stream.segment.input.len() || stream.long {
+            return Ok(());
+        }
     }
 }
 
-/// How many bytes from `at` on are the same as those that begin `offset` bytes earlier
-#[inline(never)]
-pub(super) fn equal(input: &[u8], at: usize, offset: usize) -> usize {
-    let (a, b) = (&input[at..], &input[at - offset..]);
-    let mut len = 0;
-    for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks().0) {
-        let differs = u128::from_le_bytes(*a) ^ u128::from_le_bytes(*b);
-        if differs != 0 {
-            return len + differs.trailing_zeros() as usize / 8;
+/// What a match costs in a batch, in eighths of a literal, from a sample of its bytes. If the batch has fewer than `size`, that would
+/// say too little.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+))]
+#[inline(always)]
+pub(super) fn cost(b: &Batch, size: usize) -> u8 {
+    // That's always enough for 2 literals, so all matches that are worth it have 3 bytes or more.
+    const LEAST: i32 = 29;
+    // If there are only a few different bytes, literals have short codes, and a match costs as much as more of them: with `n`
+    // different ones, this minus `n`.
+    const FEW: i32 = 55;
+    let to = b.limit.min(b.from + size);
+    let mut seen = if to - b.from < size { !0u64 } else { 0 };
+    let (mut i, mut runs) = (b.from, 0);
+    loop {
+        no_unrolling();
+        let [byte, next] = [i, i + 1].map(|i| b.window[i as u16 as usize]);
+        // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
+        seen |= 1 << (byte & 63);
+        runs += (byte == next) as i32;
+        i += size / 128;
+        if i >= to {
+            // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
+            let mostly_runs = cfg!(target_arch = "aarch64") && runs > 64;
+            return if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) } as u8;
         }
-        len += 16;
     }
-    len + a[len..].iter().zip(&b[len..]).take_while(|(a, b)| a == b).count()
+}
+
+/// How many bytes from `at` on, but in front of the place `limit`, are the same as those that begin `offset` bytes earlier
+#[inline(never)]
+pub(super) fn equal(bytes: &[u8], limit: usize, at: usize, offset: usize) -> usize {
+    let (limit, mut end) = (limit.min(bytes.len()), at);
+    if let Some(last) = limit.checked_sub(16) {
+        let load = |at: usize| u128::from_le_bytes(*bytes[at.min(last)..].first_chunk().unwrap());
+        while end <= last {
+            let differs = load(end) ^ load(end.wrapping_sub(offset));
+            if differs != 0 {
+                return end + differs.trailing_zeros() as usize / 8 - at;
+            }
+            end += 16;
+        }
+    }
+    while end < limit && bytes[end] == bytes[end.wrapping_sub(offset)] {
+        no_unrolling();
+        end += 1;
+    }
+    end - at
 }

@@ -15,6 +15,8 @@ macro_rules! plain {
     ($($t:ty)*) => {$(
         // SAFETY: numbers
         unsafe impl Plain for $t {}
+        // SAFETY: any bytes are valid
+        unsafe impl Zeroable for $t {}
     )*};
 }
 plain!(u8 i8 u16 i16 u32 i32 u64 i64 usize);
@@ -26,8 +28,8 @@ unsafe impl<T: Plain, const N: usize> Plain for [T; N] {}
 /// # Safety
 /// That has to be true.
 pub(crate) unsafe trait Zeroable {}
-// SAFETY: any bytes are valid
-unsafe impl<T: Plain> Zeroable for T {}
+// SAFETY: zeros are valid for each element.
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 // SAFETY: false
 unsafe impl Zeroable for bool {}
 
@@ -69,6 +71,16 @@ pub(crate) fn zeroed_bytes(len: usize) -> Option<Box<[u8]>> {
         if p.is_null() { None } else { Some(Box::from_raw(slice_from_raw_parts_mut(p, len))) }
     }
 }
+/// Replaces a buffer by one of this size if it is shorter. What is in it stays at its start. `None` if memory runs out
+#[inline(never)]
+pub(crate) fn grow(buffer: &mut Box<[u8]>, size: usize) -> Option<&mut [u8]> {
+    if buffer.len() < size {
+        let mut new = zeroed_bytes(size)?;
+        new[..buffer.len()].copy_from_slice(buffer);
+        *buffer = new;
+    }
+    Some(buffer)
+}
 /// The part of both that is always the same
 ///
 /// # Safety
@@ -92,84 +104,104 @@ pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
     fn make(&mut self);
 }
 
-/// A value of one's own, if there is memory for it
-fn make<T: Constant>(own: &mut Option<Box<T>>) -> Option<&T> {
-    if own.is_none() {
-        let mut value = zeroed::<T>()?;
-        value.make();
-        *own = Some(value);
-    }
-    own.as_deref()
-}
-
-#[cfg(target_has_atomic = "8")]
+#[cfg(target_has_atomic = "ptr")]
 mod once {
     use super::*;
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicU8, Ordering::*};
+    use core::marker::PhantomData;
+    use core::ptr::null_mut;
+    use core::sync::atomic::{AtomicPtr, Ordering::*};
 
-    /// A [`Constant`] that is made when somebody first needs it, once for the whole program. As zeros, it takes no room in the
-    /// library's file.
-    pub(crate) struct Once<T> {
-        pub(super) state: AtomicU8,
-        value: UnsafeCell<T>,
+    /// A [`Constant`] that is made when somebody first needs it, once for the whole program
+    pub(crate) struct Once<T>(AtomicPtr<T>);
+    /// What its users have for themselves
+    pub(crate) type Own<T> = PhantomData<T>;
+    pub(crate) const fn own<T>() -> Own<T> {
+        PhantomData
     }
-    /// Nobody has needed it yet.
-    const NEW: u8 = 0;
-    /// Somebody is making it, or has panicked while doing that.
-    pub(super) const BUSY: u8 = 1;
-    pub(super) const READY: u8 = 2;
-
-    // SAFETY: only one thread ever writes to `value`, the one that has changed `state` from `NEW` to `BUSY`. Nobody reads it
-    // before that one has finished and has set `READY`, and nothing changes after that.
-    unsafe impl<T: Constant> Sync for Once<T> {}
 
     impl<T: Constant> Once<T> {
         pub(crate) const fn new() -> Once<T> {
-            // SAFETY: T allows zeros.
-            Once { state: AtomicU8::new(NEW), value: UnsafeCell::new(unsafe { core::mem::zeroed() }) }
+            Once(AtomicPtr::new(null_mut()))
         }
 
-        /// If another thread is making it at this moment, then this doesn't wait for that, because the thread could be
-        /// suspended. Instead, `own` gets a value of its own. `None` if there is no memory for it.
+        /// `None` if there is no memory for it
         #[inline(always)]
-        pub(crate) fn get<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
-            self.ready().or_else(|| self.first(own))
+        pub(crate) fn get<'a>(&'static self, _: &'a mut Own<T>) -> Option<&'a T> {
+            self.ready().or_else(|| self.first())
         }
         #[inline(always)]
         fn ready(&'static self) -> Option<&'static T> {
-            // SAFETY: nobody writes to it after `READY`, and `Acquire` makes everything visible that was written before.
-            (self.state.load(Acquire) == READY).then(|| unsafe { &*self.value.get() })
+            // SAFETY: only `first` stores something there: values that are complete, stay for ever, and never change.
+            // `Acquire` makes everything visible that was written before.
+            unsafe { self.0.load(Acquire).as_ref() }
         }
+
+        /// Several threads can get here at the same time, but none waits for another, because that one could be suspended. So
+        /// each makes a value, and all take the one that is ready first.
         #[cold]
         #[inline(never)]
-        fn first<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
-            if self.state.compare_exchange(NEW, BUSY, Relaxed, Relaxed).is_ok() {
-                // SAFETY: only one thread ever gets here, only once, and the others don't look at it before `READY`.
-                unsafe { &mut *self.value.get() }.make();
-                self.state.store(READY, Release);
-                return self.ready();
+        fn first(&'static self) -> Option<&'static T> {
+            let mut value = zeroed::<T>()?;
+            value.make();
+            let value = Box::into_raw(value);
+            if !self.store(value) {
+                // SAFETY: nobody else has seen it.
+                drop(unsafe { Box::from_raw(value) });
             }
-            make(own)
+            self.ready()
+        }
+
+        /// Stores a value if there is none yet.
+        #[cfg(not(all(target_arch = "aarch64", unix, not(target_feature = "lse"))))]
+        fn store(&self, value: *mut T) -> bool {
+            self.0.compare_exchange(null_mut(), value, Release, Relaxed).is_ok()
+        }
+        /// For ARM CPUs that may have no instruction for this, `compare_exchange` would bring 1.5 KB of the compiler's own library.
+        /// Here, two threads could store theirs at the same moment. Then both values stay: somebody may already use the first.
+        #[cfg(all(target_arch = "aarch64", unix, not(target_feature = "lse")))]
+        fn store(&self, value: *mut T) -> bool {
+            let first = self.0.load(Relaxed).is_null();
+            if first {
+                self.0.store(value, Release);
+            }
+            first
         }
     }
 }
 /// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own.
-#[cfg(not(target_has_atomic = "8"))]
+#[cfg(not(target_has_atomic = "ptr"))]
 mod once {
     use super::*;
+    use core::marker::PhantomData;
 
-    pub(crate) struct Once<T>(core::marker::PhantomData<T>);
+    pub(crate) struct Once<T>(PhantomData<T>);
+    pub(crate) type Own<T> = Option<Box<T>>;
+    pub(crate) const fn own<T>() -> Own<T> {
+        None
+    }
+
     impl<T: Constant> Once<T> {
         pub(crate) const fn new() -> Once<T> {
-            Once(core::marker::PhantomData)
+            Once(PhantomData)
         }
-        pub(crate) fn get<'a>(&'static self, own: &'a mut Option<Box<T>>) -> Option<&'a T> {
-            make(own)
+        pub(crate) fn get<'a>(&'static self, own: &'a mut Own<T>) -> Option<&'a T> {
+            if own.is_none() {
+                let mut value = zeroed::<T>()?;
+                value.make();
+                *own = Some(value);
+            }
+            own.as_deref()
         }
     }
 }
-pub(crate) use once::Once;
+pub(crate) use once::{Once, Own, own};
+
+#[cfg(test)]
+impl<T: Constant> Once<T> {
+    pub(crate) fn for_ever(&'static self) -> &'static T {
+        self.get(Box::leak(Box::new(own()))).unwrap()
+    }
+}
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
@@ -261,9 +293,8 @@ mod ends {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) use ends::*;
 
-#[cfg(all(test, target_has_atomic = "8"))]
+#[cfg(test)]
 mod tests {
-    use super::once::*;
     use super::*;
     use core::sync::atomic::{AtomicU32, Ordering::*};
 
@@ -280,28 +311,15 @@ mod tests {
     }
     static SQUARES: Once<Squares> = Once::new();
 
-    /// Many threads want it at once. Each gets the right values, whoever makes them.
+    /// Many threads want it at once. Each gets the right values, whoever makes them, and after that, nobody makes them again.
     #[test]
     fn once() {
         let is_right = |t: &Squares| t.squares.iter().enumerate().all(|(n, &square)| square == (n * n) as u64);
-        let made_its_own = |_| {
-            let mut own = None;
-            assert!((0..3).all(|_| SQUARES.get(&mut own).is_some_and(is_right)));
-            own.is_some() as u32
-        };
-        let owns = std::thread::scope(|s| {
-            let threads: alloc::vec::Vec<_> = (0..8).map(|i| s.spawn(move || made_its_own(i))).collect();
-            threads.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
-        });
-        assert_eq!(MADE.load(Relaxed), owns + 1);
-
-        // Somebody is making it, but doesn't get any further.
-        SQUARES.state.store(BUSY, Release);
-        let mut own = None;
-        assert!(SQUARES.get(&mut own).is_some_and(is_right));
-        assert!(own.is_some());
-        assert_eq!(MADE.load(Relaxed), owns + 2);
-        SQUARES.state.store(READY, Release);
-        assert_eq!(made_its_own(0), 0);
+        let check = || assert!((0..3).all(|_| SQUARES.get(&mut own()).is_some_and(is_right)));
+        std::thread::scope(|s| (0..8).for_each(|_| _ = s.spawn(check)));
+        let made = MADE.load(Relaxed);
+        assert!((1..=8).contains(&made));
+        check();
+        assert_eq!(MADE.load(Relaxed), made);
     }
 }

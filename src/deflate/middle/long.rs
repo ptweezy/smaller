@@ -143,7 +143,7 @@ impl Longs {
     fn extend<S: Simd>(&mut self, cpu: S, found: &Found, from: usize, count: usize, max: usize) {
         // The last match for each offset, or for one of those that have the same lowest bits: where it ends, and its offset
         let mut newest = [[0, u16::MAX]; 64];
-        let (mut all, mut best) = (1, 0);
+        let (mut all, mut best, mut rounds) = (1, 0, 0);
         for &start in &self.runs[..count] {
             let start = start as usize % CHUNK;
             let offset = found.offset[start];
@@ -152,7 +152,9 @@ impl Longs {
             loop {
                 let goes_on;
                 (long, goes_on) = grow(cpu, &found.window, from, long, max);
-                if !goes_on {
+                rounds += 1;
+                // Files need less than so many for a chunk. Without a limit, repeats with many changes would take ten times as long.
+                if !goes_on || rounds > CHUNK / 2 {
                     break;
                 }
                 if newest[1] == offset && newest[0] as usize >= start {
@@ -164,8 +166,9 @@ impl Longs {
             *newest = [long.end as u16, offset];
             // The match may not begin before the chunk, nor its copy before the stream.
             let (start, end) = (long.start.max((offset as usize + 1).saturating_sub(from)), long.end.min(max));
-            // Each byte is worth some bits, and each bit of the offset costs one.
-            let score = end * 3 + offset.leading_zeros() as usize;
+            // Each byte is worth some bits, and each bit of the offset costs one, again for every 256 bytes or so.
+            let bits = 16 - offset.leading_zeros() as usize;
+            let score = (1 << 16) + end * 3 - bits * (1 + end.saturating_sub(start) / 256);
             let keep = (score > best) & (end >= start + LONG) & (all < MAX - 1);
             self.list[all % MAX] = Long { start, end, offset }.pack();
             best = if keep { score } else { best };

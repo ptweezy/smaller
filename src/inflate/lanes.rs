@@ -5,19 +5,18 @@
 //! average. So here, [`LANES`] decoders start at evenly spaced positions of the block and run side by side.
 //!
 //! A lane doesn't write any output, as it knows neither where that would go nor whether its first symbols are right. It
-//! only leaves a record per step (see `replay.rs`). It runs on into the next lane's part until it comes to a position where
+//! only leaves a record per step (see `replay/mod.rs`). It runs on into the next lane's part until it comes to a position where
 //! that one has started a step, too: from there on, the next lane's records are right. (With most codes that happens soon,
 //! but if nearly all symbols have codes of the same length, it can take long, or forever. `Tables::lanes_fit` is false for
 //! the obvious cases, and [`run`] notices the others.) The records of the parts that belong together are then
 //! turned into output by the replay.
 //!
-//! One step is a litlen entry (up to two literals, a length, or both) and the offset after it. The lanes take a batch of
+//! One step is a litlen entry (up to three literals, a length, or both) and the offset after it. The lanes take a batch of
 //! steps without a branch. One that comes to a step that the tables can't resolve stays there until the batch is over, and
 //! the general way of decoding helps it on.
 //!
-//! Nobody knows in advance where the block ends. The lanes start as if it had about as many symbols as the one before. One
-//! of them will then come to the end. The ones behind it have worked for nothing. If the block is longer than expected, more
-//! rounds follow.
+//! Nobody knows in advance where the block ends, so the lanes start with a guess (see [`Parallel::block`]). One of them will then
+//! come to the end. The ones behind it have worked for nothing. If the block is longer than expected, more rounds follow.
 use super::DecompressError::{self, NoSpace};
 use super::input::Input;
 #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
@@ -33,6 +32,7 @@ use crate::common::WINDOW_SIZE;
 use crate::mem::get;
 use alloc::boxed::Box;
 use core::hint::black_box;
+use core::ops::Range;
 
 pub(super) const LANES: usize = 10;
 const ALL_LANES: u32 = (1 << LANES) - 1;
@@ -50,17 +50,21 @@ const IN_STEP: u32 = 32;
 /// If a lane goes on for so many steps without meeting the next one, this counts as a failure, and again after every batch.
 const LATE: u32 = 200;
 const FAILURES_MAX: u32 = 2;
-/// Less input than this isn't worth it, in bits. If the lanes don't have their memory yet and this could be the only use of it, it
-/// has to be more, because new memory takes time.
-const INPUT_MIN: u64 = 8192;
-const INPUT_MIN_NEW: u64 = 65536;
+/// Less input than this isn't worth it, in bits. (On Neoverse N2, it takes four times as much as elsewhere.) If the lanes don't have
+/// their memory yet and this could be the only use of it, it has to be more, because new memory takes time.
+const INPUT_MIN: u64 = if ARM_SERVER { 48 << 10 } else { 12 << 10 };
+const INPUT_MIN_NEW: u64 = 64 << 10;
 const OUTPUT_MIN: usize = 1024;
-/// Neither are blocks of less bits. After two of them, the next one starts without lanes. They take over if it turns out to be
-/// longer, which is checked whenever there is so much more output.
-const BLOCK_MIN: u64 = 24000;
+/// Neither are blocks that probably have less bits than this. They start without lanes, which take over if a block turns out to
+/// be longer. That is checked whenever there is so much more output.
+const BLOCK_MIN: u64 = if ARM_SERVER { 62 << 10 } else { 16 << 10 };
 const PART: usize = 4096;
+/// The shortest round
+const ROUND_MIN: u64 = 8 << 10;
+/// From so many bits on, a block is worth the larger tables, with two symbols in many entries.
+const LARGE_MIN: u64 = 8 << 10;
 /// A block with less steps isn't worth it, either.
-const USEFUL_MIN: u32 = 500;
+const USEFUL_MIN: u64 = 500;
 
 zeroable! {
     /// Everything that the lanes write
@@ -292,6 +296,8 @@ lanes_fn! {
     fn run(r: &mut Round, w: &Work, store: &mut Store, begin: u32, end: u32) {
         r.at(NONE).pos = end;
         r.start(0, GROUP as u32, begin, NONE);
+        // The steps in which a lane was stuck already
+        let mut lost = 0;
         while r.busy != 0 && r.failures <= FAILURES_MAX {
             // Don't go on for longer than it probably takes until all of them have met.
             let enough = w.steps_in(share(w.steps.cpu, r, w)) + BATCH_MIN;
@@ -304,8 +310,11 @@ lanes_fn! {
             let mut ended = 0;
             for k in Bits(stuck & r.busy) {
                 r.helped += 1;
+                let step = r.lanes.step[k];
                 let is_end = help(w.steps.cpu, store, w.t, w.steps.input(), &mut r.lanes, k, n);
-                if is_end && r.lanes.step[k] - r.of(k).step > IN_STEP {
+                lost += step - r.lanes.step[k];
+                // The first segment starts at the block's real position, so its end is always the real one.
+                if is_end && (r.lanes.segment[k] == 0 || r.lanes.step[k] - r.of(k).step > IN_STEP) {
                     ended |= 1 << k;
                 }
             }
@@ -316,6 +325,9 @@ lanes_fn! {
                     r.join(w, store, k, is_end);
                 }
             }
+            if lost > r.steps / 8 * 7 && r.steps > (LANES * BATCH) as u32 {
+                break; // Nearly every step needs help, which the other loop is better at.
+            }
         }
         r.write_down(ALL_LANES);
         count!(segments, r.num);
@@ -324,24 +336,36 @@ lanes_fn! {
     }
 }
 
+/// The number of the next bit of the original input
+fn place(s: &Input) -> u64 {
+    s.skipped as u64 * 8 + s.pos
+}
+
 /// Whether there is enough left to do
 fn enough(s: &Input, out: &Output, min: u64) -> bool {
     s.end.saturating_sub(s.pos) >= min && out.max.saturating_sub(out.at) >= OUTPUT_MIN
+}
+
+#[inline(never)]
+fn copy_part(to: &mut [u8], from: &[u8], part: Range<usize>) {
+    to[part.clone()].copy_from_slice(&from[part]);
 }
 
 /// Decodes the blocks of a stream with lanes, where these are worth it.
 pub(super) struct Parallel<'a> {
     /// `None` until they are needed
     lanes: &'a mut Option<Box<Lanes>>,
-    /// How many symbols the next block probably has
+    /// How many symbols the last two blocks had, and the bits of the codes for their ends
+    last: [(u32, u32); 2],
+    /// How many symbols this block probably has
     symbols: u32,
+    /// About how many bits a symbol of this block has, times 1024
+    symbol_bits: u32,
     /// How often lanes got stuck in the last round, per 65536 steps
     stuck: u32,
     /// So many more blocks are decoded without lanes, because they didn't work well.
     pause: u8,
     next_pause: u8,
-    /// The bits of the last two blocks
-    last: [u64; 2],
     /// So much of a small output has been copied for the replay.
     copied: usize,
     /// This is the first stream.
@@ -350,89 +374,130 @@ pub(super) struct Parallel<'a> {
 
 impl Parallel<'_> {
     pub(super) fn new(lanes: &mut Option<Box<Lanes>>, is_first: bool) -> Parallel<'_> {
-        // the blocks of zlib and many others
         Parallel {
             lanes,
+            // At first, blocks are as long as those of zlib and many others.
+            last: [(16384, 32); 2],
             symbols: 16384,
+            symbol_bits: 1,
             stuck: 150,
             pause: 0,
             next_pause: 0,
-            last: [u64::MAX; 2],
             copied: 0,
             is_first,
         }
     }
 
-    /// The bits that the next block will probably have at most
-    pub(super) fn expected(&self) -> u64 {
-        self.last[0].max(self.last[1])
+    /// About how many bits this block has
+    fn expected(&self) -> u64 {
+        self.symbols as u64 * self.symbol_bits as u64 >> 10
     }
 
-    /// Decodes a block, with lanes where these are worth it.
-    pub(super) fn decode(
+    /// Decodes a block whose codes are in `t`, with lanes where these are worth it.
+    ///
+    /// Nobody knows how long it is. But a compressor makes codes to fit what the block has, and the end comes up once: a code of n
+    /// bits for it says that there are about 2^n symbols. There are hardly ever less, and mostly up to four times as many. (If hardly
+    /// any other symbol is as rare, it can be a lot more.) Many compressors end a block after always the same number of symbols, or
+    /// take turns with long and short ones. So this one probably has as many as that of the last two whose code is most like it. But if
+    /// the codes for the ends aren't equally long, the number has to fit the code.
+    pub(super) fn block(
         &mut self,
-        t: &mut Built,
+        mut t: Source,
+        large: &mut Option<Box<Large>>,
         is_last: bool,
         s: &mut Input,
         out: &mut Output,
     ) -> Result<(), DecompressError> {
-        let place = |s: &Input| s.skipped as u64 * 8 + s.pos;
-        let start = place(s);
-        let mut result = Err(NoSpace);
-        if let Built::Large(t) = t
-            && t.lanes_fit
-            && Loop::WORKS
-            && let Some(cpu) = Loop::cpu()
-        {
-            // See first whether the block is a short one, if the last ones were.
-            let (max, is_short) = (out.max, self.expected() < BLOCK_MIN);
-            let mut is_full = false;
-            while is_short && !is_full && result == Err(NoSpace) && place(s) - start < BLOCK_MIN {
-                out.max = max.min(out.at + PART);
-                is_full = out.max == max;
-                result = prof!(single, single::decode(t.view(), s, out));
-            }
-            out.max = max;
-            let min = if self.lanes.is_none() && self.is_first { INPUT_MIN_NEW } else { INPUT_MIN };
-            if result == Err(NoSpace) && enough(s, out, min) && self.in_lanes(cpu, t, is_last, s, out) {
-                result = Ok(());
-            }
+        let end_bits = t.codes().end_bits;
+        let [a, b] = self.last.map(|(_, bits)| bits.abs_diff(end_bits));
+        self.symbols = self.last[(b < a) as usize].0;
+        if a.min(b) > 0 {
+            let n = end_bits % 16;
+            let is_sure = t.codes().litlen().count(n as usize) > 2;
+            let most = match (is_sure, is_last) {
+                (true, false) => 3 << n,
+                (true, true) => 1 << n,
+                (false, true) => 16 << n,
+                (false, false) => u32::MAX,
+            };
+            self.symbols = self.symbols.clamp(1 << n, most);
         }
-        if result == Err(NoSpace) {
-            result = prof!(single, single::decode(t.view(), s, out));
+        self.symbol_bits = 8 << 10; // This is enough to decide.
+
+        let (start, left) = (place(s), s.end.saturating_sub(s.pos));
+        // Every symbol makes at least one byte.
+        let mut expected = self.expected().min(8 * (out.max - out.at) as u64);
+        // The input probably ends with the last block, unless there is much more of it.
+        let is_rest = is_last && left < 8 * expected;
+        if is_rest {
+            expected = left;
         }
-        self.last = [place(s) - start, self.last[0]];
+        let is_short = !is_rest && expected < BLOCK_MIN;
+        let mut is_large = expected.min(left) >= LARGE_MIN;
+        let min = if self.lanes.is_none() && self.is_first { INPUT_MIN_NEW } else { INPUT_MIN };
+        let result = 'tables: loop {
+            let mut t = prof!(tables, t.build(if is_large { get(large) } else { None }));
+            loop {
+                let max = out.max;
+                if enough(s, out, min) {
+                    if is_short && place(s) - start < BLOCK_MIN {
+                        // See first whether it is as short as expected.
+                        out.max = max.min(out.at + PART);
+                    } else if let Built::Large(t) = &mut t {
+                        if Loop::WORKS
+                            && t.lanes_fit
+                            && let Some(cpu) = Loop::cpu()
+                            && self.in_lanes(cpu, t, start, is_rest, s, out)
+                        {
+                            break 'tables Ok(());
+                        }
+                    } else if !is_large {
+                        is_large = true;
+                        continue 'tables;
+                    }
+                }
+                let result = prof!(single, single::decode(t.view(), s, out));
+                let is_all = out.max == max;
+                out.max = max;
+                if is_all || result != Err(NoSpace) {
+                    break 'tables result;
+                }
+            }
+        };
+        let symbols = (place(s) - start).min(1 << 21) * 1024 / self.symbol_bits as u64;
+        self.last = [(symbols as u32, end_bits), self.last[0]];
         result
     }
 
-    /// Decodes the rest of a block for as long as lanes are worth it. Returns whether it has ended. If it hasn't, what is left
-    /// (maybe all of it) has to be decoded in another way, which also finds out what is wrong with invalid data.
+    /// Decodes the rest of a block for as long as lanes are worth it. The block has started at bit `start`. `is_rest` says that it
+    /// probably is all that is left of the input. Returns whether it has ended. If it hasn't, what is left (maybe all of it) has to be
+    /// decoded in another way, which also finds out what is wrong with invalid data.
     #[inline(never)]
-    fn in_lanes(&mut self, cpu: Cpu, t: &mut Tables, is_last: bool, s: &mut Input, out: &mut Output) -> bool {
+    fn in_lanes(
+        &mut self,
+        cpu: Cpu,
+        t: &mut Tables,
+        start: u64,
+        is_rest: bool,
+        s: &mut Input,
+        out: &mut Output,
+    ) -> bool {
         if self.pause > 0 {
             self.pause -= 1;
             return false;
         }
-        let Some(Lanes { store, window, out: copy }) = get(self.lanes) else { return false };
         prof!(tables, build_for_lanes(cpu, t));
         let t = &*t;
-        let symbol_bits = t.symbol_bits.max(1);
-        let density = 65536 * 820 / symbol_bits; // A step has about 1.25 symbols.
+        self.symbol_bits = t.symbol_bits.max(1); // This is more exact.
+        let density = 65536 * 820 / self.symbol_bits; // A step has about 1.25 symbols.
         // The records have room for a round of this length even if every step is only one symbol. That is rare, so there is
         // some room for local differences, too.
-        let round_max = (((STRIDE - 4 * BATCH) * LANES) as u32 / 64 * symbol_bits / 16).min(ROUND_BITS / 4 * 3) | 1;
-        let start = s.pos;
-        // If the last two blocks were very different, their lengths say less than what the compressor expected when it made the
-        // code: the end comes up once.
-        let [last, before] = self.last;
-        let vary = last.max(before) / 16 * 11 > last.min(before) && before != u64::MAX;
-        let symbols = if vary { 3 << t.end_bits >> 1 } else { self.symbols };
-        // Somewhat more than that: the end then nearly always is in the last lane's part.
-        let mut expected = symbols as u64 * symbol_bits as u64 * 269 >> 18;
-        let rest = s.end.saturating_sub(s.pos);
-        if is_last && rest < 2 * expected {
-            expected = rest; // The input probably ends with the last block.
-        }
+        let round_max =
+            (((STRIDE - 4 * BATCH) * LANES) as u32 / 64 * self.symbol_bits / 16).min(ROUND_BITS / 4 * 3) | 1;
+        // Somewhat more than expected: the end then nearly always is in the last lane's part.
+        let expected = if is_rest { place(s) - start + s.end - s.pos } else { self.expected() / 20 * 21 };
+        let (mut all_useful, mut all, mut has_failed) = (0, 0, false);
+        let Some(Lanes { store, window, out: copy }) = get(self.lanes) else { return false };
 
         loop {
             let data = &s.data[(s.pos >> 3) as usize..];
@@ -441,8 +506,8 @@ impl Parallel<'_> {
             let last = (s.end - base).min(ROUND_BITS as u64) as u32 - 64;
 
             // If the block is longer than expected, nobody knows how much, so each round goes on for a part of what has been.
-            let done = s.pos - start;
-            let way = expected.saturating_sub(done).max(done / 2).clamp(INPUT_MIN / 2, 1 << 24) as u32;
+            let done = place(s) - start;
+            let way = expected.saturating_sub(done).max(done / 2).clamp(ROUND_MIN, 1 << 24) as u32;
             let way = way / (way / round_max + 1);
             let end = (begin + way).min(last - BATCH_MIN * STEP_MAX);
             let last = last.min(end + BATCH as u32 * STEP_MAX);
@@ -461,8 +526,7 @@ impl Parallel<'_> {
             let first = out.at;
             let is_small = out.data.len() < copy.len();
             if is_small {
-                let from = self.copied.max(first.saturating_sub(WINDOW_SIZE));
-                copy[from..first].copy_from_slice(&out.data[from..first]);
+                copy_part(copy, out.data, self.copied.max(first.saturating_sub(WINDOW_SIZE))..first);
             }
             let whole = if is_small { &mut *copy } else { &mut *out.data };
             let mut whole = Output { data: whole, at: first, max: out.max };
@@ -498,22 +562,28 @@ impl Parallel<'_> {
             };
             out.at = whole.at;
             if is_small {
-                out.data[first..out.at].copy_from_slice(&copy[first..out.at]);
+                copy_part(out.data, copy, first..out.at);
                 self.copied = out.at;
             }
             count!(useful, useful);
+            #[cfg(test)]
+            tests::FROM_LANES.set(tests::FROM_LANES.get() + out.at - first);
             let has_ended = end == End::Block;
-            if has_ended {
-                self.symbols = (s.pos - start).min(1 << 21) as u32 * 1024 / symbol_bits;
-            }
-            // Was most of the work for nothing? The end of a long block can come early, but the next ones are probably long, too.
-            if useful * 2 <= r.steps && useful < USEFUL_MIN {
+            // Was most of the work for nothing? Lanes are worse than none if less than an eighth of the steps is useful. If a short
+            // block has ended, it has to be half of them, because there was other work, too.
+            (all_useful, all) = (all_useful + useful as u64, all + r.steps as u64);
+            let is_in_vain =
+                if has_ended { all_useful < USEFUL_MIN && 2 * all_useful <= all } else { 8 * useful <= r.steps };
+            if !is_in_vain {
+                self.next_pause = 0;
+            } else if has_ended || has_failed {
                 // If that happens again and again, do without lanes for a while.
                 self.pause = self.next_pause;
                 self.next_pause = (self.next_pause * 2 + 1).min(15);
                 return has_ended;
+            } else {
+                has_failed = true; // Once can be bad luck.
             }
-            self.next_pause = 0;
             if end != End::Done || !enough(s, out, INPUT_MIN) {
                 return has_ended;
             }
@@ -528,7 +598,14 @@ mod tests {
     use super::*;
     use crate::common::EOB;
     use crate::mem::zeroed;
+    use crate::{Compressor, Format};
     use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// The bytes of output that lanes have made in this thread
+        pub(super) static FROM_LANES: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// Pseudo-random numbers below `n`
     struct Random(u64);
@@ -564,15 +641,17 @@ mod tests {
     }
 
     /// The memory for the tables of a block
-    struct Memory(Box<Small>, Box<Large>);
+    struct Memory(Box<Small>, Option<Box<Large>>);
     impl Memory {
         fn new() -> Memory {
-            Memory(zeroed().unwrap(), zeroed().unwrap())
+            Memory(zeroed().unwrap(), zeroed())
         }
-        fn build(&mut self, mut lens: Vec<u8>, offset: Vec<u8>) -> Built<'_> {
+        fn set(&mut self, mut lens: Vec<u8>, offset: Vec<u8>) {
             lens.extend(offset);
             self.0.codes.set(288, 318, |sym| lens[sym] as usize);
-            self.0.build(Some(&mut self.1))
+        }
+        fn build(&mut self) -> Built<'_> {
+            self.0.build(self.1.as_deref_mut())
         }
     }
 
@@ -606,9 +685,8 @@ mod tests {
         let mut tables = Memory::new();
         for round in 0..rounds {
             let (litlen, offset) = (2 + rng.below(280), 2 + rng.below(28));
-            let Built::Large(mut t) = tables.build(code(&mut rng, 288, litlen), code(&mut rng, 30, offset)) else {
-                unreachable!()
-            };
+            tables.set(code(&mut rng, 288, litlen), code(&mut rng, 30, offset));
+            let Built::Large(mut t) = tables.build() else { unreachable!() };
             let Some(cpu) = Loop::cpu() else { return }; // There is none on x86-64 without AVX2.
             build_for_lanes(cpu, &mut t);
             let data: Vec<u8> = (0..5000).map(|_| rng.below(256) as u8).collect();
@@ -648,7 +726,7 @@ mod tests {
                             bits += n;
                         }
                         let expected = outputs.after(|out, at| match &step {
-                            Err(_) => End::Invalid,
+                            Err(_) => End::Other,
                             Ok(s) if s.end => End::Block,
                             Ok(s) => {
                                 let start = *at + literals.len();
@@ -684,7 +762,8 @@ mod tests {
         let Some(cpu) = Loop::cpu() else { return };
         let mut memory: Box<Lanes> = zeroed().unwrap();
         let mut tables = Memory::new();
-        let Built::Large(t) = tables.build(alloc::vec![9; 288], alloc::vec![5; 30]) else { unreachable!() };
+        tables.set(alloc::vec![9; 288], alloc::vec![5; 30]);
+        let Built::Large(t) = tables.build() else { unreachable!() };
         let data = alloc::vec![0; 100];
         let steps = Loop::new(cpu, &data, data.len() as u32 * 8 - 64, &mut memory.window).unwrap();
         let w = Work { t: &t, steps, batch: BATCH as u32, density: 256 };
@@ -703,7 +782,7 @@ mod tests {
     enum Way {
         Single,
         Lanes,
-        AfterShortOnes,
+        Any,
     }
 
     /// Random blocks come out the same as without lanes, even if these meet late or never. With too little room for the output,
@@ -721,12 +800,11 @@ mod tests {
             // The end of the block should come late.
             let last = (0..288).max_by_key(|&i| litlen[i]).unwrap();
             litlen.swap(EOB, last);
-            let mut built = tables.build(litlen, offset);
-            if let Built::Large(t) = &mut built {
-                t.lanes_fit = true;
-            }
+            tables.set(litlen, offset);
             let num = 3000 + rng.below(bytes + 1);
             let data: Vec<u8> = (0..num).map(|_| rng.below(256) as u8).collect();
+            // About how many symbols it has. That is wrong, of course.
+            let symbols = [0, rng.below(1000), rng.below(20000)][block % 3] as u32;
 
             // The end of the block or what is wrong with it, the output, and how much of that comes from the lanes
             let mut decode = |way: Way, room: usize| {
@@ -737,19 +815,19 @@ mod tests {
                 let mut o = Output { data: &mut out, at: WINDOW_SIZE, max };
                 let mut parallel = Parallel::new(&mut lanes, true);
                 let mut result = Err(NoSpace);
-                if way == Way::AfterShortOnes {
-                    parallel.last = [0; 2];
-                    result = parallel.decode(&mut built, false, &mut s, &mut o);
+                if way == Way::Any {
+                    parallel.last[0] = (symbols, tables.0.codes.end_bits);
+                    result = parallel.block(Source::Own(&mut tables.0), &mut tables.1, block % 2 != 0, &mut s, &mut o);
                 } else if way == Way::Lanes
-                    && let (Built::Large(t), Some(cpu)) = (&mut built, Loop::cpu())
+                    && let (Built::Large(mut t), Some(cpu)) = (tables.build(), Loop::cpu())
                     && enough(&s, &o, INPUT_MIN)
-                    && parallel.in_lanes(cpu, t, false, &mut s, &mut o)
+                    && parallel.in_lanes(cpu, &mut t, 0, block % 4 == 0, &mut s, &mut o)
                 {
                     result = Ok(());
                 }
                 let made = o.at - WINDOW_SIZE;
                 if result == Err(NoSpace) {
-                    result = single::decode(built.view(), &mut s, &mut o);
+                    result = single::decode(tables.build().view(), &mut s, &mut o);
                 }
                 let at = o.at;
                 out.truncate(at);
@@ -757,10 +835,10 @@ mod tests {
             };
             let enough = 1 << 19;
             let expected = decode(Way::Single, enough);
-            in_vain += (decode(Way::Lanes, enough).2 == 0) as usize;
+            in_vain += (decode(Way::Lanes, enough).2 == 0 && num as u64 * 8 >= INPUT_MIN) as usize;
             let len = expected.1.len() - WINDOW_SIZE;
             let less = rng.below(len + 1);
-            for (way, room) in [Way::Lanes, Way::AfterShortOnes].into_iter().flat_map(|w| [(w, enough), (w, less)]) {
+            for (way, room) in [Way::Lanes, Way::Any].into_iter().flat_map(|w| [(w, enough), (w, less)]) {
                 let (result, out, _) = decode(way, room);
                 // If the input is also wrong or too short behind what there is room for, either error is right.
                 let right = if room < len { [Err(NoSpace), expected.0.and(Err(NoSpace))] } else { [expected.0; 2] };
@@ -770,6 +848,63 @@ mod tests {
                 assert!(out[WINDOW_SIZE..][..num] == expected.1[WINDOW_SIZE..][..num], "block {block}, {way:?}");
             }
         }
-        assert!(!Loop::WORKS || in_vain < 1 + blocks / 10, "{in_vain}");
+        // If this CPU can't run them, such as in Miri, that's always.
+        assert!(!Loop::WORKS || Loop::cpu().is_none() || in_vain < 1 + blocks / 10, "{in_vain}");
+    }
+
+    /// A short message at the start of a stream doesn't keep the lanes away from what follows, however it was flushed.
+    #[test]
+    fn short_message_first() {
+        if !Loop::WORKS || Loop::cpu().is_none() || cfg!(miri) {
+            return;
+        }
+        // The bits of a raw stream, and how much of its output comes from the lanes
+        let decode = |stream: &[u8], plain: &[u8]| {
+            let mut tail = [0; TAIL_MAX + TAIL_PAD];
+            let (mut s, mut out) = (Input::new(stream, &mut tail), alloc::vec![0; plain.len()]);
+            let mut o = Output { data: &mut out, at: 0, max: plain.len() };
+            FROM_LANES.set(0);
+            super::super::blocks(&mut Default::default(), false, &mut s, &mut o).unwrap();
+            assert!(out == plain);
+            let bits = 0..s.skipped * 8 + s.pos as usize;
+            (bits.map(|i| stream[i / 8] >> (i % 8) & 1).collect::<Vec<u8>>(), FROM_LANES.get())
+        };
+        let mut rng = Random(3);
+        let words: Vec<Vec<u8>> =
+            (0..1000).map(|_| (0..2 + rng.below(8)).map(|_| b'a' + rng.below(26) as u8).collect()).collect();
+        let mut compressor = Compressor::new(6).unwrap();
+        let (mut made, mut all) = (0, 0);
+        for case in 0..36 {
+            let mut plain: Vec<u8> =
+                (0..[1, 50, 100, 200, 500, 3000][case % 6]).map(|_| b'0' + rng.below(10) as u8).collect();
+            let mut stream = decode(&compressor.compress_to_vec(Format::Raw, &plain), &plain).0;
+            stream[0] = 0; // It isn't the last block.
+            match case / 6 % 3 {
+                0 => {}                                             // Z_BLOCK
+                1 => stream.extend([0, 1, 0, 0, 0, 0, 0, 0, 0, 0]), // Z_PARTIAL_FLUSH: an empty static block
+                _ => {
+                    // Z_SYNC_FLUSH and Z_FULL_FLUSH: an empty stored one
+                    stream.extend([0; 3]);
+                    stream.resize(stream.len().next_multiple_of(8), 0);
+                    stream.extend([0; 16]);
+                    stream.extend([1; 16]);
+                }
+            }
+            let mut text = Vec::new();
+            while text.len() < 200_000 {
+                match rng.below(2) {
+                    0 => (0..rng.below(8)).for_each(|_| text.push(b'0' + rng.below(10) as u8)),
+                    _ => text.extend(&words[rng.below(words.len()).min(rng.below(words.len()))]),
+                }
+                text.push(b" ,.:\n"[rng.below(5)]);
+            }
+            stream.extend(decode(&compressor.compress_to_vec(Format::Raw, &text), &text).0);
+            plain.extend(text);
+            let bytes: Vec<u8> = stream.chunks(8).map(|b| b.iter().rev().fold(0, |all, bit| all << 1 | bit)).collect();
+            made += decode(&bytes, &plain).1;
+            all += plain.len();
+        }
+        // ARM servers begin a block without lanes if it isn't clear that it is a long one.
+        assert!(made > all / 10 * if ARM_SERVER { 8 } else { 9 }, "{made} of {all} bytes");
     }
 }

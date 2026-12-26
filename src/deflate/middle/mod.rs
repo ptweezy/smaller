@@ -11,7 +11,7 @@
 //!    to the end of its segment. A match that also fits the bytes in front of it is handed on to them, which is why one
 //!    candidate for each position is enough. Then it follows the cheapest way and lists its matches.
 //!
-//! All of this needs AVX2 or NEON. Other CPUs use `chains`.
+//! All of this needs AVX2 or NEON. Other CPUs use [`middle_plain`](super::middle_plain).
 // Without SIMD, that is all there is.
 #![cfg_attr(
     not(any(
@@ -22,8 +22,6 @@
 )]
 #[macro_use]
 mod simd;
-#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
-pub(crate) mod chains;
 mod find;
 mod long;
 mod path;
@@ -67,29 +65,35 @@ type Window = [u8; find::FRONT + WINDOW + ROWS + 2 * find::PIECE + 32];
 type Row = [u8; LANES];
 
 /// A look-up for every position: it finds the last one with so many equal bytes, which are 3 to 7 or [`LONG_STRING`], in a table
-/// with so many entries for large inputs, as a power of 2.
-type Round = (u8, u32);
-const MAX_ROUNDS: usize = 4;
+/// with so many entries for large inputs, as a power of 2. There is none for 0 bytes, and none after it.
+type Round = (u8, u8);
+type Rounds = [Round; 4];
 
 /// If a literal costs so many 16ths of a bit or less on average, that's cheap.
-const CHEAP: u32 = 100;
+const CHEAP: u32 = 104;
 
-/// How much work goes into the search
-#[derive(Clone, Copy)]
-pub(crate) struct Effort {
-    rounds: &'static [Round],
-    /// Where literals are cheap, as in texts, short matches are rarely worth it. So look-ups are for so many bytes more there.
-    more: u8,
-}
+/// How much work goes into the search: the look-ups where literals are expensive, those where they are cheap, and those where they
+/// are cheap in data that isn't known yet. The tables stay the same. In texts, literals are cheap, and short matches are rarely
+/// worth it, so look-ups are for longer strings there.
+pub(crate) type Effort = [Rounds; 3];
 
 /// Level 4 and those after it. Each one makes the output smaller, and takes longer.
-pub(crate) const LEVELS: [Effort; 5] = [
-    Effort { rounds: &[(3, 15)], more: 2 },
-    Effort { rounds: &[(3, 14), (5, 14)], more: 1 },
-    Effort { rounds: &[(3, 15), (5, 15)], more: 1 },
-    Effort { rounds: &[(3, 15), (5, 15), (7, 15)], more: 0 },
-    Effort { rounds: &[(3, 16), (5, 16), (7, 16), (find::LONG_STRING, 16)], more: 0 },
+pub(crate) static LEVELS: [Effort; 5] = [
+    [rounds([(3, 15)]), rounds([(5, 15)]), rounds([(5, 15), (3, 14)])],
+    [rounds([(3, 14), (5, 14)]), rounds([(4, 14), (6, 14)]), rounds([(4, 14), (6, 14), (3, 14)])],
+    [rounds([(3, 15), (5, 15)]), rounds([(4, 15), (6, 15)]), rounds([(4, 15), (6, 15), (3, 14)])],
+    [rounds([(3, 15), (5, 15), (7, 15)]); 3],
+    [[(3, 16), (5, 16), (7, 16), (find::LONG_STRING, 16)]; 3],
 ];
+
+const fn rounds<const N: usize>(some: [Round; N]) -> Rounds {
+    let (mut all, mut i) = ([(0, 0); 4], 0);
+    while i < N {
+        all[i] = some[i];
+        i += 1;
+    }
+    all
+}
 
 zeroable! {
     pub(crate) struct Middle {
@@ -129,41 +133,47 @@ impl Lists {
         self.end[self.count - 1] = end as u32;
     }
 
-    /// Adds one match.
-    #[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))))]
+    /// So many more are in the lists now. What belongs together becomes one.
     #[inline(always)]
-    fn push(&mut self, start: usize, end: usize, offset: usize) {
-        let n = self.count.min(LIST - 1);
-        (self.start[n], self.end[n], self.offset[n]) = (start as u32, end as u32, offset as u32);
-        self.count = n + 1;
+    fn add(&mut self, more: usize) {
+        let mut i = self.count.max(1);
+        self.count = (self.count + more).min(LIST);
+        // That's rare: mostly, the path hands a match on as one.
+        while i < self.count {
+            no_unrolling();
+            if self.any_goes_on(i) {
+                return self.join(i);
+            }
+            i += 16;
+        }
     }
 
-    /// Adds matches: where they begin and end in a chunk that begins at `at`, and their offsets - 1. What belongs together
-    /// becomes one.
+    /// Whether any of the 16 matches from this one on goes on with the one in front of it. It also looks at those behind the last.
     #[inline(always)]
-    fn add<'a>(&mut self, matches: impl Iterator<Item = (&'a u16, (&'a u16, &'a u16))>, at: u32) {
-        let mut n = self.count;
-        let (mut last_end, mut last_offset) = match n.checked_sub(1) {
-            Some(last) => (self.end[last], self.offset[last]),
-            None => (0, 0),
-        };
-        for (&start, (&end, &offset)) in matches {
-            let [start, end] = [start, end].map(|x| at.wrapping_add(x as u32));
-            let offset = offset as u32 + 1;
-            // That's rare: mostly, the path hands a match on as one.
-            if start == last_end && offset == last_offset {
-                n = n.saturating_sub(1);
-            } else if n < LIST {
+    fn any_goes_on(&self, at: usize) -> bool {
+        let part = |list: &[u32; LIST], at: usize| -> [u32; 16] { *list[at.min(LIST - 16)..].first_chunk().unwrap() };
+        let (starts, ends) = (part(&self.start, at), part(&self.end, at - 1));
+        let (offsets, last) = (part(&self.offset, at), part(&self.offset, at - 1));
+        (0..16).fold(false, |any, i| any | (starts[i] == ends[i]) & (offsets[i] == last[i]))
+    }
+
+    /// Joins the matches from this one on with those in front of them.
+    #[cold]
+    #[inline(never)]
+    fn join(&mut self, from: usize) {
+        let mut n = from - 1;
+        for i in from..self.count.min(LIST) {
+            no_unrolling();
+            let (start, end, offset) = (self.start[i], self.end[i], self.offset[i]);
+            let last = n.min(LIST - 2);
+            let goes_on = start == self.end[last] && offset == self.offset[last];
+            n = last + !goes_on as usize;
+            if !goes_on {
                 self.start[n] = start;
             }
-            if n >= LIST {
-                break;
-            }
             (self.end[n], self.offset[n]) = (end, offset);
-            (last_end, last_offset) = (end, offset);
-            n += 1;
         }
-        self.count = n;
+        self.count = n + 1;
     }
 
     /// The last matches may go on behind the end of the input, or even begin there.
@@ -212,12 +222,12 @@ impl Middle {
     }
 
     #[inline(never)]
-    pub(crate) fn compress(&mut self, cpu: Cpu, effort: Effort, stream: &mut Stream) -> Result<(), NoSpace> {
+    pub(crate) fn compress(&mut self, cpu: Cpu, effort: &Effort, stream: &mut Stream) -> Result<(), NoSpace> {
         let Segment { input, mut from, last, known, .. } = stream.segment;
         if from == 0 {
-            self.found.start(effort.rounds, if last { input.len() } else { usize::MAX });
-            self.prices.guess(stream);
+            self.found.start(&effort[2], if last { input.len() } else { usize::MAX });
             stream.forget();
+            self.prices.update(stream);
             self.goes_on = 0;
         }
         if known {
@@ -225,6 +235,9 @@ impl Middle {
         }
         (stream.learns, stream.price) = (true, 500); // The time for a block matters less here.
         self.lists.count = 0;
+        // Tables of numbers have cheap literals like texts, but many matches of 3 bytes. Once these have been found, literals
+        // aren't cheap any more. So where the data begins or changes, the look-ups are for both kinds.
+        let mut unsure = from == 0;
         // There's nothing in front of the first bytes of a stream to compare. So they aren't part of any chunk.
         let mut next = from.max(find::FRONT).min(input.len());
         // How far the matches go, which can be behind the last chunk's end. What is known needs none. Positions in front of
@@ -240,8 +253,8 @@ impl Middle {
             }
             if next < input.len() {
                 let Middle { found, longs, priced, path, lists, prices, .. } = self;
-                let more = if prices.literals <= CHEAP { effort.more } else { 0 };
-                let chunk = found.chunk(cpu, effort.rounds, more, &stream.segment, next, useful);
+                let rounds = &effort[if prices.literals > CHEAP { 0 } else { 1 + unsure as usize }];
+                let chunk = found.chunk(cpu, rounds, &stream.segment, next, useful);
                 next += chunk.size;
                 if at < next {
                     let left = input.len() - chunk.from;
@@ -256,9 +269,9 @@ impl Middle {
             if done && !known || next + CHUNK > from + PART && at < input.len() {
                 prof!(encode, stream.add(at, &self.lists.matches(from)))?;
                 prof!(prices, self.prices.update(stream));
-                (from, self.lists.count) = (at, 0);
+                (from, self.lists.count, unsure) = (at, 0, stream.changed);
             }
-            if done {
+            if done || stream.long {
                 return Ok(());
             }
         }
@@ -271,8 +284,7 @@ impl Middle {
         if self.goes_on == 0 || self.goes_on > at || at > input.len() {
             return 0;
         }
-        let pairs = input[at..].as_chunks::<64>().0.iter().zip(input[at - self.goes_on..].as_chunks::<64>().0);
-        let same = pairs.take_while(|(a, b)| a == b).count() * 64;
+        let same = super::batches::equal(input, input.len(), at, self.goes_on);
         if same < REPEAT { 0 } else { same }
     }
 }

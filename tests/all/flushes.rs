@@ -211,6 +211,42 @@ fn window_borders() {
 }
 
 #[test]
+fn used_or_new() {
+    // What a compressor has done before must not make a difference, although its memory is full of that.
+    random_cases(30 * levels(), |t| {
+        // Without SIMD, there are other match finders.
+        subject::limit_features(t.rng.pick(&[!0, 0]));
+        let Some(mut used) = new(t, Format::Raw) else { return subject::limit_features(!0) };
+        for round in 0..4 {
+            let n = t.rng.pick(&[300, 5000, 70_000, 250_000]);
+            let max = t.rng.pick(&[40, 1000, 70_000, 200_000]);
+            let plain = data::any(&mut t.rng, n);
+            let (dictionary, plain) = plain.split_at(if t.rng.one_in(2) { t.rng.below(n.min(40_000)) } else { 0 });
+            let mut new = new(t, Format::Raw).unwrap();
+            let mut rest = plain;
+            for c in [&mut used, &mut new] {
+                c.reset(Format::Raw, Some(dictionary).filter(|d| !d.is_empty()));
+            }
+            while !rest.is_empty() {
+                let (message, after) = rest.split_at((1 + t.rng.skewed(max)).min(rest.len()));
+                let flush =
+                    if after.is_empty() { Flush::Finish } else { t.rng.pick(&[Flush::Sync, Flush::Sync, Flush::Full]) };
+                let [a, b] = [&mut used, &mut new].map(|c| {
+                    let mut packed = vec![0; c.compress_bound(message.len())];
+                    let p = c.compress(message, &mut packed, flush);
+                    packed.truncate(p.written);
+                    packed
+                });
+                let at = plain.len() - rest.len();
+                assert!(a == b, "round {round}: {} or {} bytes for {} at {at}", a.len(), b.len(), message.len());
+                rest = after;
+            }
+        }
+        subject::limit_features(!0);
+    });
+}
+
+#[test]
 fn dictionaries_help() {
     // A small piece of it costs next to nothing.
     all_cases(20 * levels(), |t| {

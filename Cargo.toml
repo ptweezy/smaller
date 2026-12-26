@@ -29,6 +29,10 @@ needless_range_loop = "allow" # many loops use their index for several arrays, a
 name = "profile"
 required-features = ["prof"]
 
+[[example]]
+name = "stages"
+required-features = ["prof"]
+
 [profile.release]
 opt-level = 3
 lto = "fat"

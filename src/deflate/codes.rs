@@ -1,91 +1,67 @@
 //! Huffman codes: how long each codeword is, and then the codewords
 use super::simd::{VECTORS, used};
-use super::table::Table;
-use super::tokens::ENTRIES;
 use crate::common::*;
-use core::hint::{black_box, select_unpredictable};
-use core::ops::Range;
+use core::hint::select_unpredictable;
 
-/// More than the symbols that a code can have, and a power of two, so that indices can't be too large. The lists have
-/// some more room, because up to 16 of their entries are written at once.
+/// More than the symbols that a code can have, and a power of two, so that indices can't be too large
 const ROOM: usize = 512;
-type List<T> = [T; ROOM + 32];
 
 /// Neighbours whose codewords have the same length: the first symbol, the one after the last, and the length
-pub(crate) type Part = [u16; 4];
+pub(crate) type Part = [u32; 4];
 
 zeroable! {
     /// A Huffman code
     pub(crate) struct Code {
-        /// The symbols that get a codeword, how often each of them comes, and how often all of those before it do
-        symbols: List<u16>,
-        counts: List<u32>,
-        sums: List<u32>,
-        /// 255 for each symbol that doesn't follow the one before it in the list, otherwise 0
-        gaps: List<u8>,
-        /// The class of each symbol, the same or 255 after a gap, and the highest class that counts near it may have
-        low: List<u8>,
-        next: List<u8>,
-        high: List<u8>,
-        /// The same two limits for each symbol and the 7 after it together: the highest `next` and the lowest `high`
-        most: List<u8>,
-        limit: List<u8>,
-        /// How many symbols are near each other from this one on, up to 8
-        near: List<u8>,
-        /// Neighbours that are handled together, from number 1 on
-        runs: [Run; ROOM],
-        run_count: usize,
-        /// What comes out, also from number 1 on
+        /// What comes out, from number 1 on
         parts: [Part; ROOM],
         part_count: usize,
-        /// The sum of the counts
-        pub(crate) total: u32,
     }
 }
 
-/// The first symbol of a run, how many there are, their class, the run before it in the same list, how many of its
-/// symbols get one bit less than the others, where it starts in the lists, and the two halves of the sum of its counts
-type Run = [u16; 8];
+/// The first symbol of a run, the one after the last, the sum of its counts, its class, the run before it in the same list, and
+/// how many of its symbols get one bit less than the others
+type Run = [u32; 8];
+/// What is only needed while a code is made: neighbours that are handled together, from number 1 on
+pub(crate) type Runs = [Run; ROOM];
 
 /// Shares are put into classes: 16 steps for each power of two.
 const STEPS: usize = 16;
 /// What [`log`] returns for 1
-const ONE: u16 = 127 * STEPS as u16;
+const ONE: u32 = 127 * STEPS as u32;
 
-/// 16 times the binary logarithm of `a * x + b`, with straight lines between the powers of two, rounded down. That number
-/// has to be less than 2^24. If it is 0, the result is less than [`ONE`], or the same.
+/// 16 times the binary logarithm of a number below 2^24, with straight lines between the powers of two, rounded down. For 0, the
+/// result is less than [`ONE`], or the same.
 #[inline(always)]
-fn log(x: u32, a: u32, b: u32) -> u16 {
-    if VECTORS { log_float(x, a, b) } else { log_int(x, a, b) }
+fn log(x: u32) -> u32 {
+    if VECTORS { log_float(x) } else { log_int(x) }
 }
-/// The highest bits of a float are just that. This is for CPUs that have vectors of them.
+/// The highest bits of a float are just that. This is for CPUs that have them.
 #[inline(always)]
-fn log_float(x: u32, a: u32, b: u32) -> u16 {
-    ((x as i32 as f32 * a as i32 as f32 + b as i32 as f32).to_bits() >> 19) as u16
+fn log_float(x: u32) -> u32 {
+    (x as i32 as f32).to_bits() >> 19
 }
 #[inline(always)]
-fn log_int(x: u32, a: u32, b: u32) -> u16 {
-    let x = (a * x + b).max(1);
+fn log_int(x: u32) -> u32 {
+    let x = x.max(1);
     let zeros = x.leading_zeros();
-    ONE + (16 * (31 - zeros) + (x << zeros >> 27) - 16) as u16
+    ONE + 16 * (31 - zeros) + (x << zeros >> 27) - 16
 }
 
-/// Adds the unused symbols between used ones, if there are no more than 3 in a row. The other two numbers are the symbols
-/// before and after these 64.
+/// Adds the unused symbols between used ones, if there are no more than 3 in a row. The other two are the 32 symbols before and
+/// after these.
 #[inline(always)]
-fn fill_holes(before: u64, used: u64, after: u64) -> u64 {
+fn fill_holes(before: u32, used: u32, after: u32) -> u32 {
     // Everything is made 3 symbols wider and then narrower again.
-    let around = (before >> 61) as u128 | (used as u128) << 3 | (after as u128) << 67;
+    let around = (before >> 29) as u64 | (used as u64) << 3 | (after as u64) << 35;
     let wide = around | around << 1;
     let wide = wide | wide << 2;
     let narrow = wide & wide >> 1;
-    ((narrow & narrow >> 2) >> 3) as u64
+    ((narrow & narrow >> 2) >> 3) as u32
 }
 
 impl Code {
-    /// Makes a code with codewords of at most `limit` bits, and returns the size of all of them together. The symbols are
-    /// those of the given groups of 64, and in the last group only those that have a bit in `last`. There have to be 8
-    /// more counts.
+    /// Makes a code with codewords of at most `limit` bits, and returns the size of all of them together. There is a count for each
+    /// symbol from `first` on, and their number is a multiple of 32.
     ///
     /// It isn't quite the shortest code, but takes a fraction of the time, because it needs no tree and sorts nothing.
     /// For 32 files of all kinds, all codewords together are 0.03% longer than with the shortest codes, whether the blocks
@@ -97,55 +73,37 @@ impl Code {
     /// goes to the symbols that profit most from one bit less, for the space that this takes: those with the largest
     /// count per space, which is a number between 1 and 2.
     ///
-    /// If `smooth` isn't 0, the header gets shorter, which matters more than the last bits of the codewords: neighbours
-    /// whose counts differ so little that it may well be chance get codewords of the same length. Up to 3 unused symbols
-    /// between used ones get a codeword, too.
+    /// If it's `smooth`, the header gets shorter, which matters more than the last bits of the codewords: neighbours whose
+    /// counts differ so little that it may well be chance get codewords of the same length. Up to 3 unused symbols between
+    /// used ones get a codeword, too.
     #[inline(never)]
-    pub(crate) fn make(&mut self, counts: &[u32], groups: Range<usize>, last: u64, limit: u32, smooth: u32) -> u64 {
-        let first = 64 * groups.start + last.trailing_zeros() as usize;
-        let used = self.collect(counts, groups, last, smooth != 0);
-        if used < 2 {
-            return self.make_few(first as u16);
-        }
+    pub(crate) fn make(&mut self, found: &mut Runs, counts: &[u32], [first, limit]: [u32; 2], smooth: bool) -> u64 {
+        let (used, runs, total) = Self::find_runs(found, counts, smooth);
         // All shares together must not get larger than 1. The least one is what a codeword of `limit` bits takes.
-        let (mut shift, mut least) = (0u32, if smooth == 0 { 0 } else { used as u32 });
-        while (self.total.wrapping_sub(1) >> shift) + 1 + least > 1 << limit {
-            (shift, least) = (shift + 1, used as u32);
+        let (mut shift, mut least) = (0u32, if smooth { used } else { 0 });
+        while (total.saturating_sub(1) >> shift) + 1 + least > 1 << limit {
+            (shift, least) = (shift + 1, used);
         }
 
-        if smooth == 0 {
-            self.near[..used].fill(1);
-        } else {
-            self.find_near(used, shift, smooth);
-        }
-
-        // All runs, the last one of each list, and the space that each step takes. There is a list for each step, and in front
-        // of them one for runs that get more than their share anyway, such as unused symbols.
-        let (mut latest, mut needs) = ([0; 2 * STEPS], [0; STEPS]);
-        let (mut run, mut at, mut all) = (0, 0, 0);
-        while at < used {
-            let start = at % ROOM;
-            let mut n = self.near[start] as usize;
-            let mut factor = RECIPROCALS[n % 8];
-            if unlikely(n == 8) {
-                (n, factor) = self.long_run(start);
-            }
-            at += n;
-            let sum = self.sums[at % ROOM] - self.sums[start];
+        // The last run of each list, and the space that each step takes. There is a list for each step, and in front of them one
+        // for runs that get more than their share anyway, such as unused symbols.
+        let (mut latest, mut needs, mut all, mut sum_before) = ([0; 2 * STEPS], [0; STEPS], 0, 0);
+        for (i, [start, end, sum, class, before, shorter, ..]) in found[1..][..runs % ROOM].iter_mut().enumerate() {
+            no_unrolling();
+            let n = *end - *start;
+            // It was the sum of all counts up to here.
+            (sum_before, *sum) = (*sum, *sum - sum_before);
             // 16 times the mean
-            let mean = (sum as u64 * factor >> ((RECIPROCAL_BITS - 4 + shift) & 63)) as u32;
-            let class = log(mean, 1, 0).saturating_sub(ONE + 4 * STEPS as u16);
-            let step = class as usize % STEPS;
-            needs[step] += (n as u32) << (class >> 4);
-            all += (n as u32) << (class >> 4);
-            let list = step + (mean >= 16) as usize;
-            run += 1;
-            let halves = [sum as u16, (sum >> 16) as u16];
-            self.runs[run % ROOM] =
-                [self.symbols[start], n as u16, class, latest[list], 0, start as u16, halves[0], halves[1]];
-            latest[list] = run as u16;
+            let mean = (16 * *sum >> shift) / n;
+            *class = log(mean).saturating_sub(ONE + 4 * STEPS as u32);
+            let step = *class as usize % STEPS;
+            let space = n << (*class >> 4);
+            needs[step] += space;
+            all += space;
+            let list = &mut latest[step + (mean >= 16) as usize];
+            (*before, *shorter) = (*list as u32, 0);
+            *list = i as u16 + 1;
         }
-        self.run_count = run;
 
         // The space gets rounded up to a power of two. What is left is less than what one bit less for all would take.
         let longest = 32 - (all - 1).leading_zeros();
@@ -154,224 +112,111 @@ impl Code {
             left -= needs[step % STEPS];
             step -= 1;
         }
-        // The rest goes to one run after the other, as far as it fits. In the first list, that's not all of them, so those with
-        // the largest shares come first: they may not fit into what the others leave. The list is gone through once for each
-        // size, where a share is 2^size, and -1 stands for any. With smoothing, the order stays as it is. Otherwise, fewer
-        // neighbours have the same length, and blocks of 1000 bytes get 0.004% larger.
+        // The rest goes to one run after the other, as far as it fits.
         let mut list = step + 1;
-        let mut size = if smooth == 0 { 31 - left.leading_zeros() as i32 } else { -1 };
         while left != 0 {
-            let mut run = latest[list % (2 * STEPS)] as usize;
-            while run != 0 && left != 0 {
-                let [_, n, class, before, shorter, ..] = &mut self.runs[run % ROOM];
-                run = *before as usize;
-                if (*class as i32 / 16 | size >> 31) != size {
-                    continue;
-                }
-                let some = (*n - *shorter).min((left >> (*class >> 4)) as u16);
-                left -= (some as u32) << (*class >> 4);
+            let mut next = latest[list % (2 * STEPS)] as u32;
+            while next != 0 && left != 0 {
+                let [start, end, _, class, before, shorter, ..] = &mut found[next as usize % ROOM];
+                next = *before;
+                let share = *class >> 4 & 31;
+                let some = (*end - *start - *shorter).min(left >> share);
+                left -= some << share;
                 *shorter += some;
-                if *shorter == *n {
-                    (*class, *shorter) = (*class + STEPS as u16, 0);
+                if *shorter == *end - *start {
+                    (*class, *shorter) = (*class + STEPS as u32, 0);
                 }
             }
-            size -= 1;
-            if size < 0 {
-                size = -1;
-                if list == 0 {
-                    // From now on, one bit less takes twice the space, also for the steps above.
-                    self.shorten(step as u16);
-                    (step, list) = (STEPS - 1, STEPS + 1);
+            if list == 0 {
+                // From now on, one bit less takes twice the space, also for the steps above.
+                for [_, _, _, class, ..] in &mut found[1..][..runs % ROOM] {
+                    no_unrolling();
+                    *class += if *class as usize % STEPS > step { STEPS as u32 } else { 0 };
                 }
-                list -= 1;
+                (step, list) = (STEPS - 1, STEPS + 1);
             }
+            list -= 1;
         }
         debug_assert!(longest <= limit);
-        self.put_parts(longest as u16, step as u16)
+        self.put_parts(&found[1..][..runs % ROOM], counts, first, longest, step as u32)
     }
 
-    /// Makes a list of all symbols that are used, or that are between such ones if `holes` is set. Returns how many.
-    #[inline(always)]
-    fn collect(&mut self, counts: &[u32], groups: Range<usize>, last: u64, holes: bool) -> usize {
-        let mut all = [0; 8];
-        let (mut n, mut end) = (0, usize::MAX);
-        // The compiler knows that there are never more than 6 groups, and would write down the first loop as often.
-        let counts = black_box(counts);
-        for group in groups.clone() {
-            all[(group + 1) % 8] = used(counts[64 * group..].first_chunk().unwrap());
-        }
-        all[groups.end % 8] &= last;
-        for group in groups.clone() {
-            let mut rest = all[(group + 1) % 8];
-            if holes {
-                rest = fill_holes(all[group % 8], rest, all[(group + 2) % 8]);
-                if group + 1 == groups.end {
-                    rest &= last;
-                }
-            }
-            while rest != 0 {
-                let start = rest.trailing_zeros();
-                let len = (!(rest >> start)).trailing_zeros() as usize;
-                // This removes the lowest bits that are set without a gap.
-                rest &= rest.wrapping_add(1 << start);
-                let first = 64 * group + start as usize;
-                for i in (0..len).step_by(8) {
-                    no_unrolling();
-                    let at = (n + i) % ROOM;
-                    let from: &[u32; 8] = counts[first + i..].first_chunk().unwrap();
-                    *self.counts[at..].first_chunk_mut().unwrap() = *from;
-                    *self.gaps[at..].first_chunk_mut().unwrap() = [0; 8];
-                    let to: &mut [u16; 8] = self.symbols[at..].first_chunk_mut().unwrap();
-                    for k in 0..8 {
-                        to[k] = (first + i + k) as u16;
-                    }
-                }
-                self.gaps[n % ROOM] = if first == end { 0 } else { 255 };
-                end = first + len;
-                n += len;
-            }
-        }
-        self.gaps[n % ROOM] = 255;
-        // What is after the end doesn't matter.
-        let mut sum = 0u32;
-        let counts = self.counts[..n % ROOM + 3].as_chunks::<4>().0;
-        for (to, counts) in self.sums[1..].as_chunks_mut::<4>().0.iter_mut().zip(counts) {
-            no_unrolling();
-            for i in 0..4 {
-                sum = sum.wrapping_add(counts[i]);
-                to[i] = sum;
-            }
-        }
-        self.total = self.sums[n % ROOM];
-        n
-    }
-
-    /// Some decoders reject a code with fewer than two symbols, so the first ones that aren't used get a codeword, too.
-    #[cold]
-    #[inline(never)]
-    fn make_few(&mut self, first: u16) -> u64 {
-        let used = if self.total == 0 { first } else { self.symbols[0] };
-        let second = used.max(first + 1);
-        self.set(&[[first, first + 1, 1, 0], [second, second + 1, 1, 0]]);
-        self.total as u64
-    }
-
-    /// Finds out how many symbols are near each other from each one on, up to 8.
+    /// Finds the neighbours that get codewords of the same length. Returns how many symbols get one, how many runs there are, and
+    /// the sum of all counts.
     ///
-    /// If something is counted m times, it could just as well have been sqrt(m) more or less. This is about as far as two
-    /// counts of the same thing can be apart then.
-    #[inline(never)]
-    fn find_near(&mut self, used: usize, shift: u32, smooth: u32) {
-        // The highest class near a symbol is that of `a` eighths of its count plus `b` eighths.
-        let (a, b) = (8 + smooth / 8, 3 * smooth);
-        // Bits that don't matter are dropped, so that the numbers don't get too large.
-        let dropped = shift.saturating_sub(4);
-        // What `log` returns for class 0
-        let lowest = ONE + (STEPS as u32 * (shift - dropped)) as u16;
-        let groups = used / 16 + 1; // one more than the used ones, for the end of the last run
-        let Code { counts, gaps, low, next, high, most, limit, near, .. } = self;
-
-        let from = counts.as_chunks::<16>().0.iter().zip(gaps.as_chunks::<16>().0).take(groups);
-        let to = low.as_chunks_mut::<16>().0.iter_mut().zip(next.as_chunks_mut::<16>().0);
-        for ((counts, gaps), ((low, next), high)) in from.zip(to.zip(high.as_chunks_mut::<16>().0)) {
-            no_unrolling();
-            let (mut classes, mut limits) = ([0; 16], [0; 16]);
-            for i in 0..16 {
-                let count = counts[i] >> (dropped & 31);
-                (classes[i], limits[i]) = (log(count, 1, 0), log(count, a, b));
-            }
-            for i in 0..16 {
-                low[i] = classes[i].saturating_sub(lowest) as u8;
-                high[i] = limits[i].saturating_sub(lowest + 3 * STEPS as u16) as u8;
-            }
-            for i in 0..16 {
-                next[i] = low[i] | gaps[i];
+    /// If something is counted m times, it could just as well have been sqrt(m) more or less. This is about as far as two counts
+    /// of the same thing can be apart then.
+    #[inline(always)]
+    fn find_runs(found: &mut Runs, counts: &[u32], smooth: bool) -> (u32, usize, u32) {
+        let groups = counts.as_chunks::<32>().0;
+        // Those before the first group and after the last one are empty.
+        let mut masks = [0; 16];
+        for (mask, group) in masks[1..].iter_mut().zip(groups) {
+            *mask = used(group);
+        }
+        // Some decoders reject a code with fewer than two symbols, so a neighbour gets a codeword, too, or the first two symbols.
+        // Only codes for offsets need that.
+        let only = masks[1];
+        if groups.len() == 1 && only & only.wrapping_sub(1) == 0 {
+            masks[1] = only | if only < 2 { 3 } else { only >> 1 };
+        }
+        // Numbers in the place of `smooth`, so that the compiler doesn't write down the loop for each value of it
+        let (holes, more) = if smooth { (!0, 24) } else { (0, -1 << 30) };
+        let (mut symbols, mut runs, mut total) = (0, 0, 0);
+        // The latest run: where it starts and ends, and limits for the next count
+        let (mut start, mut end, mut top, mut bottom) = (0, u32::MAX, 0, 0);
+        for (i, group) in groups.iter().enumerate() {
+            let [before, now, after] = [i, i + 1, i + 2].map(|i| masks[i % 16]);
+            let mut rest = now | fill_holes(before, now, after) & holes;
+            while rest != 0 {
+                let k = rest.trailing_zeros();
+                rest &= rest - 1;
+                let (symbol, count) = (32 * i as u32 + k, group[k as usize % 32]);
+                // Two counts belong together if 4 times the larger one is at most 5 times the other one plus 24.
+                let (four, five) = (4 * count as i32, 5 * count as i32 + more);
+                let new = (symbol != end) | (four > top) | (five < bottom);
+                top = select_unpredictable(new, five, top.min(five));
+                bottom = select_unpredictable(new, four, bottom.max(four));
+                start = select_unpredictable(new, symbol, start);
+                end = symbol + 1;
+                runs += new as usize;
+                let run = &mut found[runs % ROOM];
+                symbols += 1;
+                total += count;
+                (run[0], run[1], run[2]) = (start, end, total);
             }
         }
-
-        let to = most.as_chunks_mut::<16>().0.iter_mut().zip(limit.as_chunks_mut::<16>().0);
-        let lists = low.as_chunks::<16>().0.iter().zip(to.zip(near.as_chunks_mut::<16>().0));
-        for (group, (low, ((most, limit), near))) in lists.enumerate().take(groups) {
-            no_unrolling();
-            let at = 16 * group % ROOM;
-            let (Some(next), Some(high)) = (next[at..].first_chunk::<24>(), high[at..].first_chunk::<24>()) else {
-                return;
-            };
-            let (mut a, mut b, mut n) = (*low, *high.first_chunk::<16>().unwrap(), [1; 16]);
-            for k in 1..8 {
-                let next: &[u8; 16] = next[k..].first_chunk().unwrap();
-                let high: &[u8; 16] = high[k..].first_chunk().unwrap();
-                for i in 0..16 {
-                    (a[i], b[i]) = (a[i].max(next[i]), b[i].min(high[i]));
-                    n[i] += (a[i] <= b[i]) as u8;
-                }
-            }
-            (*most, *limit, *near) = (a, b, n);
-        }
-    }
-
-    /// Counts how many symbols are near each other from this one on, where the first 8 are. Returns that and its
-    /// reciprocal.
-    #[inline(never)]
-    fn long_run(&self, start: usize) -> (usize, u64) {
-        let (mut most, mut limit, mut n) = (self.most[start % ROOM], self.limit[start % ROOM], 8);
-        loop {
-            // 8 at a time
-            let at = (start + n) % ROOM;
-            let both = (most.max(self.next[at]).max(self.most[at]), limit.min(self.limit[at]));
-            if both.0 > both.1 {
-                break;
-            }
-            (most, limit) = both;
-            n += 8;
-        }
-        loop {
-            let at = (start + n) % ROOM;
-            (most, limit) = (most.max(self.next[at]), limit.min(self.high[at]));
-            if most > limit {
-                return (n, reciprocal(n as u64));
-            }
-            n += 1;
-        }
-    }
-
-    /// Doubles the share of all runs in the steps above this one.
-    #[cold]
-    #[inline(never)]
-    fn shorten(&mut self, step: u16) {
-        for [_, _, class, ..] in &mut self.runs[1..][..self.run_count % ROOM] {
-            no_unrolling();
-            if *class % STEPS as u16 > step {
-                *class += STEPS as u16;
-            }
-        }
+        (symbols, runs, total)
     }
 
     /// Turns the runs into parts, now that everything is known. Returns the size of all codewords together.
     #[inline(always)]
-    fn put_parts(&mut self, longest: u16, step: u16) -> u64 {
+    fn put_parts(&mut self, runs: &[Run], counts: &[u32], first: u32, longest: u32, step: u32) -> u64 {
         let (mut part, mut bits) = (0, 0);
-        let [mut first, mut end, mut before] = [0; 3];
-        for &[mut symbol, n, class, _, shorter, start, low, high] in &self.runs[1..][..self.run_count % ROOM] {
-            let mut len = longest - class / 16 - (class % 16 > step) as u16;
-            bits += (low as u32 | (high as u32) << 16) * len as u32;
-            let (last, mut now) = (symbol + n, n);
+        let [mut start, mut end, mut before] = [0; 3];
+        for &[mut from, last, sum, class, _, shorter, ..] in runs {
+            let mut len = longest - class / 16 - (class % 16 > step) as u32;
+            bits += sum * len;
+            let mut to = last;
             if unlikely(shorter != 0) {
-                bits -= self.sums[(start + shorter) as usize % ROOM] - self.sums[start as usize % ROOM];
-                (now, len) = (shorter, len - 1);
+                (to, len) = (from + shorter, len - 1);
+                for count in counts.get(from as usize..to as usize).unwrap_or(&[]) {
+                    no_unrolling();
+                    bits -= count;
+                }
             }
             loop {
                 // Neighbours of the same length become one part.
-                let same = (symbol == end) & (len == before);
+                let same = (from == end) & (len == before);
                 part += !same as usize;
-                first = select_unpredictable(same, first, symbol);
-                (end, before) = (symbol + now, len);
-                let [to @ .., _] = &mut self.parts[part % ROOM];
-                *to = [first, end, len];
+                start = select_unpredictable(same, start, from);
+                let part = &mut self.parts[part % ROOM];
+                (part[0], part[1], part[2]) = (first + start, first + to, len);
+                (end, before) = (to, len);
                 if likely(end == last) {
                     break;
                 }
-                (symbol, len, now) = (end, len + 1, last - end);
+                (from, to, len) = (end, last, len + 1);
             }
         }
         self.part_count = part;
@@ -379,8 +224,7 @@ impl Code {
     }
 
     /// Takes a code whose lengths are known.
-    #[cold]
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn set(&mut self, parts: &[Part]) {
         self.parts[1..][..parts.len()].copy_from_slice(parts);
         self.part_count = parts.len();
@@ -400,58 +244,11 @@ impl Code {
             lens[start as usize - first..end as usize - first].fill(len as u8);
         }
     }
-
-    /// Writes the entries of all symbols, and some more after them, to the table.
-    #[inline(never)]
-    pub(crate) fn write_entries(&self, table: &mut Table) {
-        // Codewords of the same length are consecutive numbers. This list first has how many there are of the length before
-        // each one, and then the first codeword of each length.
-        let (mut codes, mut code) = ([0; 17], 0);
-        for &[start, end, len, _] in self.parts() {
-            no_unrolling();
-            codes[len as usize % 16 + 1] += end - start;
-        }
-        for next in &mut codes {
-            no_unrolling();
-            code = (code + *next) << 1;
-            *next = code;
-        }
-        for &[start, end, len, _] in self.parts() {
-            let next = &mut codes[len as usize % 16];
-            let mut code = *next;
-            *next += end - start;
-            for at in (start as usize..end as usize).step_by(4) {
-                no_unrolling();
-                // Four consecutive codewords in one number, whose bits get reversed all together, because the first bit
-                // to send is the highest one of a codeword.
-                let words = (code as u64 * 0x0001_0001_0001_0001 + 0x0003_0002_0001_0000).reverse_bits();
-                let to: &mut [u64; 4] = table[at % (ENTRIES / 2)..].first_chunk_mut().unwrap();
-                for i in 0..4 {
-                    to[i] = words << (16 * i) & !0 << 48 | len as u64;
-                }
-                code += 4;
-            }
-        }
-    }
 }
-
-const RECIPROCAL_BITS: u32 = 39;
-/// The reciprocal of a number of symbols, rounded up. That's exact enough for sums of up to 2^24.
-#[inline(always)]
-const fn reciprocal(n: u64) -> u64 {
-    (1u64 << RECIPROCAL_BITS).div_ceil(n)
-}
-static RECIPROCALS: [u64; 8] = {
-    let (mut all, mut n) = ([0; 8], 1);
-    while n < 8 {
-        all[n] = reciprocal(n as u64);
-        n += 1;
-    }
-    all
-};
 
 #[cfg(test)]
 mod tests {
+    use super::super::{tables::EXTRA, tokens::LENGTHS};
     use super::*;
 
     /// The shortest possible code with codewords of at most `limit` bits (package-merge). `lens` gets 0 for unused symbols.
@@ -466,9 +263,8 @@ mod tests {
             }
         }
         if n < 2 {
-            let used = symbols[0] as u16 as usize; // 0 if there is none
-            lens[used] = 1;
-            lens[(used == 0) as usize] = 1;
+            let used = (symbols[0] as u16 as usize).max(1); // 1 if there is none
+            lens[used - 1..=used].fill(1);
             return;
         }
         symbols[..n].sort_unstable();
@@ -513,9 +309,10 @@ mod tests {
     }
 
     /// Makes a code and checks what is true for all of them. Returns its lengths and its size.
-    fn make(code: &mut Code, counts: &[u32; 328], limit: u32, smooth: u32) -> ([u8; 288], u64) {
+    fn make(code: &mut Code, counts: &[u32], limit: u32, smooth: bool) -> ([u8; 288], u64) {
         let (mut lens, mut last) = ([0; 288], [0; 4]);
-        let bits = code.make(counts, 0..5, !0 >> 32, limit, smooth);
+        // What is left there from other codes doesn't matter.
+        let bits = code.make(&mut [[0x5555_5555; 8]; ROOM], counts, [0, limit], smooth);
         for &part in code.parts() {
             let [start, end, len, _] = part;
             // Neighbours of the same length are one part. Only if there is no other length, they can also be two.
@@ -530,16 +327,15 @@ mod tests {
     }
 
     /// The lengths and the codewords of a good code, and its size
-    fn good(counts: &[u32; 288], limit: u32) -> ([u8; 288], [u64; 288], u64) {
+    fn good(counts: &[u32], limit: u32) -> ([u8; 288], [u64; 288], u64) {
         let mut code = crate::mem::zeroed::<Code>().unwrap();
-        let mut groups = [0; 328];
-        groups[..288].copy_from_slice(counts);
-        let (lens, bits) = make(&mut code, &groups, limit, 0);
+        let (lens, bits) = make(&mut code, counts, limit, false);
         let (mut words, mut table) = ([0; 288], [0; 2048]);
-        code.write_entries(&mut table);
+        super::super::table::write_entries(&mut table, code.parts());
         for i in (0..288).filter(|&i| lens[i] != 0) {
-            assert_eq!(table[i] & 63, lens[i] as u64);
-            words[i] = table[i] & !63;
+            let extra = if i < LENGTHS { 0 } else { EXTRA[i - LENGTHS] as u64 };
+            assert_eq!(table[i] & 63, lens[i] as u64 + extra);
+            words[i] = (table[i] & !63) << extra;
         }
         (lens, words, bits)
     }
@@ -548,28 +344,18 @@ mod tests {
     #[test]
     fn logarithms() {
         for x in (0..1 << 20).step_by(if cfg!(miri) { 12345 } else { 1 }) {
-            for (a, b) in [(1, 0), (9, 24), (10, 48), (12, 96)] {
-                assert_eq!(log_float(x, a, b).max(ONE), log_int(x, a, b));
-            }
+            assert_eq!(log_float(x).max(ONE), log_int(x));
         }
-        assert!(log_int(1, 1, 0) == ONE && log_int(3, 1, 0) == ONE + 24 && log_int(256, 1, 0) == ONE + 8 * 16);
-        for n in 1..=288 {
-            for x in (0..1 << 24).step_by(98765) {
-                let wholes = x / n * n;
-                for x in [x, wholes, wholes + n - 1] {
-                    assert_eq!(x * reciprocal(n) >> (RECIPROCAL_BITS - 4), 16 * x / n);
-                }
-            }
-        }
+        assert!(log_int(1) == ONE && log_int(3) == ONE + 24 && log_int(256) == ONE + 8 * 16);
     }
 
     #[test]
     fn small_codes() {
         let mut lens = [9; 4];
-        for (counts, want) in [([0; 4], [1, 1, 0, 0]), ([7, 0, 0, 0], [1, 1, 0, 0]), ([0, 0, 1, 0], [1, 0, 1, 0])] {
+        for (counts, want) in [([0; 4], [1, 1, 0, 0]), ([7, 0, 0, 0], [1, 1, 0, 0]), ([0, 0, 1, 0], [0, 1, 1, 0])] {
             optimal_lengths(&counts, 7, &mut lens);
             assert_eq!(lens, want);
-            let mut all = [0; 288];
+            let mut all = [0; 32];
             all[..4].copy_from_slice(&counts);
             assert_eq!(good(&all, 7).0[..4], want);
         }
@@ -600,6 +386,8 @@ mod tests {
                 let c = &mut counts[next(288) as usize];
                 *c = (0..steep).fold(next(1 << bits) + 1, |c, _| next(c + 1) + 1) as u32;
             }
+            // Each block has at least two symbols: the end, and something in front of it.
+            (counts[round as usize % 256], counts[256]) = (1, 1);
             let limit = 9 + round % 7;
             let (mut lens, words, good) = good(&counts, limit);
             // The codewords are what the standard asks for: sorted by length, then by symbol, they are consecutive.
@@ -625,40 +413,48 @@ mod tests {
     }
 
     /// Powers of two take all of the code space, so if others that come only once are to get a codeword, too, something has
-    /// to get a longer one. Without smoothing, the code is as short as possible all the same, if those aren't many.
+    /// to get a longer one. If it's the symbol with the largest count, all codewords together are up to a sixth longer than
+    /// with the best code.
     #[test]
     fn full_space() {
-        let (mut code, mut lens) = (crate::mem::zeroed::<Code>().unwrap(), [0; 328]);
+        let (mut code, mut lens) = (crate::mem::zeroed::<Code>().unwrap(), [0; 288]);
         for case in (0..4 * 6 * 4).step_by(if cfg!(miri) { 19 } else { 1 }) {
             let (limit, rare) = ([7, 9, 12, 15][case % 4], [0, 1, 2, 5, 18, 100][case / 4 % 6]);
             let (shift, step) = [(0, 1), (0, 2), (1, 4), (4, 1)][case / 24];
-            let mut counts = [0; 328];
+            let mut counts = [0; 288];
             (0..limit).for_each(|i| counts[step * i] = 1 << (limit - 1 - i + shift));
             counts[180..][..rare].fill(1);
-            for smooth in [0, 0, 8, 8, 16, 16, 32, 32] {
+            for smooth in [false, false, true, true] {
                 // Once from the largest count to the smallest one, and once the other way
-                counts[..288].reverse();
+                counts.reverse();
                 let (_, bits) = make(&mut code, &counts, limit as u32, smooth);
-                if smooth == 0 && rare < 100 {
+                if !smooth && rare < 100 {
                     optimal_lengths(&counts, limit, &mut lens);
-                    assert_eq!(bits, cost(&counts, &lens), "limit {limit}, {rare} rare ones, {shift}, {step}");
+                    let best = cost(&counts, &lens);
+                    assert!(
+                        bits == best || rare != 0 && bits < best + best / 5,
+                        "limit {limit}, {rare} rare ones, {shift}, {step}"
+                    );
                 }
             }
         }
     }
 
-    /// Up to 3 unused symbols between used ones get a codeword, also where two groups of 64 meet.
+    /// Up to 3 unused symbols between used ones get a codeword, also where two groups of 32 meet.
     #[test]
     fn holes() {
-        for pattern in (0..1u32 << 10).step_by(if cfg!(miri) { 341 } else { 1 }) {
-            for at in [59, 100, 123] {
+        let mut code = crate::mem::zeroed::<Code>().unwrap();
+        let patterns = (0..1u32 << 10).step_by(if cfg!(miri) { 341 } else { 1 });
+        for pattern in patterns.filter(|p| p.count_ones() > 1) {
+            for at in [27, 68, 278] {
                 let used = |i: usize| (at..at + 10).contains(&i) && pattern >> (i - at) & 1 != 0;
-                let [before, now, after] =
-                    [0, 64, 128].map(|g| (0..64).fold(0, |all, i| all | (used(g + i) as u64) << i));
-                let filled = fill_holes(before, now, after);
-                for i in 64..128 {
-                    let is_hole = (1..4).any(|a| (1..=4 - a).any(|b| used(i - a) && used(i + b)));
-                    assert_eq!(filled >> (i - 64) & 1 != 0, used(i) || is_hole, "{pattern:b} at {at}, symbol {i}");
+                let counts: [u32; 288] = core::array::from_fn(|i| used(i) as u32);
+                for smooth in [false, true] {
+                    let lens = make(&mut code, &counts, 15, smooth).0;
+                    for i in 0..288 {
+                        let is_hole = (1..4).any(|a| i >= a && (1..=4 - a).any(|b| used(i - a) && used(i + b)));
+                        assert_eq!(lens[i] != 0, used(i) || smooth && is_hole, "{pattern:b} at {at}, symbol {i}");
+                    }
                 }
             }
         }
@@ -667,19 +463,23 @@ mod tests {
     /// Runs of any length end where the first symbol comes that isn't near all others.
     #[test]
     fn long_runs() {
-        let (mut code, mut seed) = (crate::mem::zeroed::<Code>().unwrap(), 1u64);
+        let (mut code, mut runs) = (crate::mem::zeroed::<Code>().unwrap(), [[0; 8]; ROOM]);
+        let mut seed = 1u64;
         for _ in 0..if cfg!(miri) { 2 } else { 1000 } {
-            let (mut counts, mut level) = ([0; 328], 100);
-            for count in &mut counts[..288] {
+            let (mut counts, mut level) = ([0; 288], 100);
+            for count in &mut counts {
                 seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
                 level = if seed >> 59 == 0 { 8 << (seed >> 50 & 7) } else { level };
                 *count = level + (seed >> 40) as u32 % (level / 4 + 1);
             }
-            make(&mut code, &counts, 15, 16);
-            for run in &code.runs[1..][..code.run_count] {
-                let (n, start) = (run[1] as usize, run[5] as usize);
-                let is_near = |n| code.low[start..start + n].iter().max() <= code.high[start..start + n].iter().min();
-                assert!(is_near(n) && (start + n == 288 || !is_near(n + 1)), "{n} from {start} on");
+            code.make(&mut runs, &counts, [0, 15], true);
+            let (mut at, mut run) = (0, 1);
+            while at < 288 {
+                let [start, end] = [0, 1].map(|i| runs[run][i] as usize);
+                let is_near = |run: &[u32]| 4 * run.iter().max().unwrap() <= 5 * run.iter().min().unwrap() + 24;
+                assert!(start == at && is_near(&counts[at..end]), "{start}..{end}");
+                assert!(end == 288 || !is_near(&counts[at..=end]), "{start}..{end}");
+                (at, run) = (end, run + 1);
             }
         }
     }

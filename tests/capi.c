@@ -35,8 +35,22 @@ void __wrap_free(void *p)
 
 static void test_memory(void)
 {
+	/* A static block with the letter a */
+	const unsigned char packed[] = { 0x4b, 4, 0 };
+	char out = 0, buffer[100];
+	/* The tables that all contexts share come with the first one that needs them, and stay. */
+	in_use = 0;
+	zmash_compressor *first = zmash_compressor_new(1);
+	CHECK(zmash_compress(first, ZMASH_RAW, "a", 1, buffer, 100) == 3 && !memcmp(buffer, packed, 3));
+	zmash_compressor_free(first);
+	zmash_decompressor *d = zmash_decompressor_new();
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK && out == 'a');
+	zmash_decompressor_free(d);
+	CHECK(in_use <= 2);
+	in_use = 0;
 	/* With fewer allocations than needed, the result is NULL, and nothing gets lost. */
-	zmash_decompressor *d = NULL;
+	d = NULL;
+	out = 0;
 	long n;
 	for (n = 0; !d; n++) {
 		left = n;
@@ -45,15 +59,11 @@ static void test_memory(void)
 		CHECK(d || !in_use);
 	}
 	CHECK(n > 1);
-	/* The first few bytes need no memory (this is a static block with the letter a). Later, a decompressor says when there is
-	 * none, and gets it when there is. */
-	const unsigned char packed[] = { 0x4b, 4, 0 };
-	char out = 0;
+	/* It says when there is no memory for what it needs, and gets that when there is. */
 	left = 0;
-	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK && out == 'a');
 	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_NO_MEMORY);
 	left = -1;
-	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK);
+	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK && out == 'a');
 	left = 0;
 	CHECK(zmash_decompress(d, ZMASH_RAW, packed, 3, &out, 1, NULL, NULL) == ZMASH_OK);
 	left = -1;
@@ -75,18 +85,16 @@ static void test_memory(void)
 			left = -1;
 		}
 		CHECK(n > 1);
-		/* These say so, too, when there is no memory. A stream has to start again then. Level 0 needs none. */
+		/* These say so, too, when there is no memory. A stream has to start again then. In one go, level 0 needs none. */
 		const char in[] = "aaaa";
-		char buffer[100];
 		size_t in_size = 4, out_size;
 		const void *rest = in, *chunk;
-		zmash_status status = level ? ZMASH_NO_MEMORY : ZMASH_DONE;
 		left = 0;
 		CHECK(!zmash_compress(c, ZMASH_RAW, in, 4, buffer, 100) == (level != 0));
-		CHECK(zmash_stream_compress(s, in, 4, buffer, 100, ZMASH_FINISH, NULL, NULL) == status);
+		CHECK(zmash_stream_compress(s, in, 4, buffer, 100, ZMASH_FINISH, NULL, NULL) == ZMASH_NO_MEMORY);
 		left = -1;
 		CHECK(zmash_compress(c, ZMASH_RAW, in, 4, buffer, 100));
-		CHECK(zmash_stream_compress(s, in, 4, buffer, 100, ZMASH_FINISH, NULL, NULL) == status);
+		CHECK(zmash_stream_compress(s, in, 4, buffer, 100, ZMASH_FINISH, NULL, NULL) == ZMASH_NO_MEMORY);
 		zmash_stream_compressor_reset(s, ZMASH_RAW, NULL, 0);
 		left = 0;
 		CHECK(zmash_stream_compress_chunk(s, &rest, &in_size, ZMASH_FINISH, &chunk, &out_size) == ZMASH_NO_MEMORY);

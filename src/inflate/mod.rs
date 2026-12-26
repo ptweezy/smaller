@@ -2,14 +2,14 @@
 use crate::Format;
 use crate::checksum::{checksum, crc32};
 use crate::common::*;
-use crate::mem::get;
+use crate::mem::{Own, get, own};
 use DecompressError::{BadData, NoMemory, NoSpace, Truncated};
 use alloc::boxed::Box;
 use core::mem::replace;
 use input::{Input, TAIL_MAX, TAIL_PAD};
 use lanes::{Lanes, Parallel};
 use single::Output;
-use tables::{LARGE, Large, STATIC, Small, StaticTables, View};
+use tables::{Large, STATIC, Small, Source, View};
 
 /// `lanes_fn! { fn name(...) { ... } }` defines a function for the CPUs that the lanes work on. In front of its parameters, it
 /// has another one: `cpu` of the loop.
@@ -52,7 +52,8 @@ mod tables;
 pub enum DecompressError {
     /// The input is invalid, its checksum is wrong, or it needs a preset dictionary, which isn't supported.
     BadData,
-    /// The input ends before the stream does.
+    /// The input ends before the stream does. This is also what comes out if the last few bits, or the header of a block that isn't
+    /// complete, are already wrong: more input would show that.
     Truncated,
     /// The output buffer is too small.
     NoSpace,
@@ -99,8 +100,8 @@ struct Memory {
     /// For blocks of more than about 1 KB
     large: Option<Box<Large>>,
     lanes: Option<Box<Lanes>>,
-    /// See [`Once::get`](crate::mem::Once::get).
-    static_tables: Option<Box<StaticTables>>,
+    /// See [`Own`].
+    static_tables: Own<Small>,
 }
 zeroable! {
     struct Buffers {
@@ -112,14 +113,12 @@ zeroable! {
 }
 /// Up to this size, the output is made in a buffer of our own, where it doesn't matter if a copy goes past the end.
 const SMALL_OUTPUT: usize = 2048;
-/// Up to this size, the first call has its buffers on the stack, because it could be the only one.
-const TINY: usize = 256;
 
 impl Decompressor {
     /// This doesn't allocate anything yet.
     pub const fn new() -> Decompressor {
         Decompressor {
-            memory: Memory { small: None, large: None, lanes: None, static_tables: None },
+            memory: Memory { small: None, large: None, lanes: None, static_tables: own() },
             buffers: None,
             used: false,
         }
@@ -164,18 +163,9 @@ impl Decompressor {
     /// Decodes DEFLATE data. Returns the number of bytes read and written.
     fn inflate(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize), DecompressError> {
         let max = out.len();
-        let is_tiny = input.len() <= TINY && (max <= TINY || max > SMALL_OUTPUT);
         let is_first = !replace(&mut self.used, true);
-        let (mut a, mut b);
-        let (tail, small): (&mut [u8], &mut [u8]) = if is_first && is_tiny {
-            (a, b) = ([0; TINY + TAIL_PAD], [0; TINY + single::ROOM]);
-            (&mut a, &mut b)
-        } else {
-            let buffers = get(&mut self.buffers).ok_or(NoMemory)?;
-            (&mut buffers.tail, &mut buffers.small)
-        };
+        let Buffers { tail, small } = get(&mut self.buffers).ok_or(NoMemory)?;
         let mut s = Input::new(input, tail);
-        s.enter_tail();
         let is_small = max <= SMALL_OUTPUT;
         let mut o = Output { data: if is_small { &mut *small } else { &mut *out }, at: 0, max };
         blocks(&mut self.memory, is_first, &mut s, &mut o)?;
@@ -208,12 +198,12 @@ fn gzip_header(input: &[u8]) -> Result<usize, DecompressError> {
         let (n, r) = rest.split_first_chunk().ok_or(Truncated)?;
         rest = r.get(u16::from_le_bytes(*n) as usize..).ok_or(Truncated)?;
     }
-    for flag in [8, 16] {
-        // name, comment
-        if flags & flag != 0 {
-            let zero = rest.iter().position(|&b| b == 0).ok_or(Truncated)?;
-            rest = &rest[zero + 1..];
-        }
+    // Both the name and the comment end with a zero.
+    let mut texts = (flags >> 3 & 1) + (flags >> 4 & 1);
+    while texts != 0 {
+        let (&b, r) = rest.split_first().ok_or(Truncated)?;
+        rest = r;
+        texts -= (b == 0) as u8;
     }
     if flags & 2 != 0 {
         // CRC-16 of the header
@@ -231,7 +221,7 @@ fn blocks(memory: &mut Memory, is_first: bool, s: &mut Input, out: &mut Output) 
     let Memory { small, large, lanes, static_tables } = memory;
     let mut parallel = Parallel::new(lanes, is_first);
     loop {
-        s.prepare_header();
+        s.enter_tail();
         if s.pos + 3 > s.end {
             return Err(Truncated);
         }
@@ -241,25 +231,22 @@ fn blocks(memory: &mut Memory, is_first: bool, s: &mut Input, out: &mut Output) 
             BLOCK_STORED => stored(s, out)?,
             BLOCK_STATIC => {
                 let t = STATIC.get(static_tables).ok_or(NoMemory)?;
-                prof!(single, single::decode(View::Static(t), s, out))?
+                if !prof!(single, decode_static(t.static_view(), s, out))? {
+                    parallel.block(Source::Static(t), large, b & 1 != 0, s, out)?;
+                }
             }
             BLOCK_DYNAMIC => {
                 let t = get(small).ok_or(NoMemory)?;
                 // The table can have this space, because the other one that it belongs to comes later.
                 let space = t.litlen.first_chunk_mut().unwrap();
-                let ok = prof!(header, t.codes.read(space, s.data, &mut s.pos));
+                let ok = prof!(header, t.codes.read(space, s.data, &mut s.pos, 286));
                 if s.pos > s.end {
                     return Err(Truncated);
                 }
                 if !ok {
                     return Err(BadData);
                 }
-                // This one is probably no larger than the last ones. The input may go on behind the stream, but there is no more
-                // output.
-                let expected = (parallel.expected() / 8).min(s.bytes_left().min(out.max - out.at) as u64);
-                let large = if expected >= LARGE as u64 { get(large) } else { None };
-                let mut t = prof!(tables, t.build(large));
-                parallel.decode(&mut t, b & 1 != 0, s, out)?;
+                parallel.block(Source::Own(t), large, b & 1 != 0, s, out)?;
             }
             _ => return Err(BadData),
         }
@@ -267,6 +254,27 @@ fn blocks(memory: &mut Memory, is_first: bool, s: &mut Input, out: &mut Output) 
             return Ok(());
         }
     }
+}
+
+/// Decodes a static block. If this returns false, it is a long one that hasn't ended yet, and the rest is worth the tables of other
+/// blocks, and lanes.
+fn decode_static(t: View, s: &mut Input, out: &mut Output) -> Result<bool, DecompressError> {
+    // So much of it is decoded before that, and there has to be at least as much left.
+    const PART: usize = 4096;
+    let (left, at, max) = (s.bytes_left(), out.at, out.max);
+    out.max = max.min(at + PART);
+    let is_all = out.max == max;
+    let mut result = single::decode(t, s, out);
+    out.max = max;
+    if !is_all && result == Err(NoSpace) {
+        // The loop for static blocks is hard to beat if nearly all symbols are literals of 8 bits.
+        let is_plain = 16 * (left - s.bytes_left()) >= 15 * (out.at - at);
+        if !is_plain && s.bytes_left().min(max.saturating_sub(out.at)) >= PART {
+            return Ok(false);
+        }
+        result = single::decode(t, s, out);
+    }
+    result.map(|()| true)
 }
 
 fn stored(s: &mut Input, out: &mut Output) -> Result<(), DecompressError> {

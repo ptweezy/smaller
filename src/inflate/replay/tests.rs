@@ -4,7 +4,7 @@ use super::super::lanes::{LANES, State};
 use super::super::lanes_plain::{Loop, Window, take_steps};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use super::super::lanes_x86::{Loop, Window, take_steps};
-use super::super::store::{BATCH, Store, complete, help};
+use super::super::store::{BATCH, GROUP, Store, complete, help};
 use super::*;
 use crate::mem::zeroed;
 use alloc::boxed::Box;
@@ -113,13 +113,9 @@ impl<'a> Block<'a> {
             let steps = 0..state.step[k as usize];
             complete(cpu, &mut store, &tables, k, steps.clone());
             let some = store.records(k, steps);
-            for i in 0..some.entry.len() {
-                #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-                let x = some.x[i];
-                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                let x = 0;
-                records.push([some.entry[i], some.rest[i], x]);
-            }
+            records.extend(
+                (0..some.len()).map(|i| core::array::from_fn(|part| some.0.get(part).map_or(0, |part| part[i]))),
+            );
         }
         Some(Block { tables, records })
     }
@@ -189,34 +185,39 @@ impl List {
         List(core::array::from_fn(|i| records.iter().map(|r| r[i]).collect()))
     }
     fn records(&self) -> Records<'_> {
-        Records {
-            entry: &self.0[0],
-            rest: &self.0[1],
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            x: &self.0[2],
-        }
+        Records(core::array::from_fn(|i| &self.0[i][..]))
     }
 }
 
 /// The output comes behind `before`, and there are `room` bytes for it.
 fn compare(t: &Large, records: &[[u32; 3]], before: &[u8], room: usize, what: &str) {
-    let list = List::new(records);
     let max = before.len() + room;
     let mut start = Vec::from(before);
     start.resize(max.max(size_of::<super::Window>()), 0xa5);
     // What the caller of a version sees: the records done, why it has stopped, and where the output ends
-    let run = |replay: Replay| {
+    let run = |replay: Replay, n: usize| {
         let mut data = start.clone();
         let mut out = Output { data: &mut data, at: before.len(), max };
-        let (n, end) = replay(t, list.records(), &mut out);
+        let (n, end) = replay(t, List::new(&records[..n]).records(), &mut out);
         let at = out.at;
         ((n, end, at), data)
     };
-    let (expected, right) = run(simple::replay);
+    let all = records.len();
+    let (expected, right) = run(simple::replay, all);
     for (name, replay) in versions() {
-        let what = || alloc::format!("{name}: {what}, {} records at {} with {room} bytes", records.len(), before.len());
-        let (got, out) = run(replay);
-        assert_eq!(got, expected, "{}", what());
+        let what = || alloc::format!("{name}: {what}, {all} records at {} with {room} bytes", before.len());
+        let (got, out) = run(replay, all);
+        if name == "plain" || got.1 != End::Other || got.0 >= expected.0 {
+            assert_eq!(got, expected, "{}", what());
+        } else {
+            // The others may stop earlier, if the output of the next group and some bytes behind it might not fit.
+            let list = List::new(records);
+            let size = |i| simple::fields(t, list.records(), i).map_or(4, |(_, n, len, _)| n + len);
+            let next: usize = (got.0..all.min(got.0 + GROUP)).map(size).sum();
+            let behind = size_of::<super::Window>().saturating_sub(1 << 16);
+            assert!(got.2 + next + behind + 1 > max, "{}: stops early, at {got:?}", what());
+            assert_eq!(got.2, run(simple::replay, got.0).0.2, "{}", what());
+        }
         let wrong = out[..got.2].iter().zip(&right).position(|(a, b)| a != b);
         assert_eq!(wrong, None, "{}", what());
     }
@@ -320,7 +321,7 @@ fn all_lengths() {
     let before: Vec<u8> = (0..33000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
     let literal = [1 << 6 | NO_OFFSET | 0x41 << 16, 0, offset_x(DUMMY_OFFSET as u32, 0, 0)];
     // Miri would take 20 minutes for all of them.
-    let steps = if cfg!(miri) { [85, 7] } else { [1, 1] };
+    let steps = if cfg!(miri) { [127, 11] } else { [1, 1] };
     for len in (3..=258).step_by(steps[0]) {
         let far = [127, 128, 129, 255, 256, 257, 258, 259, 1023, 1024, 32767, 32768];
         for offset in (1..=70).chain(far).step_by(steps[1]) {
@@ -365,6 +366,30 @@ fn exact_room() {
             let size: usize = list.iter().map(fields).map(|(_, n, len, _)| n + len).sum();
             for room in (0..300).chain(size - 300..size + 300).step_by(if cfg!(miri) { 97 } else { 1 }) {
                 compare(&block.tables, &list, &before[..at], room, "exact room");
+            }
+        }
+    }
+}
+
+/// Two long matches at the end of a window, where there is no room to copy more than what they need
+#[test]
+fn long_ones_at_the_end() {
+    let mut r = Random(3);
+    let mut memory = Memory::new();
+    let Some(block) = Block::flat(&mut r, &mut memory) else { return };
+    let before: Vec<u8> = (0..65535u32).map(|i| (i.wrapping_mul(i) >> 9) as u8).collect();
+    for a in [65, 97, 100, 129, 258] {
+        for b in [65, 97, 100, 129, 258] {
+            let mut list: Vec<_> = (0..64).map(|_| block.literal_record(&mut r)).collect();
+            list[62] = block.match_record(&mut r, 0, a, 30000).unwrap();
+            // (With the same offset, what is copied too much for the first one would be right for this one.)
+            list[63] = block.match_record(&mut r, 0, b, 29000).unwrap();
+            let size: usize = (0..64)
+                .map(|i| simple::fields(&block.tables, List::new(&list).records(), i).unwrap())
+                .map(|(_, n, len, _)| n + len)
+                .sum();
+            for room in [size, size + 64, size + 65, size + 1000] {
+                compare(&block.tables, &list, &before[..65535 - size], room, &alloc::format!("lengths {a} and {b}"));
             }
         }
     }

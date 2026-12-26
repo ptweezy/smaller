@@ -23,7 +23,7 @@ mod counters {
         rounds segments hash lookup hits last measure choose walk literals lengths codes write select look_up
         check compare extend rate put anchors runs limits encode copy offsets ends price path prices full front
         after_match extended forward back longs matches long_matches search prepare count join list roots
-        matched begin schedule);
+        matched begin schedule find trace collect tokens starts);
 
     /// Not `fetch_add`, which would cost much more. With several threads, some events can get lost.
     #[inline(always)]

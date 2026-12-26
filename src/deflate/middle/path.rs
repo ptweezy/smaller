@@ -43,9 +43,6 @@ zeroable! {
         /// The chosen codes in the order of their positions, and where the matches among them are
         steps: List<u8>,
         places: [u16; CHUNK + 64],
-        /// Where these end, and their offsets - 1
-        ends: [u16; CHUNK],
-        offsets: [u16; CHUNK],
         /// Which of them are long matches
         long: [u16; CHUNK],
     }
@@ -236,8 +233,28 @@ simd! {
     pub(super) fn turn(cpu, to: &mut Tile, from: &List<u8>, at: usize, step: usize, next: usize) {
         for part in 0..LANES / S::N {
             let column = |i: usize| cpu.two_parts(from, at + part * next + i * step, at + next + i * step);
-            // After this has been done four times with all 16 columns, they are rows. The first time makes two halves which
-            // need nothing of each other, so that the registers are enough for the rest.
+            // Mixes the two halves of some registers like cards. After this has been done four times with all 16 columns, they are rows.
+            macro_rules! mix {
+                ($x:ident $half:literal: $($i:literal)*) => {
+                    let pairs = [$(cpu.mixed($x[$i], $x[$i + $half])),*];
+                    $x = [$(pairs[$i][0], pairs[$i][1]),*];
+                };
+            }
+            if cfg!(target_arch = "aarch64") {
+                macro_rules! columns {
+                    ($($i:literal)*) => { [$(column($i)),*] };
+                }
+                let mut x = columns!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+                mix!(x 8: 0 1 2 3 4 5 6 7);
+                mix!(x 8: 0 1 2 3 4 5 6 7);
+                mix!(x 8: 0 1 2 3 4 5 6 7);
+                mix!(x 8: 0 1 2 3 4 5 6 7);
+                for (to, x) in to.iter_mut().zip(x) {
+                    cpu.set_row(to, part, x);
+                }
+                continue;
+            }
+            // The first time makes two halves which need nothing of each other, so that 16 registers are enough for the rest.
             for i in 0..8 {
                 no_unrolling();
                 let [low, high] = cpu.mixed(column(i), column(i + 8));
@@ -246,21 +263,16 @@ simd! {
             }
             for half in to.as_chunks_mut::<8>().0 {
                 no_unrolling();
-                let x = half.each_ref().map(|row| cpu.row(row, part));
-                let x = mix(cpu, mix(cpu, mix(cpu, x)));
+                let mut x = half.each_ref().map(|row| cpu.row(row, part));
+                mix!(x 4: 0 1 2 3);
+                mix!(x 4: 0 1 2 3);
+                mix!(x 4: 0 1 2 3);
                 for (to, x) in half.iter_mut().zip(x) {
                     cpu.set_row(to, part, x);
                 }
             }
         }
     }
-}
-
-/// Mixes the two halves of 8 registers like cards.
-#[inline(always)]
-fn mix<S: Simd>(cpu: S, [a, b, c, d, e, f, g, h]: [S::V; 8]) -> [S::V; 8] {
-    let [[a, b], [c, d], [e, f], [g, h]] = [cpu.mixed(a, e), cpu.mixed(b, f), cpu.mixed(c, g), cpu.mixed(d, h)];
-    [a, b, c, d, e, f, g, h]
 }
 
 /// Moves the gains of a tile so that the largest is [`MIDDLE`], and returns what was the largest.
@@ -303,9 +315,8 @@ simd! {
         lists: &mut Lists,
     ) -> usize {
         let leave = path.sweep(cpu, longs, chunk, at - chunk.from);
-        let count = path.list(cpu, found, longs, chunk);
         let (first, add) = (lists.count.saturating_sub(1), chunk.from.wrapping_sub(base));
-        lists.add(path.places[..count].iter().zip(path.ends.iter().zip(&path.offsets)), add as u32);
+        path.list(cpu, found, longs, chunk, add as u32, lists);
         lists.cut((end - base) as u32);
         for i in first..if cfg!(debug_assertions) { lists.count } else { 0 } {
             let (start, end, offset) = (lists.start[i] as usize, lists.end[i] as usize, lists.offset[i]);
@@ -371,21 +382,27 @@ impl Path {
             return some as usize;
         }
         // It's a long one.
-        let row = self.chosen.as_chunks::<LANES>().0[..ROWS].iter().rposition(|row| row[lane] != 0).unwrap_or(0);
+        let mut row = ROWS - 1;
+        while row > 0 && self.chosen[row * LANES + lane] == 0 {
+            no_unrolling();
+            row -= 1;
+        }
         let (_, end) = longs.last_from(lane * ROWS + row);
         end.saturating_sub((lane + 1) * ROWS)
     }
 
-    /// Finds out where the matches on the way begin and end, and their offsets. Returns how many there are.
+    /// Lists the matches on the way of a chunk that begins at `at`.
     #[inline(always)]
-    fn list<S: Simd>(&mut self, cpu: S, found: &Found, longs: &Longs, chunk: &Chunk) -> usize {
+    #[allow(unused_variables)] // If the target has no `Simd`, the compiler knows that `into` never returns.
+    fn list<S: Simd>(&mut self, cpu: S, found: &Found, longs: &Longs, chunk: &Chunk, at: u32, lists: &mut Lists) {
         for tile in 0..ROWS / TILE {
             let columns = &mut self.tiles.literal;
             turn(cpu.into(), columns, &self.chosen, tile * TILE * LANES, LANES, 16);
-            for lane in 0..LANES {
+            for (lane, both) in columns.iter().enumerate() {
                 no_unrolling();
-                *part_mut(&mut self.steps, lane * ROWS + tile * TILE) =
-                    columns[lane % 16].as_chunks::<16>().0[lane / 16];
+                let [low, high] = both.as_chunks::<16>().0 else { unreachable!() };
+                *part_mut(&mut self.steps, lane * ROWS + tile * TILE) = *low;
+                *part_mut(&mut self.steps, (16 + lane) * ROWS + tile * TILE) = *high;
             }
         }
         let mut masks = [0; CHUNK / 64];
@@ -397,14 +414,17 @@ impl Path {
             }
             *mask = !cpu.bits(equal);
         }
-        let count = ones(cpu.into(), masks, 10, &mut self.places);
+        let more = ones(cpu.into(), masks, 10, &mut self.places);
+        let from = lists.count.min(LIST);
+        let (starts, ends, offsets) = (&mut lists.start[from..], &mut lists.end[from..], &mut lists.offset[from..]);
         let mut long = 0;
-        let to = self.offsets.iter_mut().zip(&mut self.ends);
-        for (i, (&place, (offset, end))) in self.places[..count].iter().zip(to).enumerate() {
-            let at = place as usize % CHUNK;
-            let code = self.steps[at];
-            *offset = found.offset[at + (code >> 4) as usize];
-            *end = place.wrapping_add((code % 16) as u16 + 1);
+        let to = starts.iter_mut().zip(ends.iter_mut()).zip(offsets.iter_mut());
+        for (i, (&place, ((start, end), offset))) in self.places[..more].iter().zip(to).enumerate() {
+            let here = place as usize % CHUNK;
+            let code = self.steps[here];
+            *start = at.wrapping_add(place as u32);
+            *end = start.wrapping_add((code % 16) as u32 + 1);
+            *offset = found.offset[here + (code >> 4) as usize] as u32 + 1;
             self.long[long % CHUNK] = i as u16;
             long += (code == IS_LONG) as usize;
         }
@@ -412,9 +432,11 @@ impl Path {
             no_unrolling();
             let i = i as usize % CHUNK;
             let (offset, end) = longs.last_from(self.places[i] as usize);
-            (self.ends[i], self.offsets[i]) = (end as u16, offset);
+            if i < ends.len() {
+                (ends[i], offsets[i]) = (at.wrapping_add(end as u32), offset as u32 + 1);
+            }
         }
-        count
+        lists.add(more);
     }
 
     /// Where the best step from a position ends, and the offset of the match - 1
@@ -436,15 +458,20 @@ impl Path {
 /// Follows the way through a tile. `now` says how many of the next rows a match has already.
 #[inline(always)]
 fn follow<S: Simd>(cpu: S, way: &Tile, codes: &Tile, now: &mut Row, chosen: &mut Tile) {
-    let (none, one, all) = (cpu.all(0), cpu.all(1), cpu.all(255));
-    for part in 0..LANES / S::N {
-        let mut covered = cpu.row(now, part);
-        for ((way, code), chosen) in way.iter().zip(codes).zip(chosen.iter_mut()) {
-            let is_free = cpu.equal(covered, none);
+    let (none, one, all) = (cpu.all(0), cpu.all(1), cpu.all(255 - TILE as u8));
+    // All parts of a row are done at once, because the next row has to wait for each of them.
+    let mut covered = [cpu.row(now, 0), cpu.row(now, LANES / S::N - 1)];
+    for ((way, code), chosen) in way.iter().zip(codes).zip(chosen.iter_mut()) {
+        for part in 0..LANES / S::N {
+            let is_free = cpu.equal(covered[part], none);
             cpu.set_row(chosen, part, cpu.and(cpu.row(code, part), is_free));
-            let step = cpu.and(cpu.row(way, part), is_free);
-            covered = cpu.or(cpu.sub(cpu.minus(covered, one), cpu.equal(covered, all)), step);
+            covered[part] = cpu.or(cpu.minus(covered[part], one), cpu.and(cpu.row(way, part), is_free));
         }
-        cpu.set_row(now, part, covered);
+    }
+    for part in 0..LANES / S::N {
+        // What stands for all rows has become less, but no match in the segment has so many left. If it has just begun and ends one
+        // row in front of the segment's end, then that row becomes a literal.
+        let is_all = cpu.equal(cpu.max(covered[part], all), covered[part]);
+        cpu.set_row(now, part, cpu.or(covered[part], is_all));
     }
 }

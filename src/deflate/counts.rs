@@ -7,96 +7,88 @@ use core::cell::Cell;
 use core::hint::black_box;
 use core::ops::AddAssign;
 
-/// Counts are kept in several parts, because each one of the same thing has to wait for the one before it. It's an odd
-/// number of parts, because numbers of 2 or 4 bytes, in which some bytes are nearly always the same, are common.
-const PLACES: usize = 5;
+/// Counts are kept in several tables, because each one of the same thing has to wait for the one before it. It's an odd
+/// number, because numbers of 2 or 4 bytes, in which some bytes are nearly always the same, are common.
 const TABLES: usize = 3;
-/// Several tables have to be cleared and added up, which isn't worth it for fewer words than this, or for so few literals.
+/// All tables have to be cleared and added up, which isn't worth it for fewer words and literals than this.
 const MANY: usize = 2048;
 /// The entries that a token can have, except for some symbols without a meaning
 const USED: usize = MATCHES + ROWS * COLUMNS;
 /// Prices come from the symbols of about so many bytes.
 const MEMORY: usize = 1 << 16;
 
-/// How often each symbol of a piece comes. The last 8 counts are always 0: [`Code::make`](super::codes::Code::make) reads 8
-/// at a time.
+/// Two bytes are enough, but Arm's own cores write 4 bytes to a random place in half the time.
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+type Count = u32;
+#[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
+type Count = u16;
+
+/// How often each symbol of a piece comes. The numbers behind them are 0, except in what [`learn`] makes: there, the first one is
+/// how many bytes the symbols are from.
 pub(crate) type Counts = [u32; SYMBOLS + 8];
 
 zeroable! {
     /// Memory for counting
+    ///
+    /// Between two pieces, all of it is 0.
     pub(crate) struct Counter {
-        /// For each entry of the table: how many of a list's tokens it has. A list is too short to make them overflow.
-        entries: [[u16; ENTRIES]; TABLES],
-        /// For the literals that aren't tokens. In between, these are all 0.
-        literals: [[u32; 256]; PLACES],
+        /// For each entry of the table: how many tokens it has. The literals that aren't tokens count for the same entries.
+        entries: [[Count; ENTRIES]; TABLES],
     }
 }
 
 impl Counter {
-    /// Counts all symbols of a piece. `block` starts at the position `from` of the input. Returns a bit for each row of
-    /// matches in the table that is needed.
-    pub(crate) fn count(
-        &mut self,
-        words: &[[u8; 4]],
-        block: &[u8],
-        from: usize,
-        literals: usize,
-        symbols: &mut Counts,
-    ) -> u32 {
+    /// Counts all symbols of a piece, of which so many are `literals` that aren't tokens. Returns a bit for each row of matches in
+    /// the table that is needed.
+    pub(crate) fn count(&mut self, words: &[[u8; 4]], input: &[u8], literals: usize, symbols: &mut Counts) -> u32 {
+        debug_assert!(words.len() + literals <= TABLES * u16::MAX as usize);
         symbols.fill(0);
-        let tables = if words.len() < MANY { 1 } else { TABLES };
-        // Without `black_box`, the compiler would write down the loops over all tables once for each of them.
-        for entries in black_box(&mut self.entries[..tables]) {
-            entries[..USED].fill(0);
-        }
+        let tables = if words.len() + literals < MANY { 1 } else { TABLES };
         let entries = Cell::from_mut(&mut self.entries).as_array_of_cells();
-        let entries: [&[Cell<u16>; ENTRIES]; TABLES] =
+        let entries: [&[Cell<Count>; ENTRIES]; TABLES] =
             core::array::from_fn(|i| entries[i % tables].as_array_of_cells());
-        let many = literals >= MANY;
-        for (tokens, literals) in parts(words, block, from) {
-            const { assert!(TRIPLE == TABLES) };
-            for tokens in tokens[HEAD..].as_chunks::<TABLES>().0 {
+        for (tokens, literals) in parts(words, input) {
+            let add = |counts: &[Cell<Count>; ENTRIES], entry: usize| {
+                counts[entry].set(counts[entry].get().wrapping_add(1));
+            };
+            let (groups, rest) = tokens[HEAD..].as_chunks::<TABLES>();
+            for tokens in groups {
                 for (token, counts) in tokens.iter().zip(entries) {
-                    let count = &counts[index(token)];
-                    count.set(count.get().wrapping_add(1));
+                    add(counts, index(token));
                 }
             }
-            let (groups, rest) = if many { literals.as_chunks::<PLACES>() } else { (&[][..], literals) };
-            for group in groups {
-                for i in 0..PLACES {
-                    self.literals[i][group[i] as usize] += 1;
-                }
-            }
-            for &byte in rest {
+            for token in rest {
                 no_unrolling();
-                symbols[byte as usize] += 1;
+                add(entries[0], index(token));
+            }
+            for bytes in literals.as_chunks::<TABLES>().0 {
+                for (&byte, counts) in bytes.iter().zip(entries) {
+                    add(counts, byte as usize);
+                }
             }
         }
-        if many {
-            for counts in black_box(&mut self.literals[..]) {
-                add_all(&mut symbols[..256], counts);
-                counts.fill(0);
-            }
-        }
-        let (entries, others) = self.entries.split_first_mut().unwrap();
-        for more in black_box(&others[..tables - 1]) {
-            add_all(&mut entries[..USED], more);
-        }
-        add_all(&mut symbols[..SYMBOLS], entries);
-        let (mut columns, mut rows) = ([0; COLUMNS], 0);
-        for (len, row) in entries[MATCHES..].as_chunks::<COLUMNS>().0.iter().enumerate().take(ROWS) {
-            let mut sum = 0u16;
-            for i in 0..COLUMNS {
-                columns[i] += row[i];
-                sum += row[i];
-            }
-            rows |= ((sum != 0) as u32) << len;
-            symbols[LENGTHS + LENGTH_SLOT[len] as usize] += sum as u32;
-        }
-        add_all(&mut symbols[OFFSETS..], &columns);
-        symbols[NOTHING] = 0;
-        rows
+        // Without `black_box`, the compiler would write down the loop once for each table.
+        black_box(&mut self.entries[..tables]).iter_mut().fold(0, |rows, entries| rows | collect(entries, symbols))
     }
+}
+
+/// Adds the counts of one table to those of the symbols, and clears it. Returns a bit for each row of matches that it has.
+#[inline(never)]
+fn collect(entries: &mut [Count; ENTRIES], symbols: &mut Counts) -> u32 {
+    add_all(&mut symbols[..SYMBOLS], entries);
+    let (mut columns, mut rows) = ([0; COLUMNS], 0);
+    for (len, row) in entries[MATCHES..].as_chunks::<COLUMNS>().0.iter().enumerate().take(ROWS) {
+        let mut sum: Count = 0;
+        for i in 0..COLUMNS {
+            columns[i] += row[i];
+            sum += row[i];
+        }
+        rows |= ((sum != 0) as u32) << len;
+        symbols[LENGTHS + LENGTH_SLOT[len] as usize] += sum as u32;
+    }
+    add_all(&mut symbols[OFFSETS..], &columns);
+    entries[..USED].fill(0);
+    rows
 }
 
 /// The size of all extra bits
@@ -112,13 +104,13 @@ pub(crate) fn static_size(counts: &Counts, litlens: u32, offsets: u32) -> u64 {
     8 * litlens as u64 + longer - shorter + 5 * offsets as u64
 }
 
-/// The sum of some counts, whose number is a multiple of 8
+/// The sum of some counts, whose number is a multiple of 4
 #[inline(never)]
 pub(crate) fn sum(counts: &[u32]) -> u32 {
-    let mut sums = [0u32; 8];
-    for counts in counts.as_chunks::<8>().0 {
+    let mut sums = [0u32; 4];
+    for counts in counts.as_chunks::<4>().0 {
         no_unrolling();
-        for i in 0..8 {
+        for i in 0..4 {
             sums[i] = sums[i].wrapping_add(counts[i]);
         }
     }
@@ -159,14 +151,14 @@ fn log_int(x: u32) -> u32 {
     64 * (253 - 4 * a - 2 * b - c) + (x << c >> 25)
 }
 
-/// About how large a block is that has all symbols of both, times 256: the codewords, as short as they could be at best, and
-/// the header. The extra bits, which don't depend on where a block ends, are missing.
+/// About how many bits a block takes that has all symbols of both, times 256: the codewords, as short as they could be at best,
+/// and the header, 2 bits for each symbol and the `price`. The extra bits, which don't depend on where a block ends, are missing.
 #[inline(never)]
-fn estimate(a: &Counts, b: &Counts, price: u32) -> [u32; 2] {
-    let (mut all, mut sizes, mut used) = ([0; 8], [0u32; 8], [0; 8]);
-    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+pub(crate) fn estimate(a: &Counts, b: &Counts, price: u32) -> u32 {
+    let (mut all, mut sizes, mut used) = ([0; 4], [0u32; 4], [0; 4]);
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
         no_unrolling();
-        for i in 0..8 {
+        for i in 0..4 {
             let count = a[i] + b[i];
             if !VECTORS && count == 0 {
                 continue;
@@ -181,16 +173,16 @@ fn estimate(a: &Counts, b: &Counts, price: u32) -> [u32; 2] {
     for all in [offsets, sum(&all) - offsets] {
         size = size.wrapping_add(all.wrapping_mul(log(all)));
     }
-    [size.wrapping_sub(sum(&sizes)), 256 * (2 * sum(&used) + price)]
+    size.wrapping_sub(sum(&sizes)) + 256 * (2 * sum(&used) + price)
 }
 
 /// Adds the counts of a piece with so many bytes, and forgets as many of the others that are the oldest.
 #[inline(never)]
 pub(crate) fn learn(recent: &mut Counts, counts: &Counts, bytes: usize) {
     let part = (bytes.min(MEMORY) / (MEMORY / 1024)) as u32;
-    for (recent, counts) in recent.as_chunks_mut::<8>().0.iter_mut().zip(counts.as_chunks::<8>().0) {
+    for (recent, counts) in recent.as_chunks_mut::<4>().0.iter_mut().zip(counts.as_chunks::<4>().0) {
         no_unrolling();
-        for i in 0..8 {
+        for i in 0..4 {
             recent[i] = recent[i] - (recent[i] * part >> 10) + counts[i];
         }
     }
@@ -209,19 +201,6 @@ pub(crate) fn lengths(counts: &Counts) -> [u8; SYMBOLS + 8] {
         }
     }
     lens
-}
-
-/// About how many bits a block with these symbols takes, times 256
-pub(crate) fn size(counts: &Counts, price: u32) -> u32 {
-    // With all counts doubled, the codewords take twice as much.
-    let [codewords, header] = estimate(counts, counts, price);
-    codewords / 2 + header
-}
-
-/// The same for a block with the symbols of two others
-pub(crate) fn size_together(a: &Counts, b: &Counts, price: u32) -> u32 {
-    let [codewords, header] = estimate(a, b, price);
-    codewords + header
 }
 
 /// The size of all symbols together if each has so many bits

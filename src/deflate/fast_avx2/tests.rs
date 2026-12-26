@@ -1,6 +1,7 @@
 //! Tests of the fast levels: whole outputs, and each pass beside the plain one
-use super::super::batches::{PIECE, REACH};
-use super::super::block::{HISTORY, Scratch};
+use super::super::batches::REACH;
+use super::super::bits::BitWriter;
+use super::super::block::{HISTORY, Memory};
 use super::super::tests::{Random, check, mixed_input, random_case};
 use super::super::{ALONE, Compressor, compress_bound};
 use super::*;
@@ -17,7 +18,8 @@ struct Tester(Vec<(u32, Compressor)>);
 impl Tester {
     fn new() -> Option<Tester> {
         Avx2::get()?;
-        Some(Tester(LEVELS.map(|level| (level, Compressor::new(level).unwrap())).collect()))
+        // The levels only differ in a number.
+        Some(Tester(LEVELS.take(times(3, 1)).map(|level| (level, Compressor::new(level).unwrap())).collect()))
     }
 
     /// Compresses the input with all levels, checks the outputs, and returns the size of the largest one.
@@ -56,8 +58,13 @@ fn noise(r: &mut Random, size: usize) -> Vec<u8> {
     (0..size).map(|_| r.next() as u8).collect()
 }
 
+/// How often to do something, and how often in Miri
+fn times(all: usize, miri: usize) -> usize {
+    if cfg!(miri) { miri } else { all }
+}
+
 fn seeds() -> u64 {
-    std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap())
+    std::env::var("SEEDS").map_or(times(300, 4) as u64, |s| s.parse().unwrap())
 }
 
 /// The fast passes do the same as the plain ones.
@@ -66,17 +73,22 @@ fn like_plain() {
     let Some(cpu) = Avx2::get() else { return };
     let (mut fast, mut slow) = (FastAvx2::new().unwrap(), FastAvx2::new().unwrap());
     let (mut space, mut other) = (zeroed::<Space>().unwrap(), zeroed::<Found>().unwrap());
-    let mut scratch = zeroed::<Scratch>().unwrap();
+    let mut scratch = Memory::default();
     for seed in 1..=seeds() {
-        let input = if seed % 2 == 0 { random_case(seed).input } else { mixed_input(seed) };
-        let step = seed as usize % 3 + 1;
+        let input = match seed % 9 {
+            // Matches as far away as possible, and a bit farther
+            0 => noise(&mut Random(seed), WINDOW_SIZE - 1 + seed as usize / 9 % 3).repeat(3),
+            1..5 => random_case(seed).input,
+            _ => mixed_input(seed),
+        };
+        let step = seed as usize / 5 % 3 + 1;
         fast.table.fill(0);
         slow.table.fill(0);
         for lists in [&mut fast.lists, &mut slow.lists] {
             lists.long = seed % 4 == 0;
         }
         let mut output = vec![0; compress_bound(Format::Raw, input.len())];
-        let mut passes = |b: &Batch, found: &mut Found| {
+        let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
             let what = format!("seed {seed}, step {}, batch at {} of {}", step, b.base + b.from, input.len());
             avx2::compare_with_plain(
                 cpu,
@@ -88,8 +100,9 @@ fn like_plain() {
                 &what,
             )
         };
-        let mut stream = Stream::new(&input, &mut output, &mut scratch);
-        batches::compress(&mut stream, &mut space, BATCH, &mut passes).unwrap();
+        let mut out = BitWriter::new(&mut output);
+        let mut stream = Stream::new(&input, &mut out, &mut scratch);
+        batches::compress(&mut stream, &mut space, &mut passes).unwrap();
         let n = stream.finish();
         check(&output[..n], &input, &format!("seed {seed}"));
     }
@@ -116,7 +129,7 @@ fn small_sizes() {
     let inputs =
         [noise(&mut r, 600), words(&mut r, 600), vec![0; 600], b"abc".repeat(200), b"abcdefghijklmn".repeat(43)];
     for (i, input) in inputs.iter().enumerate() {
-        for len in 0..=600 {
+        for len in (0..=600).step_by(times(1, 149)) {
             t.test(&input[..len], &format!("input {i}, size {len}"));
         }
     }
@@ -128,14 +141,18 @@ fn tight_outputs() {
     let Some(mut t) = Tester::new() else { return };
     let mut r = Random(6);
     for (level, c) in &mut t.0 {
-        for input in [words(&mut r, 5000), noise(&mut r, 5000), vec![7; 70_000], words(&mut r, 100_000)] {
-            let packed = c.compress_to_vec(Format::Raw, &input);
+        let mut inputs = vec![words(&mut r, times(5000, 600))];
+        if !cfg!(miri) {
+            inputs.extend([noise(&mut r, 5000), vec![7; 70_000], words(&mut r, 100_000)]);
+        }
+        for input in &inputs {
+            let packed = c.compress_to_vec(Format::Raw, input);
             let mut tight = vec![0; packed.len()];
-            assert_eq!(c.compress(Format::Raw, &input, &mut tight), Ok(packed.len()), "level {level}");
+            assert_eq!(c.compress(Format::Raw, input, &mut tight), Ok(packed.len()), "level {level}");
             assert!(tight == packed);
-            for less in (1..9).chain([packed.len() / 2, packed.len()]) {
+            for less in (1..9).chain([packed.len() / 2, packed.len()]).step_by(times(1, 10)) {
                 assert_eq!(
-                    c.compress(Format::Raw, &input, &mut tight[..packed.len() - less]),
+                    c.compress(Format::Raw, input, &mut tight[..packed.len() - less]),
                     Err(crate::CompressError::NoSpace)
                 );
             }
@@ -150,15 +167,16 @@ fn periods() {
     let mut r = Random(7);
     for period in (1..=20)
         .chain([31, 32, 33, 63, 64, 65, 100, 255, 256, 257, 258, 259, 1000, 2047, 2048, 2049, 32766, 32767, 32768])
+        .step_by(times(1, 14))
     {
         let unit = noise(&mut r, period);
-        for size in [BATCH, REACH, 3 * REACH] {
+        for size in &[BATCH, REACH, 3 * REACH][..times(3, 1)] {
             let size = size - 40 + r.below(80);
             let mut input: Vec<u8> = unit.iter().copied().cycle().take(size).collect();
             let what = format!("period {period}, size {size}");
             let packed = t.test(&input, &what);
-            assert!(packed < size / 50 + 2 * period + 400 || period == WINDOW_SIZE, "{what}: {packed} bytes");
-            for _ in 0..3 {
+            assert!(packed < size / 50 + 2 * period + 400, "{what}: {packed} bytes");
+            for _ in 0..times(3, 0) {
                 let at = r.below(size);
                 input[at] ^= 1;
                 t.test(&input, &what);
@@ -172,9 +190,9 @@ fn periods() {
 fn borders() {
     let Some(mut t) = Tester::new() else { return };
     let mut r = Random(8);
-    for round in 0..300 {
-        let mut input = noise(&mut r, 140_000);
-        let borders = [BATCH, HISTORY, REACH, REACH + BATCH, PIECE, 2 * REACH, input.len()];
+    for round in 0..times(300, 1) {
+        let mut input = noise(&mut r, times(140_000, BATCH + 1000));
+        let borders = [BATCH, HISTORY, REACH, REACH + BATCH, 2 * REACH, input.len()];
         for _ in 0..6 {
             let len = 3 + r.size(600);
             let at = (borders[r.below(borders.len())] + r.below(80)).saturating_sub(40 + r.below(2) * len);
@@ -194,11 +212,11 @@ fn borders() {
 fn mixed() {
     let Some(mut t) = Tester::new() else { return };
     let mut r = Random(9);
-    for round in 0..40 {
+    for round in 0..times(40, 1) {
         let mut input = Vec::new();
         let mut what = String::new();
-        while input.len() < 200_000 {
-            let size = r.size(60_000);
+        while input.len() < times(200_000, 2000) {
+            let size = r.size(times(60_000, 1000));
             let (name, part) = match r.below(5) {
                 0 => ("noise", noise(&mut r, size)),
                 1 => ("words", words(&mut r, size)),
@@ -211,16 +229,17 @@ fn mixed() {
         }
         t.test(&input, &format!("round {round}:{what}"));
     }
-    let text = words(&mut r, 1 << 20);
+    let text = words(&mut r, times(1 << 20, 2000));
     let packed = t.test(&text, "words");
     assert!(packed < text.len() * 3 / 5, "{packed}");
-    let twice = noise(&mut r, 30_000).repeat(5);
+    let twice = noise(&mut r, times(30_000, 1000)).repeat(5);
     let packed = t.test(&twice, "noise again and again");
     assert!(packed < 32_000, "{packed}"); // DEFLATE needs 2 bytes for each 258 of such a match
 }
 
 /// Positions in the table have to start again after a few inputs, and a large input has more than they can count.
 #[test]
+#[cfg_attr(miri, ignore)]
 fn many_positions() {
     let Some(mut t) = Tester::new() else { return };
     let mut r = Random(10);

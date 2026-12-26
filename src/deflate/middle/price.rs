@@ -36,35 +36,21 @@ zeroable! {
 impl Prices {
     /// What everything has cost lately
     #[inline(never)]
-    pub(super) fn update(&mut self, stream: &Stream) {
+    pub(super) fn update(&mut self, stream: &mut Stream) {
         let (lens, average, literals) = stream.lengths();
         self.set(&lens, average.min(100) as i32);
         self.literals = literals;
     }
 
-    /// Before anything is known: typical lengths of codewords. Those of literals depend on how many different bytes there are.
-    /// How often each one comes would be misleading, because matches take away what is common.
-    #[inline(never)]
-    pub(super) fn guess(&mut self, stream: &mut Stream) {
-        let used = stream.sample();
-        self.update(stream);
-        // That's what they take without matches. With them, it becomes a bit more.
-        self.literals += 12;
-        // The logarithm, rounded, but at least 1
-        let literal = (used * used | 2).ilog2().div_ceil(2) as u8;
-        let mut lens = Lengths { litlen: [literal; NUM_LITLEN], offset: [5; NUM_OFFSET] };
-        lens.litlen[EOB + 1..].fill(7);
-        self.set(&lens, 4);
-    }
-
     #[inline(never)]
     pub(super) fn set(&mut self, lens: &Lengths, average: i32) {
-        // Symbols that weren't used cost as much as the rarest ones.
-        let bits = |len: u8| if len == 0 { 13 } else { len as i32 };
+        // Symbols that weren't used get typical prices, and lengths that were rare, too. If they were expensive, they would never be
+        // used again.
+        let bits = |len: u8, typical| if len == 0 { typical } else { len as i32 };
         // From 11 bytes on, two lengths share a symbol and need one more bit.
         let price = |len: usize| {
             let (slot, extra) = if len > 10 { (len / 2 + len % 2 + 2, 1) } else { (len - MIN_MATCH, 0) };
-            bits(lens.litlen[EOB + 1 + slot % 16]) + extra
+            bits(lens.litlen[EOB + 1 + slot % 16], 7).min(7) + extra
         };
         let each = average.min(4);
         // Nothing is better than the longest one, unless a byte costs next to nothing. Then this is good enough.
@@ -79,11 +65,11 @@ impl Prices {
         for (to, &len) in self.literal.iter_mut().zip(&lens.litlen) {
             no_unrolling();
             // Gains must not fall too fast for their type.
-            *to = bits(len).min(each + 10) as u8;
+            *to = bits(len, 7).min(each + 10) as u8;
         }
         for (i, (to, &len)) in self.offset.iter_mut().zip(&lens.offset).enumerate() {
             no_unrolling();
-            *to = (bits(len) + offset_extra(i) as i32) as u8;
+            *to = (bits(len, 5) + offset_extra(i) as i32) as u8;
         }
         (self.no_literal, self.best, self.average) = (loss(each), best as u8, each as u8);
         self.above = (average - each).min(4) as u8;

@@ -20,11 +20,11 @@
 //! | Level | What it does |
 //! |---|---|
 //! | 0 | Stores the data as it is |
-//! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each looks at more positions than the one before |
+//! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each finds more than the one before |
 //! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
 //!
 //! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does
-//! what CPUs without these instructions make at any level. Every level uses faster code for small inputs.
+//! what CPUs without these instructions make at any level. Levels 1 to 8 use faster code for small inputs.
 //!
 //! # Unsafe code
 //!

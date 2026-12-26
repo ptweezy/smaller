@@ -193,6 +193,18 @@ fn uneven_blocks() {
 }
 
 #[test]
+fn long_static_blocks() {
+    random_cases(200, |t| {
+        let s = random::long_static(&mut t.rng, true);
+        t.check_valid(Format::Raw, &s.bytes, &s.out);
+        damage(t, Format::Raw, &s.bytes, s.out.len(), &s.marks, 2);
+        let s = random::long_static(&mut t.rng, false);
+        let v = t.check(Format::Raw, &s.bytes, 4 << 20);
+        assert!(v.result == Err(BadData) && v.output == s.out, "{:?} after {} bytes", v.result, s.out.len());
+    });
+}
+
+#[test]
 fn any_order() {
     // A few streams again and again. Many begin with the same blocks or have nearly the same codes, and some are wrong. What
     // one of them leaves behind in the decompressor must not change what comes out of the next.

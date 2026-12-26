@@ -292,21 +292,24 @@ fn compress_with(t: &mut Tester, level: u32) {
 fn compress_in_pieces(t: &mut Tester, level: u32) {
     let Some(mut c) = StreamCompressor::new(level, Format::Gzip) else { return };
     let unit = compressible(&mut t.rng);
-    let (n, mut packed) = (4096 + 3, Vec::new());
+    let (n, mut packed) = (4096 + 3_usize, Vec::new());
     for i in 1..=n {
         let mut rest = &unit[..];
         while let Some(chunk) = c.next_chunk(&mut rest, if i == n { Flush::Finish } else { Flush::None }) {
             packed.extend(chunk);
         }
     }
-    let (size, (crc, _)) = (n * MEGABYTE, sums(t, &[], &unit, n));
+    let (size, (crc, _)) = (n.wrapping_mul(MEGABYTE), sums(t, &[], &unit, n));
     let trailer = [crc.to_le_bytes(), (size as u32).to_le_bytes()].concat();
     assert!(packed.ends_with(&trailer), "level {level}: another checksum or size at the end");
-    let file = temporary_file(&unit);
-    // SAFETY: a decompressor only reads what it has written less than 64 KB before.
-    let mut back = unsafe { Guarded::with_file(size, Some(&file), MEGABYTE, 0..size) };
-    let r = Decompressor::new().decompress(Format::Gzip, &packed, back.bytes());
-    assert_eq!(r, Ok(Decompressed { read: packed.len(), written: size }), "level {level}");
+    // With 32 bits, there's no room to decompress it to.
+    if size / MEGABYTE == n {
+        let file = temporary_file(&unit);
+        // SAFETY: a decompressor only reads what it has written less than 64 KB before.
+        let mut back = unsafe { Guarded::with_file(size, Some(&file), MEGABYTE, 0..size) };
+        let r = Decompressor::new().decompress(Format::Gzip, &packed, back.bytes());
+        assert_eq!(r, Ok(Decompressed { read: packed.len(), written: size }), "level {level}");
+    }
     // The matches of all segments are as good as those of the first ones.
     let mut c = Compressor::new(level).unwrap();
     let (few, mut out) = (unit.repeat(3), vec![0; 4 * MEGABYTE]);

@@ -1,14 +1,12 @@
-//! Tests of the fast levels for all CPUs
+//! Tests of the levels for CPUs without SIMD
 use super::super::tests::{Random, check, random_case};
-use super::super::{Compressor, PLAIN, compress_bound};
+use super::super::{Compressor, MAX_LEVEL, PLAIN, compress_bound};
 use super::*;
 use crate::Format;
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
 use std::string::String;
-
-const LEVELS: [u32; 2] = [PLAIN + 1, PLAIN + 2];
 
 /// How often to do something, and how often in Miri
 fn times(all: usize, miri: usize) -> usize {
@@ -19,7 +17,9 @@ struct Tester(Vec<(u32, Compressor)>);
 
 impl Tester {
     fn new() -> Tester {
-        Tester(LEVELS.map(|level| (level, Compressor::new(level).unwrap())).into())
+        // From the third one on, the levels only differ in numbers.
+        let levels = PLAIN + 1..=PLAIN + times(MAX_LEVEL as usize, 3) as u32;
+        Tester(levels.map(|level| (level, Compressor::new(level).unwrap())).collect())
     }
 
     /// Compresses the input with all levels, and returns the largest size.
@@ -60,7 +60,7 @@ fn noise(r: &mut Random, size: usize) -> Vec<u8> {
 
 #[test]
 fn random_inputs() {
-    let seeds = std::env::var("SEEDS").map_or(times(1000, 10) as u64, |s| s.parse().unwrap());
+    let seeds = std::env::var("SEEDS").map_or(times(1000, 4) as u64, |s| s.parse().unwrap());
     let mut t = Tester::new();
     for seed in 1..=seeds {
         t.test(&random_case(seed).input, &format!("seed {seed}"));
@@ -74,7 +74,7 @@ fn small_sizes() {
     let inputs =
         [noise(&mut r, 600), words(&mut r, 600), vec![0; 600], b"abc".repeat(200), b"abcdefghijklmn".repeat(43)];
     for (i, input) in inputs.iter().enumerate() {
-        for len in (0..=600).step_by(times(1, 149)) {
+        for len in (0..=600).step_by(times(1, 298)) {
             t.test(&input[..len], &format!("input {i}, size {len}"));
         }
     }
@@ -85,13 +85,16 @@ fn small_sizes() {
 fn tight_outputs() {
     let mut r = Random(6);
     for (level, c) in &mut Tester::new().0 {
-        let inputs = [words(&mut r, 5000), noise(&mut r, 5000), vec![7; 70_000], words(&mut r, 100_000)];
-        for input in &inputs[..times(4, 1)] {
+        let mut inputs = vec![words(&mut r, times(5000, 600))];
+        if !cfg!(miri) {
+            inputs.extend([noise(&mut r, 5000), vec![7; 70_000], words(&mut r, 100_000)]);
+        }
+        for input in &inputs {
             let packed = c.compress_to_vec(Format::Raw, input);
             let mut tight = vec![0; packed.len()];
             assert_eq!(c.compress(Format::Raw, input, &mut tight), Ok(packed.len()), "level {level}");
             assert!(tight == packed);
-            for less in (1..9).chain([packed.len() / 2, packed.len()]).step_by(times(1, 5)) {
+            for less in (1..9).chain([packed.len() / 2, packed.len()]).step_by(times(1, 10)) {
                 assert_eq!(
                     c.compress(Format::Raw, input, &mut tight[..packed.len() - less]),
                     Err(crate::CompressError::NoSpace)
@@ -117,7 +120,7 @@ fn periods() {
             let what = format!("period {period}, size {size}");
             let packed = t.test(&input, &what);
             assert!(packed < size / 50 + 2 * period + 400 || period > WINDOW_SIZE, "{what}: {packed} bytes");
-            for _ in 0..times(3, 1) {
+            for _ in 0..times(3, 0) {
                 let at = r.below(size);
                 input[at] ^= 1;
                 t.test(&input, &what);
@@ -132,7 +135,7 @@ fn borders() {
     let mut r = Random(8);
     let mut t = Tester::new();
     for round in 0..times(300, 1) {
-        let mut input = noise(&mut r, 140_000);
+        let mut input = noise(&mut r, times(140_000, BATCH + 1000));
         let borders = [batches::FRONT, ALONE, batches::FRONT + BATCH, WINDOW_SIZE, PLACES, 2 * PLACES, input.len()];
         for _ in 0..6 {
             let len = 3 + r.size(600);
@@ -156,8 +159,8 @@ fn mixed() {
     for round in 0..times(40, 1) {
         let mut input = Vec::new();
         let mut what = String::new();
-        while input.len() < 200_000 {
-            let size = r.size(60_000);
+        while input.len() < times(200_000, 2000) {
+            let size = r.size(times(60_000, 1000));
             let (name, part) = match r.below(5) {
                 0 => ("noise", noise(&mut r, size)),
                 1 => ("words", words(&mut r, size)),
@@ -170,10 +173,10 @@ fn mixed() {
         }
         t.test(&input, &format!("round {round}:{what}"));
     }
-    let text = words(&mut r, times(1 << 20, 40_000));
+    let text = words(&mut r, times(1 << 20, 2000));
     let packed = t.test(&text, "words");
     assert!(packed < text.len() / 2, "{packed}");
-    let twice = noise(&mut r, 30_000).repeat(5);
+    let twice = noise(&mut r, times(30_000, 1000)).repeat(5);
     let packed = t.test(&twice, "noise again and again");
     // DEFLATE needs 2 bytes for each 258 of such a match.
     assert!(packed < WINDOW_SIZE + 2000, "{packed}");

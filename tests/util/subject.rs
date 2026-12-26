@@ -241,14 +241,14 @@ impl Drop for Compressor {
 
 /// Compression in pieces
 pub enum StreamCompressor {
-    Crate(zmash::StreamCompressor),
+    Crate(Box<zmash::StreamCompressor>),
     Foreign(*mut c_void),
 }
 impl StreamCompressor {
     /// `None` if there is no such level, or if the library can't do that at all
     pub fn new(level: u32, format: Format) -> Option<StreamCompressor> {
         match foreign() {
-            None => zmash::StreamCompressor::new(level, format).map(StreamCompressor::Crate),
+            None => zmash::StreamCompressor::new(level, format).map(|c| StreamCompressor::Crate(Box::new(c))),
             Some(f) => {
                 let c = (f.compress_streams.as_ref()?.new)(level as c_int, format as c_int);
                 (!c.is_null()).then_some(StreamCompressor::Foreign(c))

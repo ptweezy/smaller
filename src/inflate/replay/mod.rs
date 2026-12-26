@@ -23,6 +23,7 @@
 //!   offset - 1 in bits 16–31, and 0 in bits 0–7.
 //! - no valid code: [`UNKNOWN`]` | 1`
 use super::single::Output;
+use super::store::PARTS;
 use super::tables::*;
 use crate::common::*;
 
@@ -61,39 +62,20 @@ pub(super) use groups::Window;
 )))]
 pub(super) type Window = [u8; 0];
 
-/// Records of steps that follow each other. All slices have the same length.
+/// The parts of records of steps that follow each other: all slices have the same length.
 #[derive(Clone, Copy)]
-pub(super) struct Records<'a> {
-    pub(super) entry: &'a [u32],
-    pub(super) rest: &'a [u32],
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-    pub(super) x: &'a [u32],
-}
+pub(super) struct Records<'a>(pub(super) [&'a [u32]; PARTS]);
 
 impl<'a> Records<'a> {
-    /// The records from number `from` up to the one in front of number `to`
     #[inline(always)]
-    fn part(self, from: usize, to: usize) -> Records<'a> {
-        Records {
-            entry: &self.entry[from..to],
-            rest: &self.rest[from..to],
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            x: &self.x[from..to],
-        }
+    fn len(self) -> usize {
+        self.0[0].len()
     }
-}
-
-/// What [`offset_x`] says about the offset of record i, or about another literal
-#[inline(always)]
-fn x_of(t: &Large, records: Records, i: usize) -> u32 {
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-    let (_, x) = (t, records.x[i]);
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let x = {
-        let both = t.offset_x[records.rest[i] as u8 as usize];
-        (if records.entry[i] & NO_OFFSET != 0 { both >> 32 } else { both }) as u32
-    };
-    x
+    /// All but the first n records
+    #[inline(always)]
+    fn skip(self, n: usize) -> Records<'a> {
+        Records(self.0.map(|part| part.get(n..).unwrap_or_default()))
+    }
 }
 
 /// Why the replay has stopped
@@ -103,14 +85,12 @@ pub(super) enum End {
     Done,
     /// The next one is the end of the block.
     Block,
-    /// The next one is invalid.
-    Invalid,
-    /// There isn't enough room for the next one to be sure. (It may still fit.)
-    Full,
+    /// The next one is invalid, or it is one of the last few that there is room for.
+    Other,
 }
 
 /// Writes the output of the records. Returns how many of them are done, and why it has stopped. Something behind the end of the
-/// output can change, too.
+/// output can change, too. For the versions with SIMD instructions, the buffer has at least the size of [`Window`].
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(super) fn replay(cpu: crate::cpu::Avx2, t: &Large, records: Records, out: &mut Output) -> (usize, End) {
     avx2::replay(cpu, t, records, out)
@@ -125,47 +105,4 @@ pub(super) fn replay(cpu: crate::cpu::Neon, t: &Large, records: Records, out: &m
 )))]
 pub(super) fn replay(_: super::lanes_plain::AnyCpu, t: &Large, records: Records, out: &mut Output) -> (usize, End) {
     plain::replay(t, records, out)
-}
-
-/// Writes the output of record i, whatever it is, to `out[*at..]`.
-#[inline(never)]
-fn one(t: &Large, records: Records, i: usize, out: &mut [u8], at: &mut usize) -> End {
-    let (e, rest, x) = (records.entry[i], records.rest[i], x_of(t, records, i));
-    if e & END_OF_BLOCK == END_OF_BLOCK {
-        return if e & LONG != 0 { End::Invalid } else { End::Block };
-    }
-    let (mut num, mut len, mut offset) = ((e >> 6 & 3) as usize, (e >> 24) as usize, offset(x, rest) as usize);
-    let mut text = (e >> 16).to_le_bytes();
-    if e & NO_OFFSET != 0 {
-        text[num] = (x >> 16) as u8;
-        (num, len) = (num + (x >> 24 & 1) as usize, 0);
-    } else if e & LONG != 0 {
-        num = (rest >> 8 & 1) as usize;
-        (len, offset) = (len + MIN_MATCH - num, (rest >> 16) as usize + 1);
-    } else if num == 3 {
-        (num, len) = (0, len + MIN_MATCH);
-    }
-    let to = *at + num;
-    if len != 0 && offset > to {
-        return End::Invalid;
-    }
-    let Some(room) = out.get_mut(..to + len) else { return End::Full };
-    room[*at..to].copy_from_slice(&text[..num]);
-    let mut done = 0;
-    while done < len {
-        // What is there of the match repeats itself, so each step can copy twice as much as the one before.
-        let n = (offset + done).min(len - done);
-        room.copy_within(to - offset..to - offset + n, to + done);
-        done += n;
-    }
-    *at = to + len;
-    End::Done
-}
-
-/// The offset that x and the input `rest` stand for
-#[inline(always)]
-fn offset(x: u32, rest: u32) -> u32 {
-    // The left shift is by 32 - the bits in front of the offset's end, and the right one by 32 - the extra bits, which may be 0.
-    let (left, right) = if HAS_X { (x.wrapping_neg(), !(x >> 8)) } else { (x, (x >> 8).wrapping_sub(1)) };
-    (rest << (left & 31) >> 1 >> (right & 31)) + (x >> 16)
 }

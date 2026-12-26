@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use zmash_rs::{Compressor, DecompressError, Decompressor, Flush, Format, Status, StreamCompressor};
+use zmash_rs::{Compressor, DecompressError, Decompressor, Flush, Format, MAX_LEVEL, Status, StreamCompressor};
 
 #[cfg_attr(unix, link(name = "c"))]
 // "static", so that they aren't declared as functions of a DLL, which doesn't suit programs with the static C runtime (/MT)
@@ -72,10 +72,10 @@ unsafe impl GlobalAlloc for Calloc {
 static CALLOC: Calloc = Calloc;
 
 fn format(f: c_int) -> Format {
-    match f {
+    match f as u32 {
         0 => Format::Raw,
+        2.. => Format::Gzip,
         1 => Format::Zlib,
-        _ => Format::Gzip,
     }
 }
 /// C allows a null pointer for no bytes, slices don't.
@@ -93,22 +93,22 @@ unsafe fn tell<T>(to: *mut T, value: T) {
     }
 }
 
-/// Moves this to memory of its own, for [`Box::from_raw`]. `Box::new` would end the program if there is none left.
-fn to_heap<T>(v: Option<T>) -> *mut T {
+/// Makes this in memory of its own, for [`Box::from_raw`]. `Box::new` would end the program if there is none left.
+fn to_heap<T>(make: impl FnOnce() -> T) -> *mut T {
     const { assert!(size_of::<T>() > 0) }
-    let Some(v) = v else { return ptr::null_mut() };
     // SAFETY: the size isn't 0.
     let p = unsafe { alloc::alloc::alloc(Layout::new::<T>()) }.cast::<T>();
     if !p.is_null() {
         // SAFETY: this is memory for a `T`.
-        unsafe { p.write(v) };
+        unsafe { p.write(make()) };
     }
     p
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_compressor_new(level: c_int) -> *mut Compressor {
-    to_heap(u32::try_from(level).ok().and_then(Compressor::new))
+    let level = level as u32; // Negative numbers are none of the levels, either.
+    if level > MAX_LEVEL { ptr::null_mut() } else { to_heap(|| Compressor::new(level).unwrap()) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_compressor_free(c: *mut Compressor) {
@@ -146,7 +146,8 @@ fn flush(f: c_int) -> Flush {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_stream_compressor_new(level: c_int, f: c_int) -> *mut StreamCompressor {
-    to_heap(u32::try_from(level).ok().and_then(|level| StreamCompressor::new(level, format(f))))
+    let level = level as u32;
+    if level > MAX_LEVEL { ptr::null_mut() } else { to_heap(|| StreamCompressor::new(level, format(f)).unwrap()) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_stream_compressor_free(c: *mut StreamCompressor) {
@@ -175,10 +176,11 @@ pub unsafe extern "C" fn zmash_stream_compress(
     out_used: *mut usize,
 ) -> c_int {
     unsafe {
-        let Ok(p) = (*c).compress(bytes(input, in_size), space(out, out_size), flush(f)) else { return NO_MEMORY };
-        tell(in_used, p.read);
-        tell(out_used, p.written);
-        p.status as c_int
+        let result = (*c).compress(bytes(input, in_size), space(out, out_size), flush(f));
+        let (read, written) = result.map_or((0, 0), |p| (p.read, p.written));
+        tell(in_used, read);
+        tell(out_used, written);
+        result.map_or(NO_MEMORY, |p| p.status as c_int)
     }
 }
 #[unsafe(no_mangle)]
@@ -213,7 +215,7 @@ pub unsafe extern "C" fn zmash_stream_compress_bound(c: *const StreamCompressor,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zmash_decompressor_new() -> *mut Decompressor {
-    to_heap(Some(Decompressor::new()))
+    to_heap(Decompressor::new)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zmash_decompressor_free(d: *mut Decompressor) {

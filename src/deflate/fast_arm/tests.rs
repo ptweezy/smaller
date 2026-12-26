@@ -1,5 +1,6 @@
 use super::super::ALONE;
-use super::super::block::Scratch;
+use super::super::bits::BitWriter;
+use super::super::block::Memory;
 use super::super::tests::{Random, check};
 use super::*;
 use crate::{Compressor, Flush, Format, Status, StreamCompressor, compress_bound};
@@ -57,7 +58,7 @@ fn matches_at_borders() {
                 input.resize(at + len + 40, 7);
                 (at..at + len).for_each(|i| input[i] = input[i - offset]);
                 let n = c.round_trip(&input, &format!("{len} bytes at {at}, offset {offset}"));
-                if offset < 32768 && len > 250 {
+                if offset <= 32768 && len > 250 {
                     assert!(
                         n + len < input.len() + 150 + len / 30,
                         "{len} bytes at {at}, offset {offset} not found: {n}"
@@ -77,7 +78,7 @@ fn long_runs() {
             let mut r = Random(period as u64 + 1);
             let input: Vec<u8> = (0..period).map(|_| r.next() as u8).collect::<Vec<_>>().repeat(size / period + 1);
             let n = c.round_trip(&input[..size], &format!("period {period}, {size} bytes"));
-            if period < 32768 {
+            if period <= 32768 {
                 assert!(n < period + size / 90 + 200, "period {period}, {size} bytes: {n}");
             }
         }
@@ -138,9 +139,7 @@ fn dictionary() {
             let (dictionary, mut output) = (&noise[..size], std::vec![0; 40_000]);
             c.reset_with_dictionary(Format::Raw, dictionary);
             let done = c.compress(dictionary, &mut output, Flush::Finish).unwrap();
-            // What is 32768 bytes away is too far for these levels.
-            let small = done.written < 50 + size / 90 || size == 32_768;
-            assert!(done.status == Status::Done && small, "level {level}, {size} bytes");
+            assert!(done.status == Status::Done && done.written < 50 + size / 90, "level {level}, {size} bytes");
             // For a decoder, the dictionary is in a stored block in front of the stream.
             let mut all = std::vec![0];
             all.extend((size as u32 | !(size as u32) << 16).to_le_bytes());
@@ -157,14 +156,14 @@ fn like_plain() {
     let seeds = std::env::var("SEEDS").map_or(300, |s| s.parse().unwrap());
     let (mut fast, mut slow) = (FastArm::new().unwrap(), FastArm::new().unwrap());
     let (mut space, mut other) = (zeroed::<Space>().unwrap(), zeroed::<Found>().unwrap());
-    let mut scratch = zeroed::<Scratch>().unwrap();
+    let mut scratch = Memory::default();
     for seed in 1..=seeds {
         let input = random_input(seed);
         let step = seed as usize % 3 + 1;
         fast.table.fill(0);
         slow.table.fill(0);
         let mut output = std::vec![0; compress_bound(Format::Raw, input.len())];
-        let mut passes = |b: &Batch, found: &mut Found| {
+        let mut passes = |b: &Batch, found: &mut Found, _: &mut Stream| {
             let what = format!("seed {seed}, batch at {} of {}", b.base + b.from, input.len());
             let to = b.limit.min(b.from + BATCH);
             let base = (WINDOW_SIZE + b.base) as u32;
@@ -181,8 +180,8 @@ fn like_plain() {
             plain::compare(b.window, step, count, &mut slow.work.hits);
             let n = fill(count, &mut fast.work.hits);
             assert_eq!(fast.work.hits.reach[..count], slow.work.hits.reach[..count], "{what}");
-            choose(step, n, &mut fast.work);
-            plain::choose(&fast.work.hits, step, n, &mut slow.work.rows);
+            choose(step, cost(b, BATCH), n, &mut fast.work);
+            plain::choose(&fast.work.hits, step, cost(b, BATCH), n, &mut slow.work.rows);
             for (row, (a, b)) in fast.work.rows.both[..n].iter().zip(&slow.work.rows.both[..n]).enumerate() {
                 assert_eq!(a[0], b[0], "{what}, row {row}");
                 for lane in (0..LANES).filter(|&lane| a[0][lane] != 0) {
@@ -203,8 +202,9 @@ fn like_plain() {
             assert_eq!(found.count, other.count, "{what}");
             to
         };
-        let mut stream = Stream::new(&input, &mut output, &mut scratch);
-        batches::compress(&mut stream, &mut space, BATCH, &mut passes).unwrap();
+        let mut out = BitWriter::new(&mut output);
+        let mut stream = Stream::new(&input, &mut out, &mut scratch);
+        batches::compress(&mut stream, &mut space, &mut passes).unwrap();
         let n = stream.out.bits().bytes();
         check(&output[..n], &input, &format!("seed {seed}"));
     }

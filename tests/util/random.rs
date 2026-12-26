@@ -237,6 +237,44 @@ pub fn uneven(r: &mut Rng, max_out: usize) -> Stream {
     s
 }
 
+/// A long static block, sometimes behind one that ends near the place where decoders may treat the rest in another way. Unless it is
+/// `right`, there is a symbol that doesn't exist somewhere in the long one, and `out` is what comes in front of that.
+pub fn long_static(r: &mut Rng, right: bool) -> Stream {
+    let (mut s, c) = (Stream::new(), Codes::fixed());
+    if r.one_in(2) {
+        s.begin(false, 1);
+        Filler::new(r, &c).fill(r, &mut s, 4000, 4000);
+        let size = 4096 + r.range(0, 15) - 4;
+        while s.out.len() < size {
+            s.literal(&c, r.below(256) as u8);
+        }
+        s.end(&c);
+    }
+    s.begin(true, 1);
+    let mut good = None;
+    for part in 0..4 {
+        let (mut f, size) = (Filler::new(r, &c), r.range(1000, 20_000));
+        f.fill(r, &mut s, size, (part + 1) << 18);
+        s.mark();
+        if part == 1 && !right {
+            good = Some(s.out.len());
+            let symbol = r.pick(&[30, 31, 286, 287]);
+            if symbol < EOB {
+                s.code(&c.litlen, 257);
+                s.code(&c.offset, symbol);
+            } else {
+                s.code(&c.litlen, symbol);
+            }
+            // Otherwise it could look like a stream that ends too early.
+            (0..100).for_each(|_| s.literal(&c, 0));
+        }
+    }
+    s.end(&c);
+    s.finish();
+    s.out.truncate(good.unwrap_or(usize::MAX));
+    s
+}
+
 /// Writes a block of any type. `codes` are those of the block before.
 pub fn block(r: &mut Rng, s: &mut Stream, codes: &mut Option<Codes>, last: bool, size: usize, max_out: usize) {
     if r.one_in(8) {

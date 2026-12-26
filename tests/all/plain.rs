@@ -104,6 +104,9 @@ fn checksums() {
 fn compression() {
     let levels = subject::levels().count() as u64;
     all_cases(levels, |t| {
+        if small() && !t.case.is_multiple_of(3) {
+            return; // This leaves one level with each kind of match finder.
+        }
         let mut c = subject::Compressor::new(t.case as u32).unwrap();
         for n in [0, 1, 2, 3, 10, 300, if small() { 2000 } else { 66_000 }] {
             let (plain, format) = (data::any(&mut t.rng, n), t.rng.pick(&FORMATS));
@@ -120,6 +123,9 @@ fn compression() {
 #[test]
 fn pieces() {
     all_cases(2 * subject::levels().count() as u64, |t| {
+        if small() && !t.case.is_multiple_of(3) {
+            return;
+        }
         let format = t.rng.pick(&FORMATS);
         let Some(mut c) = subject::StreamCompressor::new((t.case / 2) as u32, format) else { return };
         let (plain, dictionary) = (data::any(&mut t.rng, 1000), data::any(&mut t.rng, 300));
@@ -143,7 +149,7 @@ fn pieces() {
 #[test]
 fn fingerprints() {
     let mut numbers = Vec::new();
-    for level in subject::levels() {
+    for level in subject::levels().step_by(if small() { 3 } else { 1 }) {
         let mut c = subject::Compressor::new(level).unwrap();
         for size in [400, if small() { 0 } else { 70_000 }] {
             let sum = (0..data::NUM_FIXED).fold(0, |sum, kind| {

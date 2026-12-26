@@ -1,5 +1,4 @@
 //! The compressed data as a stream of bits
-use super::header::HEADER_MAX;
 use crate::common::load64;
 
 /// Up to so many of the input's last bytes are decoded from a copy with zeros behind it, so that nothing ever has to be read
@@ -21,8 +20,8 @@ pub(super) struct Input<'a> {
 }
 
 impl<'a> Input<'a> {
-    /// `tail` is the space for the copy, with room for [`TAIL_PAD`] zeros. If the input is larger, that has to be at least
-    /// [`HEADER_MAX`] + 8 bytes, because a header is only read from the input itself if it can't end behind it.
+    /// `tail` is the space for the copy, with room for [`TAIL_PAD`] zeros. If the input is larger, that has to be more than the most
+    /// bytes that a header can have, 320, because one that could end behind the input is only read from the copy.
     pub(super) fn new(data: &'a [u8], tail: &'a mut [u8]) -> Input<'a> {
         Input { data, pos: 0, end: data.len() as u64 * 8, skipped: 0, tail: Some(tail) }
     }
@@ -37,20 +36,7 @@ impl<'a> Input<'a> {
         self.skipped + self.pos.div_ceil(8) as usize
     }
 
-    /// Makes sure that a header can be read from here.
-    pub(super) fn prepare_header(&mut self) {
-        if self.bytes_left() < HEADER_MAX + 8 {
-            self.enter_tail();
-        }
-    }
-
-    /// Whether there may be less than 16 bytes left to load
-    pub(super) fn is_near_end(&self) -> bool {
-        (self.pos >> 3) + 16 > self.data.len() as u64
-    }
-
-    /// The next 57 bits or more. This works as long as `pos` isn't past the end and `is_near_end` is false, and always in
-    /// the copy.
+    /// The next 57 bits or more. This works right after [`enter_tail`](Self::enter_tail) if `pos` isn't past the end.
     #[inline(always)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub(super) fn peek(&self) -> u64 {

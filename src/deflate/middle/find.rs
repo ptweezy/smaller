@@ -1,6 +1,7 @@
 //! Candidates for matches: where the same bytes were last, and how many of them are the same
 use super::simd::*;
 use super::*;
+use core::hint::black_box;
 
 /// Each hash value can be an index.
 const ENTRIES: usize = 1 << 16;
@@ -30,7 +31,7 @@ zeroable! {
         /// More entries than this one are of no use for this stream, as a power of 2.
         enough: u32,
         /// Where in the window the same bytes were last, for each hash value. Each round has its own table.
-        tables: [[u16; ENTRIES]; MAX_ROUNDS],
+        tables: [[u16; ENTRIES]; 4],
         /// The hash values, for even and for odd positions
         hash: [Half; 2],
         /// Where the same bytes were last
@@ -50,26 +51,22 @@ zeroable! {
 impl Found {
     /// Before the first chunk of a stream with so many bytes
     #[inline(never)]
-    pub(super) fn start(&mut self, rounds: &[Round], len: usize) {
+    pub(super) fn start(&mut self, rounds: &Rounds, len: usize) {
         self.enough = len.max(128).ilog2() + 1;
-        for (number, (_, bits)) in rounds.iter().enumerate() {
+        // The compiler doesn't have to know that there are only four.
+        for number in 0..black_box(4) {
             no_unrolling();
-            self.tables[number % MAX_ROUNDS][..(1 << self.enough.min(*bits)).min(ENTRIES)].fill(NOTHING);
+            let (used, bits) = rounds[number % 4];
+            if used > 0 {
+                self.tables[number % 4][..(1 << self.enough.min(bits as u32)).min(ENTRIES)].fill(NOTHING);
+            }
         }
     }
 
     /// Finds candidates for the next chunk of the input, which begins at `from`. If it's all in front of `useful`, it only gets
-    /// into the window. Each round looks up so many bytes `more`, but not more than 7.
+    /// into the window.
     #[inline(never)]
-    pub(super) fn chunk(
-        &mut self,
-        cpu: Cpu,
-        rounds: &[Round],
-        more: u8,
-        segment: &Segment,
-        from: usize,
-        useful: usize,
-    ) -> Chunk {
+    pub(super) fn chunk(&mut self, cpu: Cpu, rounds: &Rounds, segment: &Segment, from: usize, useful: usize) -> Chunk {
         let input = segment.input;
         let chunk = Chunk::new(from, segment.base + from, input.len() - from);
         // The bytes in front of it are read, too, and those behind it.
@@ -95,11 +92,14 @@ impl Found {
             let (at, count) = (first + to, (size - to).min(PIECE));
             for (number, &(used, bits)) in rounds.iter().enumerate() {
                 no_unrolling();
-                let (long, bits) = (used == LONG_STRING, self.enough.min(bits));
+                if used == 0 {
+                    break;
+                }
+                let (long, bits) = (used == LONG_STRING, self.enough.min(bits as u32));
                 if long {
                     prof!(hash, long_hashes(cpu, self, count, bits));
                 } else {
-                    prof!(hash, hashes(cpu, self, at, count, (used + more).min(7), bits));
+                    prof!(hash, hashes(cpu, self, at, count, used, bits));
                 }
                 prof!(look_up, look_up(cpu, self, number, at, count));
                 prof!(offsets, matches(cpu, self, number > 0, long, at, to, count));
@@ -183,7 +183,7 @@ simd! {
     fn look_up(cpu, found: &mut Found, number: usize, first: usize, count: usize) {
         let Found { window, tables, hash: [even, odd], last, equal, .. } = found;
         let (window, bytes) = (&*window, window[first..].first_chunk().unwrap());
-        let table: &mut [u16; ENTRIES] = tables[number % MAX_ROUNDS].first_chunk_mut().unwrap();
+        let table: &mut [u16; ENTRIES] = tables[number % 4].first_chunk_mut().unwrap();
         for i in 0..count.div_ceil(4).min(PIECE / 4) {
             let at = (first + 4 * i) as u16;
             let mut replace = |hash: u16, n: u16| core::mem::replace(&mut table[hash as usize], at.wrapping_add(n));
