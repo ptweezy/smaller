@@ -7,8 +7,8 @@ use super::*;
 ///
 /// `base` is the position of the window. Goes on after `to` until [`SLOTS`] of them are done.
 pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, lists: &mut Lists) -> usize {
-    let step = if lists.long { LONG } else { step };
-    let bytes = |place: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| b.window[place + i]));
+    let (step, size) = if b.table { (1, 3) } else { (if lists.long { LONG } else { step }, 4) };
+    let bytes = |place: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| if i < size { b.window[place + i] } else { 0 }));
     let (mut n, mut last) = (0, 0);
     for slot in 0..(to - b.from).div_ceil(SLOTS * step) * SLOTS {
         let from = b.from + step * slot;

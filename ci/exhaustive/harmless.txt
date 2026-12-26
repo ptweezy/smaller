@@ -1,0 +1,77 @@
+# Mistakes that tests/mutants.py can put into the library and no test finds, because they make no difference to the results. Above
+# each group is the reason. Each line is one mistake, as mutants.py prints it: src/file.rs  before  ->  after
+# If a file has the same line more than once, "(no. 2)" behind it says which one is meant.
+
+# Decoding tables: an entry that is missing, or that says UNKNOWN, is looked up the slow way.
+src/inflate/tables.rs  double(table, 1 << (bits - 1));  ->  double(table, 2 << (bits - 1));
+src/inflate/tables.rs  lengths_with[(e as usize & 63).min(LITLEN_BITS)] |= 1 << num_lengths;  ->  (nothing)
+src/inflate/tables.rs  continue;  (no. 2)  ->  break;
+src/inflate/tables.rs  num += 1;  (no. 2)  ->  (nothing)
+
+# The fast loops stop too early, or they say that a copy didn't fit although it did. The slow way does the rest.
+src/inflate/single.rs  if at > limit {  (no. 1)  ->  if true || (at > limit) {
+src/inflate/single.rs  if at > limit {  (no. 2)  ->  if true || (at > limit) {
+src/inflate/single.rs  return true;  (no. 1)  ->  return false;
+src/inflate/single.rs  return true;  (no. 2)  ->  return false;
+src/inflate/single.rs  return true;  (no. 3)  ->  return false;
+src/inflate/single.rs  true  ->  false
+src/inflate/single.rs  if at + 16 > out.len() {  ->  if true || (at + 16 > out.len()) {
+src/inflate/single.rs  if end + 32 > out.len() {  ->  if end + 33 > out.len() {
+
+# Copies that are just at the border between two ways can go either way, and there is room for one step too many.
+src/inflate/single.rs  if likely(at >= end) {  ->  if likely(at > end) {
+src/inflate/single.rs  while to < end {  (no. 1)  ->  while to <= end {
+src/inflate/single.rs  while to < end {  (no. 2)  ->  while to <= end {
+src/inflate/single.rs  let (part, step): ([u8; 32], _) = if offset < 16 {  ->  let (part, step): ([u8; 32], _) = if offset < 15 {
+src/inflate/single.rs  if likely(len <= 16) {  ->  if likely(len <= 15) {
+
+# The next step notices the end of the input, too, and nobody looks at what is behind it.
+src/inflate/input.rs  tail[left..left + TAIL_PAD].fill(0);  ->  (nothing)
+src/inflate/input.rs  true  ->  false
+src/inflate/mod.rs  if s.pos + 3 > s.end {  ->  if s.pos + 2 > s.end {
+
+# Other sizes of tables and pieces are just as right, and so are other borders between two ways.
+src/inflate/tables.rs  pub(super) const SHORT_MATCH: usize = 32;  ->  pub(super) const SHORT_MATCH: usize = 31;
+src/inflate/tables.rs  const SMALL_BITS: usize = 11;  ->  const SMALL_BITS: usize = 10;
+src/inflate/tables.rs  places: [u32; 512],  ->  places: [u32; 513],
+src/inflate/tables.rs  let low: [u32; 16] = *table.first_chunk().unwrap();  ->  let low: [u32; 17] = *table.first_chunk().unwrap();
+src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 1)  ->  *table.first_chunk_mut().unwrap() = [UNKNOWN; 17];
+src/inflate/tables.rs  *table.first_chunk_mut().unwrap() = [UNKNOWN; 16];  (no. 2)  ->  *table.first_chunk_mut().unwrap() = [UNKNOWN; 17];
+src/inflate/mod.rs  const SMALL_OUTPUT: usize = 2048;  ->  const SMALL_OUTPUT: usize = 2049;
+src/deflate/tokens.rs  pub(crate) const ENTRIES: usize = 2048;  ->  pub(crate) const ENTRIES: usize = 2049;
+src/checksum/plain.rs  const FOLD_MIN: usize = 48;  ->  const FOLD_MIN: usize = 49;
+src/checksum/plain.rs  pub(super) const CHUNK: usize = 5504;  ->  pub(super) const CHUNK: usize = 5503;
+# Stored blocks get smaller by one byte, so 4 GB of random data take 5 bytes more.
+src/deflate/block.rs  pub(crate) const STORED_MAX: usize = 65535;  ->  pub(crate) const STORED_MAX: usize = 65534;
+# One bit more is all right, too: a round of the fast loop needs up to 62 of its 64 bits then with small tables, and 60 with large
+# ones, whose index has the extra bits of a length. The test long_symbols would notice 65.
+src/inflate/tables.rs  const SMALL_BITS: usize = 11;  ->  const SMALL_BITS: usize = 12;
+src/inflate/tables.rs  pub(super) const LITLEN_BITS: usize = 12;  ->  pub(super) const LITLEN_BITS: usize = 13;
+
+# Something is done once more than needed.
+src/cpu.rs  FEATURES.store(f, Relaxed);  ->  (nothing)
+
+# A value that nobody looks at, or that is there already, or that is replaced before anybody looks at it
+src/inflate/tables.rs  let mut num_lengths = 0;  ->  let mut num_lengths = 1;
+src/inflate/tables.rs  offset: 0,  ->  offset: 1,
+# The lowest of these bits are cut off afterwards.
+src/inflate/tables.rs  let mut v = 0; // the next code, as the highest of 16 bits  (no. 2)  ->  let mut v = 1; // the next code, as the highest of 16 bits
+src/inflate/header.rs  next += (63 - (left & 63) as usize) >> 3;  ->  next += (63 - (left & 62) as usize) >> 3;
+
+# The machine code does the same, because `None` is a null pointer there.
+src/mem.rs  if p.is_null() { None } else { Some(Box::from_raw(p)) }  ->  if false && (p.is_null()) { None } else { Some(Box::from_raw(p)) }
+
+# The C interface has numbers of its own, and mutants.py uses that one. The test is_done looks at these.
+src/deflate/stream.rs  None = 0,
+src/deflate/stream.rs  Sync = 2,
+src/deflate/stream.rs  Full = 3,
+src/deflate/stream.rs  Finish = 4,
+
+# A hint for the compiler
+src/common.rs  if !b {  ->  if true || (!b) {
+
+# Only other CPUs or systems than those of these tests notice it.
+src/cpu.rs  let avx2 = bmi2 && ymm && all(b7, &[5]);  ->  let avx2 = bmi2 || ymm && all(b7, &[5]);
+src/cpu.rs  let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };  ->  let saved = if all(l1.ecx, &[26, 28]) { unsafe { xcr0() } } else { 0 };
+src/cpu.rs  let saved = if all(l1.ecx, &[27, 28]) { unsafe { xcr0() } } else { 0 };  ->  let saved = if true || (all(l1.ecx, &[27, 28])) { unsafe { xcr0() } } else { 0 };
+src/cpu.rs  let vpclmul = avx2 && pclmul && all(c7, &[10]);  ->  let vpclmul = avx2 && pclmul && all(c7, &[9]);

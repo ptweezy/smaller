@@ -1,0 +1,72 @@
+# Functions of the library in which the release build could still panic, and why no input gets there. panics.py looks for them,
+# and says which are missing here and which are gone. The fuzzers would notice a wrong reason: a panic ends them.
+<() as inflate::single::Cpu>::copy: the loops leave room for ROUND bytes, and it looks for more before each further part
+<Calloc as core::alloc::global::GlobalAlloc>::alloc: the alignment of every Layout is a power of two, and so is the size of a pointer
+common::load32: everybody who calls it knows that there are 4 bytes: is_table() has 260 for places up to 255, and a Window goes on behind its 64 KB
+common::load64: everybody who calls it knows that there are 8 bytes, see Input::peek and Codes::read
+common::put: whoever calls it has looked whether there is room, see Cpu::copy
+deflate::Compressor::segment: a segment starts inside of its input
+deflate::batches::compress: a batch starts in front of the end of the input, and `padded` is at least as long
+deflate::batches::equal: an offset never goes back behind the start of the window, which has the last 32 KB: a match finder that has not seen the data before begins with what is in front of it, and with the offset 1, see Compressor::segment
+deflate::best::lens::Lens::find: there are SYMBOLS - 4 symbols that can have a codeword, and symbol() adds 2 at most
+deflate::best::way::Way::find: blocks follow each other in a region, which is smaller than SIZE, and a border only moves by a quarter of a block, so it never gets in front of the one before. There are never as many blocks as PIECES, so the first one, which is empty, stays at 0
+deflate::bits::BitWriter::put: there is room for all bits that reserve() has allowed, and for the few of a flush, see room() in stream.rs. They are in at most 8 bytes
+deflate::bits::BitWriter::put_bytes: store() has reserved the size of all blocks, and a flush adds less than room() in stream.rs has more than that
+deflate::block::Stream::add: all pieces end in the input, so the next one starts there, too
+deflate::block::Stream::block: match finders make blocks that follow each other and end in the input
+deflate::block::Stream::store: what is written ends where the next block starts, or before
+deflate::block::Stream::take: Maker::fill writes from `word` on, and returns where that ends
+deflate::block::Stream::write_as: the pieces follow each other, in the input and in the list, and `written` is where this one starts, or in front of that
+deflate::block::Stream::write_block: the pieces follow each other, in the input and in the list, and `written` is where the first one starts, or in front of that
+deflate::codes::Code::make: a code has at most 288 symbols, and there is room for 544
+deflate::fast_plain::go: there are one or two tables, and it only goes on to another one if there is one
+deflate::middle::Middle::compress: the lists never have more matches than they have room for, see Lists::add
+deflate::middle::find::Found::chunk: a chunk starts behind the first FRONT bytes of a stream, and ends in the window, which has room for AHEAD more and for a few rows
+deflate::middle::find::hashes::all: a chunk ends in the window, behind which there is room for the rest of a row and two more pieces
+deflate::middle::find::look_up::all: a chunk ends in the window, behind which there is room for the rest of a row and two more pieces
+deflate::middle::price::price::all: a chunk has at most CHUNK bytes, which are whole rows, and ends in the window, behind which there is room for the rest of a row
+deflate::middle_plain::MiddlePlain::compress: no effort has more than ROUNDS rounds, or tables with more than 16 bits
+deflate::middle_plain::Work::set: every length belongs to one of 29 symbols
+deflate::stream::Place::segment: a segment starts inside of its input, and `tail` bytes behind the end were left out
+deflate::stream::StreamCompressor::compress: it copies no more than there is room for, and advance() doesn't write more than that either
+deflate::stream::StreamCompressor::next_chunk: compress() never reads more than there is
+deflate::stream::StreamCompressor::written: `at` never gets over `to`, which is the size of what is there
+deflate::stream::Waiting::append: advance() only gives it what the segment still has room for, and all of that fits behind the last 32 KB
+deflate::stream::Waiting::segment: `end` and `used` are both ends of something that append() has written
+deflate::table::fill: there are at most 32 symbols for offsets, and the table has room for them
+deflate::tokens::Maker::few_literals: fill() only goes on while the list has room for more, and literals are between matches, which follow each other and end in the block
+deflate::tokens::Maker::literals: literals are between matches, which follow each other and end in the block
+deflate::tokens::Maker::long_match: it gets the number of a match that there is
+deflate::tokens::batch_of: all lists have SLACK entries behind the last match. Those of a batch have room for 8192 matches, and its 16 KB have at most 5461
+deflate::tokens::parts: it reads what Maker::close or Header::write has written
+deflate::tokens::view: list_len() makes each list a View longer than the most words that can be in it
+deflate::write::write: what gets taken off has more than the 4 words that stay
+inflate::Decompressor::decompress: the header, the stream and the output that inflate() reports lie in the slices
+inflate::Decompressor::inflate: blocks() ends with an error if there is more output than `max`, and `small` has room for that
+inflate::gzip_header: the position of a zero byte lies in the slice
+inflate::header::Code::count: a code has at most 15 bits
+inflate::header::Code::of_length: a code has at most 15 bits, and the list of a length ends behind its start, and in front of the next list
+inflate::header::Codes::read: there are 19 symbols in the first code, and at most 316 in the others, plus 8 that are written at once
+inflate::header::Codes::set_static: 152 symbols of these codes have 8 bits
+inflate::input::Input::enter_tail: it only copies what is left of the input, and only if that fits
+inflate::lanes::Parallel::block: `symbol_bits` is never 0: it is 8 << 10 or what in_lanes() makes of it, which is at least 1
+inflate::lanes::Parallel::in_lanes: enough() has just seen that there is still something left of the input
+inflate::lanes::copy_part: only an output that is smaller than the copy is copied, `copied` is where an earlier round has ended, and none goes on behind `max`, which lies in the output
+inflate::lanes_x86::Loop::new: `last` is at least 64 bits in front of the end of the input, see Parallel::in_lanes
+inflate::single::at_once: the length of the table is a power of two
+inflate::single::careful: a match has just been checked: it begins behind the start of the output, isn't farther back than that, and ends at `max` at the latest
+inflate::single::copy_patterns: there is room for ROUND bytes, it looks for more before each further part, and an offset is never 0
+inflate::single::fast_loop: the loop leaves room for ROUND bytes, and Cpu::copy looks for more before each further part
+inflate::single::go_back: the table is never empty, so the mask is below its length
+inflate::single::one_step: it has just checked the offset and the room, and a step has at most two literals
+inflate::store::Store::get: every lane has its place in the store
+inflate::store::Store::records: every lane has its place in the store
+inflate::store::complete::inner: every lane has its place in the store
+inflate::store::get: a lane stops before its place in the store is full
+inflate::store::help::inner: a lane has taken the last `n` steps, so there are as many, and it stops before its place in the store is full
+inflate::store::walk: every lane has its place in the store
+inflate::stored: the number of bits in Input never says more than its slice has, and `max` neither
+inflate::stream::Buffer::make_room: `end` says how much of `data` is in use, and `start` is never behind that
+inflate::tables::View::step: the size of the table is a power of two
+inflate::tables::double: fill() and build_pairs() stop at the size of the table
+inflate::tables::fill: Codes::read only allows codes where those of n bits are below 1 << n

@@ -11,7 +11,14 @@ fn open(path: &CStr) -> Result<*mut c_void, String> {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlerror() -> *const c_char;
     }
-    const NOW: c_int = 2;
+    // RTLD_NOW
+    const NOW: c_int = if cfg!(target_os = "haiku") {
+        1
+    } else if cfg!(all(target_os = "android", target_pointer_width = "32")) {
+        0
+    } else {
+        2
+    };
     // SAFETY: a valid string. What the library does when it is loaded is up to whoever names it.
     unsafe {
         let handle = dlopen(path.as_ptr(), NOW);
@@ -26,6 +33,15 @@ fn open(path: &CStr) -> Result<*mut c_void, String> {
     // SAFETY: as above
     let handle = unsafe { LoadLibraryA(path.as_ptr()) };
     if handle.is_null() { Err(format!("can't load {path:?}")) } else { Ok(handle) }
+}
+/// WebAssembly can't load any.
+#[cfg(not(any(unix, windows)))]
+fn open(path: &CStr) -> Result<*mut c_void, String> {
+    Err(format!("{path:?}: there are no shared libraries here"))
+}
+#[cfg(not(any(unix, windows)))]
+unsafe fn find(_: *mut c_void, _: *const c_char) -> *mut c_void {
+    null_mut()
 }
 #[cfg(unix)]
 unsafe extern "C" {
@@ -100,6 +116,7 @@ type Version = extern "C" fn() -> *const c_char;
 type InflateInit2 = unsafe extern "C" fn(*mut Stream, c_int, *const c_char, c_int) -> c_int;
 type DeflateInit2 = unsafe extern "C" fn(*mut Stream, c_int, c_int, c_int, c_int, c_int, *const c_char, c_int) -> c_int;
 type Run = unsafe extern "C" fn(*mut Stream, c_int) -> c_int;
+type SetDictionary = unsafe extern "C" fn(*mut Stream, *const u8, c_uint) -> c_int;
 type End = unsafe extern "C" fn(*mut Stream) -> c_int;
 type Checksum = unsafe extern "C" fn(c_ulong, *const u8, c_uint) -> c_ulong;
 
@@ -132,6 +149,7 @@ pub struct Zlib {
     deflate_init2: DeflateInit2,
     deflate: Run,
     deflate_end: End,
+    deflate_set_dictionary: SetDictionary,
     crc32: Checksum,
     adler32: Checksum,
     /// One for each format
@@ -194,6 +212,7 @@ impl Zlib {
                 deflate_init2: l.get("deflateInit2_").unwrap(),
                 deflate: l.get("deflate").unwrap(),
                 deflate_end: l.get("deflateEnd").unwrap(),
+                deflate_set_dictionary: l.get("deflateSetDictionary").unwrap(),
                 crc32: l.get("crc32").unwrap(),
                 adler32: l.get("adler32").unwrap(),
                 inflaters: [Stream::new(), Stream::new(), Stream::new()],
@@ -230,6 +249,16 @@ impl Zlib {
 
     /// Compresses the pieces, with a flush of the given kind after each but the last.
     pub fn compress(&self, format: Format, set: Settings, pieces: &[(&[u8], i32)]) -> Vec<u8> {
+        self.compress_with(format, set, None, pieces)
+    }
+    /// The same with a preset dictionary
+    pub fn compress_with(
+        &self,
+        format: Format,
+        set: Settings,
+        dictionary: Option<&[u8]>,
+        pieces: &[(&[u8], i32)],
+    ) -> Vec<u8> {
         let size: usize = pieces.iter().map(|p| p.0.len()).sum();
         let mut out = vec![0; size + size / 4 + 1000 + 100 * pieces.len()];
         let mut s = Stream::new();
@@ -239,6 +268,10 @@ impl Zlib {
             let (v, n) = (self.version_ptr, size_of::<Stream>() as c_int);
             let r = (self.deflate_init2)(&mut *s, set.level, 8, bits, set.mem, set.strategy, v, n);
             assert_eq!(r, OK, "deflateInit2 with {set:?}");
+            if let Some(d) = dictionary {
+                let r = (self.deflate_set_dictionary)(&mut *s, d.as_ptr(), d.len().try_into().unwrap());
+                assert_eq!(r, OK, "deflateSetDictionary");
+            }
             s.next_out = out.as_mut_ptr();
             s.avail_out = out.len().try_into().unwrap();
             for (i, (piece, flush)) in pieces.iter().enumerate() {

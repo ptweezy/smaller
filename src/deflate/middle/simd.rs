@@ -23,6 +23,13 @@ pub(crate) enum Cpu {
 }
 
 impl Cpu {
+    /// Whether that's one of these on every CPU that this is compiled for, so that nobody needs the code for others. Tests do.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    pub(crate) const ALWAYS: bool = Avx2::ALWAYS && cfg!(not(test));
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    #[allow(dead_code)]
+    pub(crate) const ALWAYS: bool = false;
+
     /// What this CPU can do
     #[allow(dead_code)] // On x86-64, only the tests ask this way.
     pub(crate) fn get() -> Option<Cpu> {

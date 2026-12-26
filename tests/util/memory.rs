@@ -18,22 +18,44 @@ const CANARY: usize = 320;
 mod map {
     use std::ffi::{c_int, c_void};
     unsafe extern "C" {
-        fn mmap(p: *mut c_void, n: usize, prot: c_int, flags: c_int, file: c_int, at: isize) -> *mut c_void;
-        fn mprotect(p: *mut c_void, n: usize, prot: c_int) -> c_int;
+        fn mmap(p: *mut c_void, n: usize, prot: c_int, flags: c_int, file: c_int, at: Offset) -> *mut c_void;
         fn munmap(p: *mut c_void, n: usize) -> c_int;
         fn getpagesize() -> c_int;
     }
+    /// off_t has 64 bits, except in these where they are 32-bit.
+    #[cfg(all(any(target_env = "gnu", target_env = "uclibc", target_os = "android"), not(target_abi = "x32")))]
+    type Offset = std::ffi::c_long;
+    #[cfg(not(all(any(target_env = "gnu", target_env = "uclibc", target_os = "android"), not(target_abi = "x32"))))]
+    type Offset = i64;
+
     const NONE: c_int = 0;
-    const READ_WRITE: c_int = 3;
-    const SHARED: c_int = 1;
-    const PRIVATE: c_int = 2;
-    const FIXED: c_int = 0x10;
-    const ANONYMOUS: c_int = if cfg!(target_os = "macos") { 0x1000 } else { 0x20 };
+    const MIPS: bool =
+        cfg!(any(target_arch = "mips", target_arch = "mips64", target_arch = "mips32r6", target_arch = "mips64r6"));
+    /// PROT_READ | PROT_WRITE, MAP_SHARED, MAP_PRIVATE, MAP_FIXED and MAP_ANONYMOUS
+    const NUMBERS: [c_int; 5] = if cfg!(target_os = "hurd") {
+        [6, 16, 0, 0x100, 2]
+    } else if cfg!(target_os = "haiku") {
+        [3, 1, 2, 4, 8]
+    } else if cfg!(any(target_os = "illumos", target_os = "solaris")) {
+        [3, 1, 2, 0x10, 0x100]
+    } else if cfg!(any(target_os = "linux", target_os = "android", target_os = "cygwin")) {
+        [3, 1, 2, 0x10, if MIPS { 0x800 } else { 0x20 }]
+    } else {
+        [3, 1, 2, 0x10, 0x1000] // Apple's systems and the BSDs
+    };
+    const READ_WRITE: c_int = NUMBERS[0];
+    const SHARED: c_int = NUMBERS[1];
+    const PRIVATE: c_int = NUMBERS[2];
+    const FIXED: c_int = NUMBERS[3];
+    const ANONYMOUS: c_int = NUMBERS[4];
 
     pub fn page() -> usize {
         // SAFETY: this is always allowed.
         unsafe { getpagesize() as usize }
     }
+    /// MAP_NORESERVE, where it makes a difference: these systems want to have enough memory for everything that is mapped, even if
+    /// nobody ever uses it.
+    const NO_RESERVE: c_int = if cfg!(any(target_os = "illumos", target_os = "solaris")) { 0x40 } else { 0 };
 
     /// Memory with an inaccessible page on both sides
     pub struct Guarded {
@@ -62,22 +84,21 @@ mod map {
             assert!(at.len().is_multiple_of(unit.max(1)), "the last one doesn't fit");
             // SAFETY: the system chooses where the memory lies, and everything else stays inside of that.
             unsafe {
-                let whole = mmap(std::ptr::null_mut(), whole_size, NONE, PRIVATE | ANONYMOUS, -1, 0);
+                let whole = mmap(std::ptr::null_mut(), whole_size, NONE, PRIVATE | ANONYMOUS | NO_RESERVE, -1, 0);
                 assert!(whole as isize != -1, "mmap failed");
                 let start = whole.cast::<u8>().add(page());
+                // mprotect() would do for memory without a file, but NetBSD never allows more than in the beginning.
+                let replace = |i: usize, n: usize, flags: c_int, file: c_int| {
+                    let p = start.add(i).cast();
+                    assert!(mmap(p, n, READ_WRITE, flags | FIXED, file, 0) == p, "mmap failed");
+                };
                 for part in [0..at.start, at.end..size] {
                     if !part.is_empty() {
-                        assert_eq!(
-                            mprotect(start.add(part.start).cast(), part.len(), READ_WRITE),
-                            0,
-                            "mprotect failed"
-                        );
+                        replace(part.start, part.len(), PRIVATE | ANONYMOUS | NO_RESERVE, -1);
                     }
                 }
                 for i in at.step_by(unit.max(1)) {
-                    let p = start.add(i).cast();
-                    let q = mmap(p, unit, READ_WRITE, SHARED | FIXED, file.unwrap().as_raw_fd(), 0);
-                    assert!(q == p, "mmap failed");
+                    replace(i, unit, SHARED, file.unwrap().as_raw_fd());
                 }
                 Guarded { whole: whole.cast(), whole_size }
             }
@@ -97,10 +118,13 @@ mod map {
 #[cfg(all(unix, not(miri)))]
 pub use map::Guarded;
 
-/// Without mmap(), there is only the check of the bytes around a buffer.
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(all(windows, not(miri)))]
+pub use super::windows::Guarded;
+
+/// Without such functions, there is only the check of the bytes around a buffer.
+#[cfg(any(miri, not(any(unix, windows))))]
 pub struct Guarded(Vec<u8>);
-#[cfg(not(all(unix, not(miri))))]
+#[cfg(any(miri, not(any(unix, windows))))]
 impl Guarded {
     pub fn new(size: usize) -> Guarded {
         Guarded(vec![0; size])
@@ -133,7 +157,7 @@ impl Buffer {
         }
         let all = self.memory.bytes().len();
         assert!(n + 2 * CANARY + 64 <= all, "{n} bytes don't fit");
-        let edge = if cfg!(unix) { 0 } else { CANARY };
+        let edge = if cfg!(any(unix, windows)) { 0 } else { CANARY };
         let from = match place {
             Place::End => all - edge - n,
             Place::Start => edge,

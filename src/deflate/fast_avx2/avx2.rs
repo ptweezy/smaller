@@ -1,4 +1,4 @@
-//! The passes with AVX2. See [`plain`](super::plain) for what they do.
+//! The passes with AVX2. See `plain.rs` for what they do.
 use super::*;
 use crate::mem::{load128, load256, store128, store256};
 use core::arch::x86_64::*;
@@ -61,11 +61,19 @@ fn all32(v: u32) -> __m256i {
 #[cfg_attr(feature = "prof", inline(never))]
 pub(super) fn find(step: usize, b: &Batch, base: u32, to: usize, table: &mut Table, lists: &mut Lists) -> usize {
     let Lists { start, offset, order, long, new, old, .. } = lists;
-    let step = if *long { LONG } else { step };
+    let step = if b.table {
+        1
+    } else if *long {
+        LONG
+    } else {
+        step
+    };
     let steps = all16(step as u16);
     // Where 4 slots have the 4 bytes of up to 3 positions. If there are fewer, the last one is there again.
     let each = _mm256_broadcastsi128_si256(_mm_setr_epi32(0, 0x0101_0101, 0x0202_0202, 0x0303_0303));
-    let x = _mm256_add_epi8(_mm256_mullo_epi16(each, steps), all32(0x0302_0100));
+    // For strings of 3 bytes, a number above 127 stands for a byte that is 0.
+    let places = 0x0302_0100 | (b.table as u32) << 31;
+    let x = _mm256_add_epi8(_mm256_mullo_epi16(each, steps), all32(places));
     let z = _mm256_add_epi8(x, all8((step - 1) as u8));
     let y = _mm256_avg_epu8(x, z); // It rounds up.
     // Where the bytes begin that get compared for each of 8 slots. The numbers 0 to 7 are the start of what leaves 16 bytes where
@@ -354,7 +362,7 @@ pub(super) fn collect(b: &Batch, rows: usize, lists: &mut Lists, found: &mut Fou
         let most = _mm_max_epu16(_mm_max_epu16(most, _mm_bslli_si128::<8>(most)), done);
         let start = _mm_max_epu16(load128(part::<_, 8, _>(starts, i, AHEAD)), _mm_alignr_epi8::<14>(most, done));
         done = _mm_shuffle_epi8(most, all16(0x0f0e));
-        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_add_epi16(start, all16(MIN_MATCH))), end);
+        let good = _mm_cmpeq_epi16(_mm_max_epu16(end, _mm_adds_epu16(start, all16(MIN_MATCH))), end);
         let set = _mm_movemask_epi8(_mm_packs_epi16(good, good)) as u8;
         let order = load128(&order[set as usize]);
         let put = |list: &mut [u32; MATCHES + 16], v| {

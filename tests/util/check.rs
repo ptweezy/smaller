@@ -1,10 +1,11 @@
 //! Compares what the library does with what it should do.
 use super::memory::{Buffer, Place};
 use super::native::{self, Answer, Judge, Zlib};
+use super::pieces::{self, Cuts};
 use super::reference::{self, Verdict};
 use super::rng::Rng;
 use super::stream::Stream;
-use super::subject::{self, Decompressor};
+use super::subject::{self, Decompressor, StreamDecompressor};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -25,6 +26,8 @@ pub struct Tester {
     pub variants: Vec<u32>,
     /// One for each variant, so that none finds tables that another one has built for the same stream
     decompressors: Vec<Decompressor>,
+    /// The same for decompression in pieces
+    streams: Vec<StreamDecompressor>,
     input: Buffer,
     output: Buffer,
     from_judge: Vec<u8>,
@@ -41,6 +44,7 @@ impl Tester {
             zlib: if cfg!(miri) { None } else { Zlib::load() },
             judges: if cfg!(miri) { Vec::new() } else { Judge::load_all() },
             decompressors: variants.iter().map(|_| Decompressor::new()).collect(),
+            streams: variants.iter().filter_map(|_| StreamDecompressor::new(Format::Raw)).collect(),
             variants,
             input: Buffer::new(MAX),
             output: Buffer::new(MAX),
@@ -57,7 +61,16 @@ impl Tester {
         if self.places.one_in(8) {
             // Most of the time, the decompressors have been through a lot.
             self.decompressors.iter_mut().for_each(|d| *d = Decompressor::new());
+            self.forget_streams();
         }
+    }
+    /// Starts with new decompressors for streams.
+    pub fn forget_streams(&mut self) {
+        self.streams.iter_mut().for_each(|d| *d = StreamDecompressor::new(Format::Raw).unwrap());
+    }
+    /// From now on, this decides where the buffers are, and how streams are cut in pieces.
+    pub fn choose_places(&mut self, script: &[u8]) {
+        self.places = Rng::scripted(script);
     }
     pub fn finish(&mut self) {
         super::harness::CHECKS.fetch_add(1, Relaxed);
@@ -115,6 +128,8 @@ impl Tester {
             };
             let (from, to) = (place(4), place(2));
             self.run(i, format, stream, room, v, from, to);
+            let cuts = [stream.len(), room].map(|n| Cuts::random(&mut self.places, n));
+            self.run_in_pieces(i, format, stream, room, v, cuts);
         }
         subject::limit_features(!0);
         no_current();
@@ -136,6 +151,16 @@ impl Tester {
         subject::limit_features(!0);
         no_current();
         v
+    }
+
+    /// The same in pieces of these sizes
+    pub fn check_in_pieces(&mut self, format: Format, stream: &[u8], room: usize, v: &Verdict, cuts: [Cuts; 2]) {
+        set_current(format, stream, room);
+        for i in 0..self.variants.len() {
+            self.run_in_pieces(i, format, stream, room, v, cuts);
+        }
+        subject::limit_features(!0);
+        no_current();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -167,6 +192,21 @@ impl Tester {
         assert!(self.input.intact() && self.input.now() == stream, "the input has changed");
     }
 
+    fn run_in_pieces(&mut self, i: usize, format: Format, stream: &[u8], room: usize, v: &Verdict, cuts: [Cuts; 2]) {
+        let Some(d) = self.streams.get_mut(i) else { return };
+        set_run(self.variants[i], Place::End, Place::End);
+        set_cuts(Some(cuts));
+        subject::limit_features(self.variants[i]);
+        d.reset(format, None);
+        if v.result != Err(NoSpace) && self.places.one_in(4) {
+            pieces::check_chunks(d, &mut self.places, &mut self.input, cuts[0], stream, v);
+        } else {
+            pieces::check(d, &mut self.places, [&mut self.input, &mut self.output], cuts, stream, room, v);
+        }
+        super::harness::CHECKS.fetch_add(1, Relaxed);
+        set_cuts(None);
+    }
+
     /// The stream has to be valid from start to end, and to stand for `plain`. That is checked with just enough memory on
     /// both sides, and with more, where fast code has to notice the end by itself.
     pub fn check_valid(&mut self, format: Format, stream: &[u8], plain: &[u8]) {
@@ -176,7 +216,7 @@ impl Tester {
         assert_eq!(v.result, Ok(Decompressed { read: stream.len(), written: plain.len() }), "{maker}");
         assert!(v.output == plain, "{maker}. It stands for something else");
         let mut longer = stream.to_vec();
-        if self.places.one_in(4) {
+        if self.places.one_in(4) && 2 * stream.len() <= MAX {
             longer.extend(stream); // like in files of several streams
         } else {
             longer.resize(stream.len() + 1 + self.places.skewed(2000), 0);
@@ -193,7 +233,7 @@ impl Tester {
     }
     /// This error is certain. The judges are slow, so they only have a look at some of these.
     pub fn check_error(&mut self, format: Format, stream: &[u8], room: usize, e: DecompressError) {
-        let mut v = Verdict { result: Err(e), or: None, output: Vec::new(), left: 0 };
+        let mut v = Verdict { result: Err(e), or: None, output: Vec::new(), only_error: true, left: 0 };
         if self.places.one_in(16) {
             v = self.judge(format, stream, room);
             assert_eq!(v.result, Err(e), "the test is wrong");
@@ -224,6 +264,7 @@ struct Current {
     places: [AtomicUsize; 2],
 }
 static NAME: Mutex<&str> = Mutex::new("");
+static CUTS: Mutex<Option<[Cuts; 2]>> = Mutex::new(None);
 static CURRENT: Current = Current {
     case: AtomicUsize::new(0),
     format: AtomicUsize::new(0),
@@ -260,6 +301,11 @@ fn set_run(variant: u32, from: Place, to: Place) {
     }
 }
 
+/// The library gets the stream in these pieces, or as a whole.
+fn set_cuts(cuts: Option<[Cuts; 2]>) {
+    *CUTS.lock().unwrap() = cuts;
+}
+
 /// Says what was being checked, and how to repeat it.
 fn describe() {
     let name = *NAME.lock().unwrap();
@@ -291,7 +337,11 @@ fn describe() {
             n => format!("in the middle (+{n})"),
         };
         let [from, to] = [&CURRENT.places[0], &CURRENT.places[1]].map(place);
-        eprintln!("with the CPU features {variant:#x} of {:#x}, input {from}, output {to}", subject::features());
+        let how = match CUTS.try_lock().ok().and_then(|cuts| *cuts) {
+            Some([from, to]) => format!("in pieces: input {from:?}, output {to:?}"),
+            None => format!("input {from}, output {to}"),
+        };
+        eprintln!("with the CPU features {variant:#x} of {:#x}, {how}", subject::features());
     }
     // Cargo's folder, unless the tests were built on another computer
     let folder = option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from).filter(|p| p.is_dir());
@@ -335,12 +385,27 @@ pub fn report_crashes() {
             extern "C" fn handler(number: c_int) {
                 crashed(&format!("signal {number}"));
             }
-            let bus = if cfg!(target_os = "macos") { 10 } else { 7 };
+            let like_bsd = cfg!(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "sparc64"
+            ));
+            let bus = if cfg!(target_os = "haiku") {
+                30
+            } else if cfg!(any(target_os = "linux", target_os = "android")) && !like_bsd {
+                7
+            } else {
+                10
+            };
             // SEGV, BUS, ILL, FPE, ABRT, TRAP
             for s in [11, bus, 4, 8, 6, 5] {
                 // SAFETY: the handler doesn't return. What it does isn't allowed everywhere, but the process ends anyway.
                 unsafe { signal(s, handler) };
             }
         }
+        #[cfg(all(windows, not(miri)))]
+        super::windows::report_crashes();
     });
 }

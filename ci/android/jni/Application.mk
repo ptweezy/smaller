@@ -1,0 +1,4 @@
+APP_ABI := $(ABI)
+APP_PLATFORM := android-$(API)
+APP_STL := none
+APP_SUPPORT_FLEXIBLE_PAGE_SIZES := true

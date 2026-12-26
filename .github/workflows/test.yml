@@ -1,4 +1,5 @@
-# Builds and tests the library on every push to main and for every pull request.
+# Builds and tests the library after every push to main and for every pull request. These jobs and the two of performance.yml are all
+# that runs then, and none should take longer than a quarter of an hour. What takes longer runs every night (nightly.yml).
 name: Test
 
 on:
@@ -6,9 +7,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call: # from everything.yml
 
 permissions:
   contents: read
+
+# A new push cancels the tests of the one before it. Every other run, such as the one of the night, has a group of its own.
+concurrency:
+  group: test-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -29,8 +36,11 @@ jobs:
       - run: cargo clippy -p zmash-capi -- -D warnings
       - run: cargo test
       - run: cargo test --release
-      # The C library has its own way to find out what the CPU can do.
+      # The C library has its own way to find out what the CPU can do. Everything else is the same as above, so a tenth is enough.
       - run: cargo test --release --no-default-features --features libc
+        env:
+          SHARE: 1/10
+          SEEDS: 21
       - run: cargo build --release -p zmash-capi
       - run: bench/size.sh
         shell: bash
@@ -38,109 +48,76 @@ jobs:
         if: runner.os != 'Windows'
       - run: tests\capi.bat x64
         if: runner.os == 'Windows'
-        shell: cmd
+        shell: cmd # zizmor: ignore[misfeature] This is what batch files are made for.
 
-  # CPUs that GitHub has no machines of, and kernels, where SIMD registers are forbidden. "check" compiles without linking, so no
-  # other tools are needed.
-  other-targets:
+  # CPUs that GitHub has no machines of, and kernels, where SIMD registers are forbidden
+  other-cpus:
     name: Other CPUs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      TARGETS: i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv6m-none-eabi thumbv7em-none-eabihf x86_64-unknown-linux-gnux32 x86_64-unknown-none aarch64-unknown-none-softfloat
+      TARGETS: >-
+        i686-unknown-linux-gnu armv7-unknown-linux-gnueabihf riscv64gc-unknown-linux-gnu powerpc64le-unknown-linux-gnu
+        s390x-unknown-linux-gnu wasm32-unknown-unknown aarch64-linux-android thumbv6m-none-eabi thumbv7em-none-eabihf
+        x86_64-unknown-linux-gnux32 x86_64-unknown-none aarch64-unknown-none-softfloat
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100 && rustup target add $TARGETS
+      - run: ci/exhaustive/tools.sh bits32 big-endian
       # Some mistakes only show in a build, not with "cargo check".
-      - run: for t in $TARGETS; do echo "== $t"; cargo build --lib --no-default-features --target $t || exit 1; done
-
-  # All tests as a 32-bit program
-  bits32:
-    name: 32-bit x86
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.100 --profile minimal -t i686-unknown-linux-gnu && rustup default 1.100
-      - run: sudo apt-get update -q && sudo apt-get install -y -q gcc-multilib
+      - run: |
+          for t in $TARGETS; do
+            echo "== $t"
+            rustup -q target add "$t"
+            cargo build --lib --no-default-features --target "$t"
+          done
+      # Two of them get tests, too.
       - run: tests/i686.sh
+      - run: tests/big-endian.sh
 
-  # bench/size.sh has the limit. The summary of this job says how many bytes each part of the library has, and what has changed.
-  size:
-    name: Binary size
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
-      - name: Build it, and the version before
-        env:
-          OLD: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          cargo build --release -p zmash-capi
-          old=$(git rev-parse --verify --quiet "$OLD^{commit}" || git rev-parse HEAD^)
-          git worktree add ../old "$old"
-          cd ../old && cargo build --release -p zmash-capi
-      - name: Compare
-        shell: bash
-        run: bench/symbols.py target/release/libzmash.so ../old/target/release/lib*.so | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # Nothing is timed here. This is about whether the benchmark works, and whether it notices mistakes.
-  benchmark:
-    name: The benchmark
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: rustup toolchain install 1.100 --profile minimal && rustup default 1.100
-      - run: sudo apt-get update -q && sudo apt-get install -y -q zlib1g-dev
-      - run: bench/test.sh
-
-  # Finds undefined behaviour, and stands in for a big-endian and a 32-bit CPU. It is slow, so only small tests run in it.
+  # Finds undefined behaviour. It is slow, so only small tests run in it, and here only as many as there is time for: others each time,
+  # and only with the code for AVX2. The exhaustive tests have the rest.
   miri:
-    name: Miri, ${{ matrix.cpu }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: [x86_64, s390x, i686]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal -c miri -c rust-src
-      - run: tests/miri.sh ${{ matrix.cpu }}-unknown-linux-gnu
-
-  # A short run finds what is easy to find. Long ones need a computer of your own: fuzz/run.sh explains itself.
-  fuzz:
-    name: Fuzzing, ${{ matrix.target }}
+    name: Miri
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [decompress, compress, flushes, checksum]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal && rustup toolchain install 1.100 --profile minimal && rustup default 1.100
-      - run: sudo apt-get update -q && sudo apt-get install -y -q libclang-rt-18-dev # has libFuzzer
-      - run: fuzz/run.sh ${{ matrix.target }} 180 4
+      - run: ci/exhaustive/tools.sh miri
+      - run: ci/exhaustive/miri.py x86_64-unknown-linux-gnu
+        env:
+          CPU: znver3
+          MINUTES: 8
+          SEED: ${{ github.run_number }}
+
+  # What isn't the library itself, and what a short run of the fuzzers finds
+  scripts:
+    name: Scripts, documentation, fuzzing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # The benchmark also compares this version with the main branch.
+          persist-credentials: false
+      # The workflows, the version, and the scripts that make a release and time the library
+      - run: ci/release/version.py --check
+      - run: ci/lint.sh
+      - run: ci/release/test.py
+      - run: ci/performance/test.py
+      - run: ci/exhaustive/tools.sh zlib fuzzer
+      - run: ci/release/crate.sh
+      # Examples, links, and the functions in the header
+      - run: ci/exhaustive/promises.py
+      # Nothing is timed here. This is about whether the benchmark works, and whether it notices mistakes.
+      - run: bench/test.sh
+      - run: for f in fuzz/src/bin/*.rs; do fuzz/run.sh "$(basename "$f" .rs)" 60 4; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: ${{ matrix.target }}
-          path: fuzz/build/${{ matrix.target }}/*-*
+          name: fuzzing
+          path: fuzz/build/*/*-*
           if-no-files-found: ignore

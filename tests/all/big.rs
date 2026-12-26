@@ -2,15 +2,16 @@
 //! On 32-bit computers, it is only half a GB, which has more bits than that.
 //!
 //! Tests start in the order of their names. These take long, so they have one that makes them start among the first.
-#![cfg(all(unix, not(miri)))]
+#![cfg(all(any(unix, windows), not(miri)))]
 use crate::util::check::Tester;
 use crate::util::harness::all_cases;
 use crate::util::memory::Guarded;
 use crate::util::random::{Filler, all_symbols};
 use crate::util::rng::Rng;
 use crate::util::stream::*;
-use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor};
+use crate::util::subject::{self, Compressor, Decompressor, StreamCompressor, StreamDecompressor};
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use zmash::{Decompressed, Flush, Format};
 
 /// Pages can be as large as this.
@@ -70,8 +71,15 @@ impl Unit {
 fn temporary_file(content: &[u8]) -> std::fs::File {
     let shared = std::path::Path::new("/dev/shm");
     let folder = if shared.is_dir() { shared.into() } else { std::env::temp_dir() };
-    let path = folder.join(format!("zmash-{}-{:p}", std::process::id(), content));
-    let mut f = std::fs::File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let path = folder.join(format!("zmash-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+    let mut options = std::fs::File::options();
+    options.create_new(true).read(true).write(true);
+    #[cfg(windows)]
+    // Its files can't be used any more once they are deleted, so this one has to know it from the beginning.
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x400_0000); // FILE_FLAG_DELETE_ON_CLOSE
+    let mut f = options.open(&path).unwrap();
+    #[cfg(not(windows))]
     std::fs::remove_file(&path).unwrap();
     f.write_all(content).unwrap();
     f
@@ -135,6 +143,17 @@ impl Repeated {
         assert!(output[..from] == start.output, "wrong output at the start");
         assert!(output[middle.end - unit.output.len()..middle.end] == unit.output, "wrong output in the middle");
         assert!(output[middle.end..size] == end.output, "wrong output at the end");
+
+        // The same in pieces, where nobody needs so much memory. All input is one piece.
+        let Some(mut d) = StreamDecompressor::new(format) else { return };
+        subject::limit_features(variant);
+        let (mut rest, mut at) = (&input[..], 0);
+        while let Some(chunk) = d.next_chunk(&mut rest).unwrap() {
+            assert!(output[at..].starts_with(chunk), "wrong output behind byte {at} in pieces");
+            at += chunk.len();
+        }
+        subject::limit_features(!0);
+        assert_eq!((d.result(), rest.len(), at), (Ok(()), 0, size), "in pieces, {format:?}, features {variant:#x}");
     }
 }
 
@@ -254,6 +273,12 @@ fn compressible(r: &mut Rng) -> Vec<u8> {
     while unit.len() < MEGABYTE {
         let (n, b) = (r.skewed(3000), r.byte());
         unit.extend((0..n).map(|i| if i % 50 < 40 { b } else { i as u8 }));
+        // The encoder treats long runs of literals differently.
+        if r.one_in(8) {
+            let mut noise = vec![0; r.below(1000)];
+            r.fill(&mut noise);
+            unit.extend(noise);
+        }
     }
     unit.truncate(MEGABYTE);
     unit
@@ -292,11 +317,16 @@ fn compress_with(t: &mut Tester, level: u32) {
 fn compress_in_pieces(t: &mut Tester, level: u32) {
     let Some(mut c) = StreamCompressor::new(level, Format::Gzip) else { return };
     let unit = compressible(&mut t.rng);
-    let (n, mut packed) = (4096 + 3_usize, Vec::new());
+    let (n, mut packed, mut len) = (4096 + 3_usize, Vec::new(), 0);
     for i in 1..=n {
         let mut rest = &unit[..];
         while let Some(chunk) = c.next_chunk(&mut rest, if i == n { Flush::Finish } else { Flush::None }) {
+            if !IS_64_BIT {
+                // There isn't enough room for all of it. The end is enough for the trailer.
+                packed.drain(..packed.len().saturating_sub(8));
+            }
             packed.extend(chunk);
+            len += chunk.len() as u64;
         }
     }
     let (size, (crc, _)) = (n.wrapping_mul(MEGABYTE), sums(t, &[], &unit, n));
@@ -313,8 +343,8 @@ fn compress_in_pieces(t: &mut Tester, level: u32) {
     // The matches of all segments are as good as those of the first ones.
     let mut c = Compressor::new(level).unwrap();
     let (few, mut out) = (unit.repeat(3), vec![0; 4 * MEGABYTE]);
-    let most = c.compress(Format::Gzip, &few, &mut out).unwrap() / 3 * n;
-    assert!(packed.len() < most + most / 50, "level {level}: {} bytes instead of {most}", packed.len());
+    let most = c.compress(Format::Gzip, &few, &mut out).unwrap() as u64 / 3 * n as u64;
+    assert!(len < most + most / 50, "level {level}: {len} bytes instead of {most}");
 }
 
 #[test]

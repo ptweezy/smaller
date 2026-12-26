@@ -3,6 +3,8 @@
 use super::NoSpace;
 use super::block::{BLOCK_MAX, HISTORY, Matches, PADDING, Segment, Stream};
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 
 /// The part of the input that the passes see. Places in it have 16 bits, so accesses don't need a check.
 pub(super) type Window = [u8; (1 << 16) + 192];
@@ -26,6 +28,9 @@ pub(super) struct Batch<'a> {
     pub(super) from: usize,
     /// The end of the segment, or of the window. Matches end here at the latest.
     pub(super) limit: usize,
+    /// Whether it is from a table of numbers, see [`is_table`]
+    #[allow(dead_code)] // The finders without SIMD don't need it.
+    pub(super) table: bool,
 }
 
 zeroable! {
@@ -46,6 +51,24 @@ zeroable! {
         /// A copy of the end of the input, and how long the last one was. Behind that, there are only zeros.
         copy: Window,
         used: usize,
+        /// For [`is_table`]
+        places: [u8; 256],
+    }
+}
+
+#[cfg(test)]
+impl Space {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let Space { found, copy, used, places } = self;
+        assert!(found.end[0] == 0 && copy.iter().skip(*used).all(|&byte| byte == 0));
+        spoil(found, junk);
+        spoil(copy, junk);
+        spoil(used, junk);
+        spoil(places, junk);
+        found.end[0] = 0;
+        *used %= copy.len() + 1;
+        copy[*used..].fill(0);
     }
 }
 
@@ -53,14 +76,17 @@ zeroable! {
 ///
 /// `passes` goes through one batch of up to 16 KB, and returns where it ends. It puts its matches into the list, in their
 /// order. None may start in front of the batch. If the last one goes on behind it, then the next batch starts there.
+///
+/// If it looks up `all` positions, there is time to look for tables of numbers more thoroughly.
 #[inline(never)]
 pub(super) fn compress(
+    all: bool,
     stream: &mut Stream,
     space: &mut Space,
     passes: &mut dyn FnMut(&Batch, &mut Found, &mut Stream) -> usize,
 ) -> Result<(), NoSpace> {
     let Segment { input, from, .. } = stream.segment;
-    let Space { found, copy, used } = space;
+    let Space { found, copy, used, places } = space;
     let mut copied = input.len() + 1; // where the part of the input in `copy` starts
     let mut at = from.max(FRONT).min(input.len());
     if from == 0 {
@@ -99,7 +125,10 @@ pub(super) fn compress(
                     }
                 };
                 let (from, limit) = (at - start, REACH.min(input.len() - start));
-                at = start + passes(&Batch { window, base: before + start, from, limit }, found, stream);
+                let table = stream.table != 0 && is_table(window, from, places, all && stream.table == 2);
+                stream.table = table as u8;
+                let batch = Batch { window, base: before + start, from, limit, table };
+                at = start + passes(&batch, found, stream);
             }
         }
         let Found { count, start: starts, end: ends, offset: offsets } = &mut *found;
@@ -114,6 +143,37 @@ pub(super) fn compress(
     }
 }
 
+/// Whether this is from a table of numbers. The fast match finders look for strings of 4 bytes. In tables, few of them come again, but
+/// many of 3 bytes do, with another byte behind them, and as far away as the last one that did: that's the size of a record, or some of
+/// them. If it has to be found out `thoroughly`, it's enough that most are an even number of bytes away.
+///
+/// It doesn't matter what is in the list of `places` before: each string gets there before it can come again.
+#[inline(never)]
+fn is_table(window: &Window, from: usize, places: &mut [u8; 256], thoroughly: bool) -> bool {
+    let (mut count, mut distance) = (0, thoroughly as usize);
+    for i in 0..if thoroughly { 256 } else { 128 } {
+        no_unrolling();
+        let load = |i: usize| load32(window, (from + i) as u16 as usize);
+        let string = load(i);
+        let hash = (string << 8).wrapping_mul(0x9e37_79b1) >> 24;
+        let old = core::mem::replace(&mut places[hash as usize], i as u8) as usize;
+        let differs = string ^ load(old);
+        if differs != 0 && differs << 8 == 0 && old < i {
+            let before = core::mem::replace(&mut distance, i - old);
+            if thoroughly && distance % 2 == 1 {
+                count -= 2;
+            } else if thoroughly || distance == before {
+                count += 1;
+            }
+        }
+        // Texts mostly have nothing like that in the first half.
+        if i == 64 && distance == 0 {
+            break;
+        }
+    }
+    count >= 6
+}
+
 /// What a match costs in a batch, in eighths of a literal, from a sample of its bytes. If the batch has fewer than `size`, that would
 /// say too little.
 #[cfg(any(
@@ -124,6 +184,8 @@ pub(super) fn compress(
 pub(super) fn cost(b: &Batch, size: usize) -> u8 {
     // That's always enough for 2 literals, so all matches that are worth it have 3 bytes or more.
     const LEAST: i32 = 29;
+    // In tables of numbers, literals cost more, so a match costs this much less.
+    const LESS: i32 = 6;
     // If there are only a few different bytes, literals have short codes, and a match costs as much as more of them: with `n`
     // different ones, this minus `n`.
     const FEW: i32 = 55;
@@ -136,11 +198,12 @@ pub(super) fn cost(b: &Batch, size: usize) -> u8 {
         // Letters, digits and what is between them only have different numbers in the lowest 6 bits.
         seen |= 1 << (byte & 63);
         runs += (byte == next) as i32;
-        i += size / 128;
+        i += size / 128 | 1; // This is odd, so that it sees all columns of a table.
         if i >= to {
             // Runs are worth a match however short the codes are. The finder with AVX2 does better without this.
             let mostly_runs = cfg!(target_arch = "aarch64") && runs > 64;
-            return if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(LEAST) } as u8;
+            let least = LEAST - LESS * b.table as i32;
+            return if mostly_runs { LEAST } else { (FEW - seen.count_ones() as i32).max(least) } as u8;
         }
     }
 }

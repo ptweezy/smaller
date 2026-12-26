@@ -38,7 +38,7 @@ zeroable! {
         last: Fours,
         /// Which of the bytes there are the same, from [`FRONT`] bytes in front of the position on
         equal: Fours,
-        /// The offset of the longest match of each position - 1
+        /// The offset of the longest match of each position - 1. Behind a whole chunk, there always is a 0.
         pub(super) offset: List<u16>,
         /// How many of its bytes are the same, up to 8
         pub(super) len: List<u8>,

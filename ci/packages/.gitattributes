@@ -1,0 +1,2 @@
+# In archives of the source, Git writes the commit into this file, so that packages built from them can name it, too.
+commit export-subst
