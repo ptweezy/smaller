@@ -55,26 +55,35 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         use crate::cpu::{Avx512, Features, Pclmul, Vpclmul};
-        if data.len() < 4 {
-            return !plain::bytes(!crc, data);
-        }
         let f = Features::so_far();
-        if !f.known() {
-            return first(crc, data, crc32);
-        }
         if let Some(cpu) = Avx512::of(f) {
             return crc_x86::crc_avx512(cpu, crc, data);
         }
-        if data.len() > 32
-            && let Some(cpu) = Vpclmul::of(f)
-        {
-            return crc_x86::crc_avx2(cpu, crc, data);
+        if !f.known() {
+            return first(crc, data, crc32);
         }
-        if let Some(cpu) = Pclmul::of(f) {
+        if data.len() < 4 {
+            return few(crc, data);
+        }
+        if data.len() <= 32 {
+            if let Some(cpu) = Pclmul::of(f) {
+                return crc_x86::crc_sse(cpu, crc, data);
+            }
+        } else if let Some(cpu) = Vpclmul::of(f) {
+            return crc_x86::crc_avx2(cpu, crc, data);
+        } else if let Some(cpu) = Pclmul::of(f) {
             return crc_x86::crc_sse(cpu, crc, data);
         }
     }
     plain::crc(crc, data)
+}
+
+/// Continues a CRC with one byte after the other, which is the fastest way for up to three, above all if the next call waits
+/// for this one. As a function, it is out of the way for all others.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(never)]
+fn few(crc: u32, data: &[u8]) -> u32 {
+    !plain::bytes(!crc, data)
 }
 
 /// Finds out what the CPU can do, and then calls `f`. The functions that need to know end with this call, as with those of

@@ -303,6 +303,22 @@ mod vectors {
     vectors! { "sse2": load128 store128 __m128i; }
     vectors! { "avx": load256 store256 __m256i; }
     vectors! { "avx512f": load512 store512 __m512i; }
+
+    /// A table that the compiler can't look into. From one that it knows, it makes a copy of each vector, and of each part of
+    /// one that is needed, and these take more room than the table.
+    #[inline(always)]
+    #[allow(clippy::pointers_in_nomem_asm_block)] // Nothing gets read. If it said so, each use would be on its own.
+    pub(crate) fn table<T>(t: &'static T) -> &'static T {
+        #[cfg(not(miri))]
+        // SAFETY: this assembly code has no instructions, so the pointer stays the same.
+        unsafe {
+            let mut p: *const T = t;
+            core::arch::asm!("/* {:r} */", inout(reg) p, options(pure, nomem, nostack, preserves_flags));
+            &*p
+        }
+        #[cfg(miri)]
+        t
+    }
 }
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 mod vectors {
@@ -371,6 +387,19 @@ mod ends {
         // SAFETY: the load reads only the bytes whose bits are set in `k`, the last n of `s`.
         unsafe { _mm512_maskz_loadu_epi8(k, s.as_ptr().wrapping_add(s.len()).wrapping_sub(64).cast()) }
     }
+
+    /// The numbers from 64 down to 1, and 64 zeros. Each half is one cache line.
+    pub(crate) static COUNTDOWN: Countdown = {
+        let mut t = [0; 128];
+        let mut i = 0;
+        while i < 64 {
+            t[i] = 64 - i as u8;
+            i += 1;
+        }
+        Countdown(t)
+    };
+    #[repr(align(64))]
+    pub(crate) struct Countdown(pub(crate) [u8; 128]);
 
     /// Miri shows here that this load reads nothing outside of the slice.
     #[cfg(test)]
