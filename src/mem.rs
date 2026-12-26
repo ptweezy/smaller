@@ -155,7 +155,16 @@ pub(crate) trait Constant: Zeroable + Send + Sync + 'static {
     fn make(&mut self);
 }
 
-#[cfg(target_has_atomic = "ptr")]
+#[cfg(all(
+    target_has_atomic = "ptr",
+    not(any(
+        target_os = "espidf",
+        target_os = "nuttx",
+        target_os = "zkvm",
+        target_arch = "csky",
+        all(target_arch = "sparc", target_os = "none")
+    ))
+))]
 mod once {
     use super::*;
     use core::marker::PhantomData;
@@ -219,8 +228,18 @@ mod once {
         }
     }
 }
-/// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own.
-#[cfg(not(target_has_atomic = "ptr"))]
+/// Some of the smallest CPUs don't have the atomic operations for that. There, everybody makes a value of their own, and also where
+/// Rust says that they are there, but may call functions for them that not every C library has.
+#[cfg(not(all(
+    target_has_atomic = "ptr",
+    not(any(
+        target_os = "espidf",
+        target_os = "nuttx",
+        target_os = "zkvm",
+        target_arch = "csky",
+        all(target_arch = "sparc", target_os = "none")
+    ))
+)))]
 mod once {
     use super::*;
     use core::marker::PhantomData;

@@ -238,7 +238,7 @@ fn last(a: &mut u32, b: &mut u32, data: &[u8], n: usize) {
 }
 
 /// The bytes of a slice shorter than a word, as the low bytes of one
-#[cfg(any(target_pointer_width = "64", target_family = "wasm"))]
+#[cfg(any(target_pointer_width = "64", target_family = "wasm", target_arch = "aarch64"))] // The last also has a use for it with 32 bits.
 #[inline(always)]
 pub(super) fn small(data: &[u8]) -> u64 {
     use crate::common::load32;

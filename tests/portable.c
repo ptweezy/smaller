@@ -24,6 +24,7 @@
 typedef unsigned char byte;
 static byte data[MAX_SIZE + GUARD], packed[2 * MAX_SIZE + GUARD], out[MAX_SIZE + GUARD], right[MAX_SIZE];
 static uint32_t failures, round_number, random_state;
+static uint32_t made, made_sum;	/* how many bytes the compressor has made, and their CRC-32 */
 static zmash_decompressor *decompressor;
 
 #ifdef FREESTANDING
@@ -737,7 +738,7 @@ static void test_decompress(void)
 	}
 }
 
-static uint32_t test_compress(int level)
+static void test_compress(int level)
 {
 	const zmash_format format = (zmash_format)rnd(3);
 	const size_t size = random_size(MAX_SIZE), bound = zmash_compress_bound(format, size);
@@ -747,13 +748,15 @@ static uint32_t test_compress(int level)
 	CHECK(c);
 	CHECK(bound > size && bound <= 2 * MAX_SIZE);
 	if (!c || bound > 2 * MAX_SIZE)
-		return 0;
+		return;
 	random_data(data, size);
 	memset(packed + bound, 0xa5, GUARD);
 	n = zmash_compress(c, format, data, size, packed, bound);
 	CHECK(n > 0 && n <= bound);
 	for (int i = 0; i < GUARD; i++)
 		CHECK(packed[bound + (size_t)i] == 0xa5);
+	made += (uint32_t)n;
+	made_sum = crc32(made_sum, packed, n);
 	CHECK(read_stream(format, packed, n, size, &used, &written) == ZMASH_OK);
 	CHECK(used == n && written == size && !memcmp(right, data, size));
 	CHECK(check_stream(format, n, size) == ZMASH_OK);
@@ -766,12 +769,47 @@ static uint32_t test_compress(int level)
 			CHECK(out[n + (size_t)i] == 0xa5);
 	}
 	zmash_compressor_free(c);
-	return (uint32_t)n;
+}
+
+/* In random data that repeats, all matches have the same distance. 32768 is the largest that they may have. */
+static void test_window(int level)
+{
+	zmash_compressor *c = zmash_compressor_new(level);
+
+	CHECK(c);
+	for (uint32_t distance = 32767; c && distance <= 32769 && distance < MAX_SIZE; distance++) {
+		size_t n, used = 0, written = 0;
+		for (size_t i = 0; i < MAX_SIZE; i++)
+			data[i] = i < distance ? (byte)rnd(256) : data[i - distance];
+		n = zmash_compress(c, ZMASH_RAW, data, MAX_SIZE, packed, sizeof(packed));
+		CHECK(read_stream(ZMASH_RAW, packed, n, MAX_SIZE, &used, &written) == ZMASH_OK);
+		CHECK(used == n && written == MAX_SIZE && !memcmp(right, data, MAX_SIZE));
+	}
+	zmash_compressor_free(c);
+}
+
+/* The highest level that there is enough memory for. Only the smallest computers don't have enough for all. */
+static int highest_level(void)
+{
+	int level = ZMASH_MAX_LEVEL;
+#ifdef FREESTANDING
+	for (; level > ZMASH_MIN_LEVEL; level--) {
+		zmash_compressor *c = zmash_compressor_new(level);
+		const size_t n = c ? zmash_compress(c, ZMASH_RAW, data, MAX_SIZE, packed, sizeof(packed)) : 0;
+		zmash_compressor_free(c);
+		if (n)
+			break;
+		print_number("There isn't enough memory for level ", (uint32_t)level);
+		test_print("\n");
+	}
+#endif
+	return level;
 }
 
 int test_main(uint32_t rounds, uint32_t seed)
 {
-	uint32_t total = 0;
+	const int highest = highest_level();
+	uint32_t next = 10;
 
 	print_number("zmash " ZMASH_VERSION ", ", 8 * (uint32_t)sizeof(void *));
 	print_number(" bits: ", rounds);
@@ -782,10 +820,25 @@ int test_main(uint32_t rounds, uint32_t seed)
 	CHECK(decompressor);
 	if (!decompressor)
 		return 1;
+	for (int level = ZMASH_MIN_LEVEL; level <= highest; level++)
+		test_window(level);
 	for (round_number = 0; round_number < rounds && failures < 20; round_number++) {
 		test_checksums();
 		test_decompress();
-		total += test_compress(ZMASH_MIN_LEVEL + (int)(round_number % (ZMASH_MAX_LEVEL - ZMASH_MIN_LEVEL + 1)));
+		test_compress(ZMASH_MIN_LEVEL + (int)(round_number % (uint32_t)(highest - ZMASH_MIN_LEVEL + 1)));
+		if (round_number + 1 == next || round_number + 1 == rounds) {
+			/* These lines are the same for the same kind of CPU. ci/exhaustive/same.py compares them. */
+			print_number("Output of ", round_number + 1);
+			print_number(" rounds, seed ", seed);
+			print_number(", up to ", MAX_SIZE);
+			test_print(" bytes");
+			if (highest < ZMASH_MAX_LEVEL)
+				print_number(", levels up to ", (uint32_t)highest);
+			print_number(": ", made);
+			print_number(" bytes, checksum ", made_sum);
+			test_print("\n");
+			next *= 2;
+		}
 	}
 	zmash_decompressor_free(decompressor);
 	if (failures) {
@@ -793,8 +846,7 @@ int test_main(uint32_t rounds, uint32_t seed)
 		test_print(" checks failed.\n");
 		return 1;
 	}
-	print_number("All fine. The compressor made ", total);
-	test_print(" bytes.\n");
+	test_print("All fine.\n");
 	return 0;
 }
 
