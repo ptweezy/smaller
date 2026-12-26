@@ -39,15 +39,15 @@ rust           simd-adler32   https://github.com/mcountryman/simd-adler32       
 rust           crc32fast      https://github.com/srijs/rust-crc32fast            3daff451e52e0375686349a10948ab83cfb35212
 rust           crc-fast       https://github.com/awesomized/crc-fast-rust        3a853cc7daf2cd47cc4466f198680cabdfb0b5fa
 '
-get() { # folder, repository, commit. Afterwards, the folder is complete, or it isn't there.
+# folder, repository, commit. Afterwards, the folder is complete, or it isn't there: git sets HEAD when it has written all files.
+# Submodules (of ect and qpl) are left out, because no build needs them.
+get() {
 	local d=${S:?}/${1:?} try
 	[ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$3" ] && return
 	for try in 1 2 3; do
 		[ $try = 1 ] || sleep 5
 		rm -rf "$d"; git init -q "$d"
-		git -C "$d" fetch -q --depth 1 "$2" "$3" && git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD || continue
-		[ -f "$d/.gitmodules" ] || return 0
-		git -C "$d" remote add origin "$2" && git -C "$d" submodule -q update --init --recursive --depth 1 && return
+		git -C "$d" fetch -q --depth 1 "$2" "$3" && git -C "$d" -c advice.detachedHead=false checkout -q FETCH_HEAD && return
 	done
 	rm -rf "$d"; return 1
 }

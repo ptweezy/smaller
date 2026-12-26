@@ -7,14 +7,16 @@
 # Example: time.sh now "clang/libdeflate clang/isal" -m d -r 25 -S gcc/zlib:6 -- ~/bench-data/corpus/s1/*
 #   (-S and the libraries are relative to $OUT, by default ~/bench-data/libraries/out, which "setup.sh ~/bench-data" makes.)
 # SHOW=file.tsv keeps the raw numbers. BUILD_ONLY=1 stops after building, and BUILT=1 uses what was built last time.
+# BENCH_LOCK can be a command that waits for its turn on this machine, as for run.py.
 set -u
 R=$(cd "$(dirname "$0")/.." && pwd); OUT=${OUT:-~/bench-data/libraries/out}; D=$R/target/time; mkdir -p "$D"
-if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get -Wl,-dead_strip" PIN=
+if [ "$(uname)" = Darwin ]; then X=dylib LINK="-dynamiclib -Wl,-exported_symbol,_library_get,-exported_symbol,_library_size -Wl,-dead_strip" PIN=
 else X=so LINK="-shared -Wl,-Bsymbolic -Wl,--exclude-libs,ALL -Wl,--gc-sections" PIN="taskset -c ${CPU:-2}"; fi
+coresched new -- true 2>/dev/null && PIN="coresched new -- $PIN" # no other program can run on the core's other thread then
 # Timings wait until the machine is ours alone, builds only until nobody else is timing.
-H=$(hostname -s); locked() { local s= w=$1; [ "$1" = -s ] && { s=-s w=$2; shift; }; shift; if [ -x ~/bin/bench-lock ]; then ~/bin/bench-lock run $s "$H/$(basename "$R"): $w" "$@"; else "$@"; fi; }
+H=$(hostname -s); locked() { local s= w=$1; [ "$1" = -s ] && { s=-s w=$2; shift; }; shift; if [ -n "${BENCH_LOCK:-}" ]; then $BENCH_LOCK $s "$H/$(basename "$R"): $w" "$@"; else "$@"; fi; }
 PATH=$HOME/.cargo/bin:$PATH
-[ $# -ge 2 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 2; }
 vs=$1 rv=$2; shift 2; l=
 for v in $vs; do
 	n=${v%%:*} f=; [[ $v == *:* ]] && f=${v#*:}; d=$R; [[ $n == *@* ]] && { d=$(cd "${n#*@}" && pwd) || exit 1; n=${n%%@*}; }

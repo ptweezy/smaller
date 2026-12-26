@@ -19,14 +19,14 @@ python3 PATH_TO_THIS_FOLDER/quick.py results.tsv
 | `compare.sh OLD [LEVELS]` | times this version beside an older one and a few other libraries, in the most important tests. At the end, it names the libraries that couldn't take part |
 | `run_baseline.sh OUT CORPUS RESULTS [PARTS]` | runs the full set of tests for all other libraries, which takes hours |
 | `run.py MACHINE [TESTS]` | times this library beside the best others of each test |
-| `sizes.py SRC OUT [NAMES]` | measures what each library adds to a program in C or Rust |
+| `sizes.py SRC OUT [NAMES]` | measures how large each library is, and what it adds to a program in C or Rust |
 | `size.sh` | fails if the C library has grown past its limit. The tests on GitHub run it |
 | `symbols.py NEW.so [OLD.so]` | says where the bytes of this library are, and what has grown |
 | `memory.c` | measures how much memory a library needs |
 | `unsafe.py FOLDER...` | counts the unsafe code of Rust crates |
 | `results.py` | writes `RESULTS.md`, with pictures that `chart.py` draws |
 | `quick.py`, `top.py`, `report.py` | print results as tables |
-| `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` |
+| `build_libraries.sh SRC OUT TAG [NAMES]` | builds the benchmark and the libraries, each as a shared object that only exports `library_get()` and `library_size` |
 | `corpus.py DIR` | makes the test data |
 | `repeats.py DIR` | makes data that consists of long matches: runs, a bitmap, a disk image, a table in HTML and more |
 | `streams.py` | makes compressed streams from files, with nothing but Python |
@@ -49,7 +49,7 @@ The top of `bench.c` explains all of them. The most important ones:
 | `-r`, `-T`, `-B` | rounds, seconds and bytes per measurement |
 | `-w DIR` | only writes the streams to files |
 | `-n` | times every piece as if it were the only one: with a new context, or without any if the library has a way to do that. Otherwise, one context does all pieces |
-| `-x 1` | hides from the libraries what an x86 CPU can do beyond SSE2, so that they use their code for old CPUs |
+| `-x 2` | hides AVX and everything newer of an x86 CPU from the libraries, so that they use their code for CPUs without it. `-x 1` leaves only SSE2 |
 | `-i` | only says what the libraries can do |
 
 A row of the output can say `FAILED`, for example when QPL meets a match further back than its 4 KB window.
@@ -63,11 +63,17 @@ python3 bench/run.py NAME                         # NAME stands for this machine
 python3 bench/results.py
 ```
 
-The baseline is needed only once for each machine. The results in this repository will be from `zen5`, `alderlake` and `m4`, which [docs/design.md](../docs/design.md) describes, and from `m1`, an Apple M1. From the baseline, `run.py` picks the libraries that are worth beating in each test, and times this one beside them, with the same files and sizes. libdeflate, ISA-L and zlib always take part. All tests together take about an hour, in parts of about a minute, or a third of that with `-q`, which is enough for a first look. It doesn't repeat the parts that are done, so it can be stopped and started again, and `-k` then keeps the last build. Where many others use the same machine, `-j 4` has four parts waiting for their turn instead of one. `run.py NAME 'd-*'` only runs the tests of decompression, and `run.py -l NAME` lists all tests and who takes part. Behind each part, it says how fast the others were compared with the baseline: if that is far from 1.00, something has disturbed the measurement, and `-f` repeats it. The tests that end with `plain` time the code for old x86 CPUs. They need the other libraries built for all CPUs, by `build_libraries.sh` with the tags `gcc` and `clang`, which is also what `setup.sh` does. Afterwards, `results.py` puts the results of all machines onto one page.
+The baseline is needed only once for each machine. After that, this makes the whole page for a new version of the library, here with the results of this machine and of two others (see `BENCH_JOB` in `run.py`):
+
+```sh
+for machine in zen5 alderlake@HOST m4@HOST; do python3 bench/run.py $machine & done; wait; python3 bench/results.py
+```
+
+The results in this repository are from `zen5`, `alderlake` and `m4`, which [docs/design.md](../docs/design.md) describes. From the baseline, `run.py` picks the libraries that are worth beating in each test, and times this one beside them, with the same files and sizes. libdeflate, ISA-L and zlib always take part. All tests together take about an hour, in jobs of about a minute, or half of that with `-q`, and a third with `-qq`, which is enough for a first look. It doesn't repeat the parts that are done, so it can be stopped and started again, and `-k` then keeps the last build. Where many others use the same machine, `-j 4` has four parts waiting for their turn instead of one. `run.py NAME 'd-*'` only runs the tests of decompression, and `run.py -l NAME` lists all tests and who takes part. Behind each part, it says how fast the others were compared with the baseline: if that is far from 1.00, something has disturbed the measurement, and `-f` repeats it. The tests that end with `plain` time the code for x86 CPUs without AVX2. They need the other libraries built for all CPUs, by `build_libraries.sh` with the tags `gcc` and `clang`, which is also what `setup.sh` does. Afterwards, `results.py` puts the results of all machines onto one page.
 
 Rules that both follow: a comparison is always between libraries that ran in turns in the same process. The best time counts, because everything that disturbs a run makes it slower. Differences below 3% can come from where the linker happens to put the code, so they are ties. zlib, libdeflate and ISA-L beside copies of themselves stayed within that limit in 97% of 972 comparisons, on an Alder Lake, an M1 and an M4. The exception is level 0 with small pieces, where a call only takes a few nanoseconds: copies of the same library were up to a quarter apart there.
 
-To add a library, write an adapter for it, with the functions that `library.h` lists, a function `b_NAME` in `build_libraries.sh`, and a line in `setup.sh`. The adapter should do what a good programmer does who has read the library's documentation: use a context again where that is faster, take the function for a single call if there is one (`c_once` and `d_once`), and clear only what has to be cleared. The baseline then has to be measured again before `run.py` can pick it. When `library.h` or an adapter has changed, all libraries have to be built again.
+To add a library, write an adapter for it, with the functions that `library.h` lists, a function `b_NAME` in `build_libraries.sh`, and a line in `setup.sh`. The adapter should do what a good programmer does who has read the library's documentation: use a context again where that is faster, take the function for a single call if there is one (`c_once` and `d_once`), and clear only what has to be cleared. The baseline then has to be measured again before `run.py` can pick it. When `library.h` or an adapter has changed, all libraries have to be built again. `bench` only notices if the structure in `library.h` is another one.
 
 ## Streams for decoders
 
@@ -88,4 +94,4 @@ cargo run --release --features prof --example profile -- 20 /tmp/streams/shapes-
 - "Benchmark" (`benchmark.yml`) runs `compare.sh` on several kinds of machines. Each job says which CPU it had.
 - "Test" (`test.yml`) runs for every push and doesn't time anything, but its job "Binary size" says how many bytes each part of the library has, and what has changed.
 
-Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job, and the results in this repository will come from other machines.
+Their speed varies from run to run, because other people's jobs run on the same computers, and the CPU can be another one each time. So the only timings worth comparing are those taken in turns within one job, and the results in this repository come from other machines.

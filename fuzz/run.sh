@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh TARGET [SECONDS [JOBS]] - builds a fuzzer and runs so many of it at a time, with nightly Rust and libFuzzer from clang.
-#   TARGET: decompress, compress, flushes or checksum. The inputs that it finds stay in fuzz/build/TARGET/corpus and are used again.
+#   TARGET: decompress, pieces, compress, flushes or checksum. The inputs that it finds stay in fuzz/build/TARGET/corpus and are used again.
 #   What fails ends up in fuzz/build/TARGET/ as crash-* or similar. To repeat it: fuzz/build/TARGET/fuzz FILE
 #   FUZZER_LIB: libclang_rt.fuzzer.a, if it isn't found. JOBS=0 only builds.
 set -eu

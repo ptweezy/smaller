@@ -1,5 +1,5 @@
-//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: decompression in pieces and the
-//! levels with the smallest output are still missing, and the interface may change.
+//! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). This is an early work in progress: decompression in pieces is still
+//! missing, and the interface may change.
 //!
 //! ```
 //! use zmash::{Compressor, Decompressor, Format};
@@ -12,8 +12,9 @@
 //! assert_eq!(&out, data);
 //! ```
 //!
-//! [`Compressor`] wants all of the input at once, and a buffer for all of the output. [`StreamCompressor`] takes both in pieces,
-//! and `CompressWriter` does that for everything that is written to it.
+//! These two want all of the input at once, and a buffer for all of the output. [`StreamCompressor`] and
+//! [`StreamDecompressor`] take both in pieces, and `CompressWriter` and `DecompressReader` do that for everything that is written
+//! or read.
 //!
 //! # Levels
 //!
@@ -22,9 +23,11 @@
 //! | 0 | Stores the data as it is |
 //! | 1, 2, 3 | Look for matches with the method that is the fastest one on the CPU at hand. Each finds more than the one before |
 //! | 4 to 8 | Find the cheapest way to write the data with the matches that they know. Each compares with more of the text before |
+//! | 9 | Finds the nearest match of every length for each position, and then looks for the cheapest way again and again. Its output is the smallest one, but it takes about 50 times as long as level 8 |
 //!
-//! Levels 4 to 8 make the same output on every CPU with AVX2 or NEON. What levels 1 to 3 make depends on the CPU, and so does
-//! what CPUs without these instructions make at any level. Levels 1 to 8 use faster code for small inputs.
+//! Level 9 makes the same output on every CPU, and levels 4 to 8 on every one with AVX2 or NEON. What levels 1 to 3 make depends
+//! on the CPU, and so does what CPUs without these instructions make at levels 4 to 8. Levels 1 to 8 use faster code for small
+//! inputs.
 //!
 //! # Unsafe code
 //!
@@ -32,13 +35,15 @@
 //! the inner loop of the decoder in assembly. Each block in there says why it is sound. Those modules are as small as possible,
 //! and everything that they offer to the others is safe to call. `prof` has some, too. It only exists for this repository's own
 //! tools, and reads the CPU's clock.
-#![no_std]
+#![cfg_attr(not(test), no_std)] // The generators in `tests/util` need it.
 #![deny(unsafe_code, unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 #![warn(missing_docs)]
 
 extern crate alloc;
-#[cfg(any(test, feature = "std"))]
-extern crate std;
+#[cfg(test)]
+extern crate self as zmash;
+#[cfg(feature = "std")]
+extern crate std; // This is what the generators of the integration tests call it.
 
 #[macro_use]
 mod prof;
@@ -57,7 +62,9 @@ pub use checksum::{adler32, crc32};
 #[cfg(feature = "std")]
 pub use deflate::CompressWriter;
 pub use deflate::{CompressError, Compressor, Flush, MAX_LEVEL, MIN_LEVEL, StreamCompressor, compress_bound};
-pub use inflate::{DecompressError, Decompressed, Decompressor};
+#[cfg(feature = "std")]
+pub use inflate::DecompressReader;
+pub use inflate::{DecompressError, Decompressed, Decompressor, StreamDecompressor};
 
 /// What is around the compressed data
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

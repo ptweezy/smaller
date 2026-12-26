@@ -39,7 +39,10 @@ static const library *load(const char *path)
 	const library *(*f)(void);
 	if (!h) { fprintf(stderr, "memory: skipped: %s\n", dlerror()); return NULL; }
 	*(void **)&f = dlsym(h, "library_get");
-	return f ? f() : NULL;
+	const size_t *built_with = dlsym(h, "library_size");
+	if (!f) die("no library_get in", path);
+	if (!built_with || *built_with != library_size) die("this was built with another library.h, so it has to be built again:", path);
+	return f();
 }
 
 static uint8_t *data, *packed, *out;

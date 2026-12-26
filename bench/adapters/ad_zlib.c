@@ -37,10 +37,17 @@ typedef z_stream zs;
 typedef struct { zs s; int level, fmt; } cc; /* with the stream in front, so that a pointer to this is also one to that */
 static int wbits(int fmt, int w) { return fmt == R_RAW ? -w : fmt == R_ZLIB ? w : w + 16; }
 /* windowBits and memLevel are the usual ones for n = 0. Otherwise, this takes the smallest window that all matches in n bytes
- * fit into (zlib never looks at the last 262 bytes of it), with a hash table and a buffer for symbols to match. */
+ * fit into (zlib never looks at the last 262 bytes of it). memLevel sets the size of the hash table, and most of these libraries
+ * clear that for each new stream. A small one is ready sooner, but has more collisions, and zlib itself suffers most from those:
+ * it only takes a small one up to about 700 bytes. Of all sizes from 64 bytes to 64 KB and all memLevels, these were the best
+ * ones on an EPYC 7763 and a Neoverse V3, or at most 2% slower (5% with AOCL's and 16 KB). */
 static int c_start(zs *s, int level, int fmt, size_t n) {
 	int w = n ? 9 : 15, m = 8; while (w < 15 && ((size_t)1 << w) < n + 262) w++;
+#ifdef ZLIB_ITSELF
+	if (w <= 10) m = 5;
+#else
 	if (n) m = w - 6;
+#endif
 	return Z(deflateInit2)(s, level, Z_DEFLATED, wbits(fmt, w), m, Z_DEFAULT_STRATEGY) == Z_OK;
 }
 static int d_start(zs *s, int fmt) { return Z(inflateInit2)(s, wbits(fmt, 15)) == Z_OK; }

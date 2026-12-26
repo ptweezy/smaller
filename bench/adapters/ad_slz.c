@@ -13,7 +13,9 @@ static size_t c_run(void *p, const uint8_t *in, size_t n, uint8_t *out, size_t c
 static size_t cs_run(void *p, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc) {
 	cc *c = p; struct slz_stream s; size_t r = 0, i;
 	slz_init(&s, c->level, fm[c->fmt]);
-	/* Messages: small ones have an encoder of their own, which looks back up to 2 KB into a ring */
+	/* Messages: small ones have an encoder of their own, which looks back up to 2 KB into a ring. slz_flush() ends the block and
+	 * starts the next one, which takes 10 bits. The others use a sync flush, whose empty stored block makes it about 48 bits, and
+	 * then the next message starts with a whole byte. So libslz's messages are 4 to 5 bytes smaller because of this alone. */
 	uint8_t ring[oc ? 1 : slz_ring_size + 63]; size_t to_line = -(uintptr_t)ring & 63;
 	if (!oc && ic <= 2048) { s.ring = memset(ring + to_line, 0, (size_t)slz_ring_size); slz_set_content_type(&s, SLZ_CT_EVENT); }
 	for (i = 0; i < n; i += ic) {

@@ -1,6 +1,7 @@
 /* One small interface that every library under test is wrapped in.
  * Each adapter is built into its own shared object that exports only
- * library_get(), so libraries with clashing symbols can share a process. */
+ * library_get() and library_size, so libraries with clashing symbols can
+ * share a process. */
 #ifndef LIBRARY_H
 #define LIBRARY_H
 #include <stddef.h>
@@ -29,8 +30,10 @@ typedef struct library {
 
 	/* Streaming: input arrives in pieces of `ic` bytes and output space in
 	 * pieces of `oc` bytes. The library is not told that they are adjacent.
-	 * For cs_run, oc = 0 means that each piece is a message: there is a sync
-	 * flush behind it, and all the room that is left for its output. */
+	 * For cs_run, oc = 0 means that each piece is a message, and all the room
+	 * that is left is there for its output. Behind it is a flush, so that a
+	 * decoder gets the whole message from the bytes so far: a sync flush, or
+	 * what the library has for this (libslz's is shorter). */
 	size_t (*cs_run)(void *c, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t cap, size_t oc);
 	size_t (*ds_run)(void *d, const uint8_t *in, size_t n, size_t ic, uint8_t *out, size_t outlen, size_t oc);
 
@@ -53,6 +56,9 @@ typedef struct library {
 #define R_EXPORT __attribute__((visibility("default")))
 #endif
 R_EXPORT const library *library_get(void);
+/* bench only takes a library if this is the same in both: one that was built with a shorter structure doesn't have the
+ * functions at its end. If something changes above, but not the size, add 1 here. */
+R_EXPORT const size_t library_size = sizeof(library);
 
 #define R_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define R_ALLFMT 7u

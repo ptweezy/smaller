@@ -71,7 +71,8 @@ pub unsafe extern "C" fn mzo_d_once(fmt: i32, i: *const u8, n: usize, o: *mut u8
 }
 #[no_mangle]
 pub unsafe extern "C" fn mzo_ds_run(d: *mut c_void, fmt: i32, i: *const u8, n: usize, ic: usize, o: *mut u8, outlen: usize, oc: usize) -> usize {
-    let s = (*(d as *mut MzD)).1.get_or_insert_with(|| istream::InflateState::new_boxed(DataFormat::Raw));
+    // InflateState::new_boxed() would need 52 KB of stack for this, too.
+    let s = (*(d as *mut MzD)).1.get_or_insert_with(|| Box::new(istream::InflateState::new(DataFormat::Raw)));
     s.reset(if fmt == 1 { DataFormat::Zlib } else { DataFormat::Raw });
     let (inp, out) = (sl(i, n), slm(o, outlen));
     let (mut ip, mut op) = (0usize, 0usize);

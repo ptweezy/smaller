@@ -8,7 +8,9 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use zmash_rs::{Compressor, DecompressError, Decompressor, Flush, Format, MAX_LEVEL, Status, StreamCompressor};
+use zmash_rs::{
+    Compressor, DecompressError, Decompressor, Flush, Format, MAX_LEVEL, Status, StreamCompressor, StreamDecompressor,
+};
 
 #[cfg_attr(unix, link(name = "c"))]
 // "static", so that they aren't declared as functions of a DLL, which doesn't suit programs with the static C runtime (/MT)
@@ -134,6 +136,14 @@ pub extern "C" fn zmash_compress_bound(f: c_int, in_size: usize) -> usize {
 
 /// `zmash_status`, together with the numbers of [`Status`]
 const NO_MEMORY: c_int = 4;
+fn error(e: DecompressError) -> c_int {
+    match e {
+        DecompressError::BadData => 1,
+        DecompressError::Truncated => 2,
+        DecompressError::NoSpace => 3,
+        DecompressError::NoMemory => NO_MEMORY,
+    }
+}
 
 /// The numbers are those of zlib. Whoever passes another one of them wants to have the output, too.
 fn flush(f: c_int) -> Flush {
@@ -237,19 +247,73 @@ pub unsafe extern "C" fn zmash_decompress(
     unsafe {
         match (*d).decompress(format(f), bytes(input, in_size), space(out, out_size)) {
             Ok(done) => {
-                if !in_used.is_null() {
-                    *in_used = done.read;
-                }
-                if !out_used.is_null() {
-                    *out_used = done.written;
-                }
+                tell(in_used, done.read);
+                tell(out_used, done.written);
                 0
             }
-            Err(DecompressError::BadData) => 1,
-            Err(DecompressError::Truncated) => 2,
-            Err(DecompressError::NoSpace) => 3,
-            Err(DecompressError::NoMemory) => NO_MEMORY,
+            Err(e) => error(e),
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zmash_stream_decompressor_new(f: c_int) -> *mut StreamDecompressor {
+    to_heap(|| StreamDecompressor::new(format(f)))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_decompressor_free(d: *mut StreamDecompressor) {
+    if !d.is_null() {
+        drop(unsafe { Box::from_raw(d) });
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_decompressor_reset(
+    d: *mut StreamDecompressor,
+    f: c_int,
+    dictionary: *const c_void,
+    size: usize,
+) {
+    unsafe { (*d).reset_with_dictionary(format(f), bytes(dictionary, size)) }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_decompress(
+    d: *mut StreamDecompressor,
+    input: *const c_void,
+    in_size: usize,
+    out: *mut c_void,
+    out_size: usize,
+    in_used: *mut usize,
+    out_used: *mut usize,
+) -> c_int {
+    unsafe {
+        let done = (*d).decompress(bytes(input, in_size), space(out, out_size));
+        let (read, written, result) =
+            done.map_or_else(|e| (0, 0, error(e)), |p| (p.read, p.written, p.status as c_int));
+        tell(in_used, read);
+        tell(out_used, written);
+        result
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zmash_stream_decompress_chunk(
+    d: *mut StreamDecompressor,
+    input: *mut *const c_void,
+    in_size: *mut usize,
+    out: *mut *const c_void,
+    out_size: *mut usize,
+) -> c_int {
+    unsafe {
+        let mut rest = bytes(*input, *in_size);
+        let result = match (*d).next_chunk(&mut rest) {
+            Ok(Some(chunk)) => {
+                (*out, *out_size) = (chunk.as_ptr().cast(), chunk.len());
+                Status::NeedsOutput as c_int
+            }
+            _ => (*d).result().map_or_else(error, |()| Status::Done as c_int),
+        };
+        *input = (*input).byte_add(*in_size - rest.len());
+        *in_size = rest.len();
+        result
     }
 }
 

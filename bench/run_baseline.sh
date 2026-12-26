@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Times all other libraries on this machine: run_baseline.sh OUTDIR CORPUSDIR RESULTS [PART...]
-# If there is a ~/bin/bench-lock, every part waits there for its turn. It is called like this: bench-lock run WHO COMMAND...
+# If BENCH_LOCK is a command, every part waits there for its turn. It is called like this: $BENCH_LOCK WHO COMMAND...
 set -u
 OUT=$1; CO=$2; RES=$3; shift 3; mkdir -p "$RES"; cd "$OUT" || exit 1
 host=$(hostname -s); X=so; [ "$(uname -s)" = Darwin ] && X=dylib
-LOCK=; [ -x ~/bin/bench-lock ] && LOCK="$HOME/bin/bench-lock run"
+LOCK=${BENCH_LOCK:-}
 PIN=; command -v taskset >/dev/null && PIN="taskset -c ${CPU:-2}"
+coresched new -- true 2>/dev/null && PIN="coresched new -- $PIN" # no other program can run on the core's other thread then
 G=gccn C=clangn; [ -d gccn ] || [ -d clangn ] || G=gcc C=clang # setup.sh only makes the last two
 [ $X = dylib ] && G=$C
 have() { local r= f; for f in "$@"; do [ -f "$f.$X" ] && r=$r,$f.$X; done; echo "${r#,}"; }
@@ -33,6 +34,7 @@ Z6=$G/zlib.$X:6 L12=$G/libdeflate.$X:12 # who makes the streams for decoders. Th
 p_d()      { run d-whole 2 -m d -r 9 -S "$Z6,$L12,$G/isal.$X:1,$G/libdeflate.$X:1" -R "$DF" -- $S1; run d-kinds 2 -m d -r 7 -S "$Z6" -R "$DF" -- $N1; }
 p_dsmall() { for s in 64 256 1024 4096 16384 65536; do run d-$s 1 -m d -r 9 -s $s -B 524288 -S "$Z6,$L12" -R "$DF" -- $S1; done; }
 p_stream() { run cs-64k 2 -m cs -r 3 -k 65536,65536 $FASTL -V "$VER" -R "$CF" -- $S1; run ds-64k 1 -m ds -r 7 -k 65536,65536 -S "$Z6" -R "$DF" -- $S1; run ds-4k 1 -m ds -r 7 -k 4096,4096 -S "$Z6" -R "$DF" -- $S1; }
+p_new()    { run c-new 2 -m c -n -r 5 -s 1024 -B 131072 $FASTL -V "$VER" -R "$CF" -- $S1; run d-new 1 -m d -n -r 9 -s 64,1024,65536 -B 524288 -S "$Z6" -R "$DF" -- $S1; }
 p_sums()   { run k 1 -m k -r 9 -s 1,8,16,31,64,100,256,1000,4096,65536,0 -B 262144 -R "$(have $G/{zlib,libdeflate,isal,zlib-ng,zlib-rs,cloudflare,chromium,aocl,dougallj,libslz,miniz,wuffs,crc32fast,crcfast,apple-zlib})" -- "$CO/s1/mozilla"; }
 p_full()   { run d-full 2 -m d -r 5 -S "$Z6" -R "$(have $C/{isal,zlib-ng,libdeflate,libdeflate488,zlib})" -- $FULL; run c-full 3 -m c -r 3 -L libdeflate=1,2,6 -L libdeflate+501=1 -L isa-l=0,1,2,3 -L zlib-ng=1,2,6 -L zlib=1 -R "$(have $G/{libdeflate,libdeflate501,isal,zlib-ng,libslz,zlib})" -- $FULL; }
-for p in ${*:-small mid whole d dsmall stream sums kinds full max}; do p_$p; done
+for p in ${*:-small mid whole d dsmall new stream sums kinds full max}; do p_$p; done
