@@ -13,6 +13,9 @@ Every input that is compressed also goes through in random pieces, down to one b
 random flushes between them (`util/flushes.rs`). At a flush, a decoder that has seen nothing more has to return everything so
 far, and it has to be able to start behind a full one.
 
+Nothing may depend on what earlier inputs have left in memory. So the unit tests in `src` fill all memory of a compressor or a
+decompressor with other bytes first, and then compare what comes out with the output of a new one.
+
 | Files | |
 |---|---|
 | `all/decompress.rs` | streams from zlib and random ones, whole, cut off, damaged, with too little room; one mistake at a time |

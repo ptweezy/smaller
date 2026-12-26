@@ -176,7 +176,7 @@ impl Tester {
         assert_eq!(v.result, Ok(Decompressed { read: stream.len(), written: plain.len() }), "{maker}");
         assert!(v.output == plain, "{maker}. It stands for something else");
         let mut longer = stream.to_vec();
-        if self.places.one_in(4) {
+        if self.places.one_in(4) && 2 * stream.len() <= MAX {
             longer.extend(stream); // like in files of several streams
         } else {
             longer.resize(stream.len() + 1 + self.places.skewed(2000), 0);

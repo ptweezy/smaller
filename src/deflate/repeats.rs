@@ -8,6 +8,8 @@ use super::NoSpace;
 use super::batches::equal;
 use super::block::{Matches, Segment, Stream};
 use crate::common::*;
+#[cfg(test)]
+use crate::mem::{Junk, spoil};
 
 /// The size of a piece. It gets larger if the last match goes on.
 const PART: usize = 16 << 10;
@@ -28,6 +30,18 @@ zeroable! {
         start: [u32; LIST],
         end: [u32; LIST],
         offset: [u32; LIST],
+    }
+}
+
+#[cfg(test)]
+impl Repeats {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(super) fn spoil(&mut self, junk: &mut Junk) {
+        let first =
+            |r: &mut Repeats| [&mut r.start, &mut r.end, &mut r.offset].map(|list| &mut list[0]).map(core::mem::take);
+        assert_eq!(first(self), [0; 3]);
+        spoil(self, junk);
+        first(self);
     }
 }
 

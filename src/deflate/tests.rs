@@ -45,23 +45,23 @@ fn seeds(level: u32) -> impl Iterator<Item = u64> {
     (1..=all).filter(move |seed| (seed + level as u64).is_multiple_of(SHARE as u64))
 }
 
-pub(super) struct Random(pub(super) u64);
+pub(crate) struct Random(pub(super) u64);
 
 impl Random {
-    pub(super) fn new(seed: u64) -> Random {
+    pub(crate) fn new(seed: u64) -> Random {
         let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         for _ in 0..4 {
             r.next();
         }
         r
     }
-    pub(super) fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
     }
-    pub(super) fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.next() as usize % n
     }
     /// The size of an input or of a block in it. In Miri, all are small, but none is tiny, as there are only a few.
@@ -69,22 +69,67 @@ impl Random {
         if cfg!(miri) { 200 + self.below(800) } else { self.size(n) }
     }
     /// All magnitudes up to n are about as likely.
-    pub(super) fn size(&mut self, n: usize) -> usize {
+    pub(crate) fn size(&mut self, n: usize) -> usize {
         let bits = self.below(n.ilog2() as usize + 1) as u32;
         (self.below(2 << bits)).min(n)
     }
 }
 
+/// What there may be in the memory of a compressor or a decompressor before something else goes through it, such as this: if those
+/// bytes are in places where nobody should look any more, it makes a difference to do so.
+pub(crate) fn junk<'a>(r: &'a mut Random, next: &'a [u8]) -> impl FnMut(&mut [u8]) + 'a {
+    let (mixed, mut kind, mut at) = (r.below(2) == 0, r.below(6), 0);
+    move |number| {
+        if mixed && r.below(200) == 0 {
+            (kind, at) = (r.below(6), r.below(next.len() + 1));
+        }
+        match kind {
+            0 => number.fill(0),
+            1 => number.fill(0xff),
+            2 => number.fill_with(|| r.next() as u8),
+            3 => {
+                number.fill(0);
+                number.iter_mut().take(1).for_each(|byte| *byte = r.next() as u8);
+            }
+            _ => number.fill_with(|| {
+                at += 1;
+                next.get((at - 1) % next.len().max(1)).copied().unwrap_or(0)
+            }),
+        }
+    }
+}
+
+/// Junk for a table with positions that go on from one stream to the next one, and for where the last one has `ended`. The table
+/// may have up to `more` positions behind that. The highest bits of its entries are something else.
+#[allow(dead_code)] // Only finders with SIMD have such a table.
+pub(super) fn old_positions(table: &mut [u32], ended: &mut u64, bits: u32, more: usize, junk: &mut Junk) {
+    let mut kind = [0];
+    junk(&mut kind);
+    if kind[0] % 2 == 0 {
+        return; // What the last stream has left there is where the next one looks for the same bytes.
+    }
+    spoil(ended, junk);
+    *ended %= (1 << bits) + 100_000;
+    Zeroable::spoil(table, &mut |bytes| {
+        junk(bytes);
+        let entry = u32::from_ne_bytes(bytes.try_into().unwrap());
+        // Those from the end of the last stream are nearest to the next one.
+        let back = entry % (1 << bits) % if entry & 64 != 0 { 1 << bits } else { WINDOW_SIZE as u32 };
+        let position = (*ended as u32 + more as u32 - 1).saturating_sub(back) % (1 << bits);
+        bytes.copy_from_slice(&(entry >> bits << bits | position).to_ne_bytes());
+    });
+}
+
 /// An input, and its matches with where each piece ends
-pub(super) struct Case {
-    pub(super) input: Vec<u8>,
+pub(crate) struct Case {
+    pub(crate) input: Vec<u8>,
     /// Whether each piece is a block. Otherwise, the encoder may join them, the more the higher the price of a block is.
     blocks: bool,
     price: u32,
     pieces: Vec<(usize, Vec<[usize; 3]>)>,
 }
 
-pub(super) fn random_case(seed: u64) -> Case {
+pub(crate) fn random_case(seed: u64) -> Case {
     let mut r = Random::new(seed);
     let (mut input, mut pieces) = (Vec::new(), Vec::new());
     let size = r.input_size(200_000);
@@ -163,7 +208,7 @@ fn equal_bytes() {
 
 /// Data that changes its kind again and again: noise, few different bytes, runs, repeated parts of any length (some of them
 /// too far away), and words
-pub(super) fn mixed_input(seed: u64) -> Vec<u8> {
+pub(crate) fn mixed_input(seed: u64) -> Vec<u8> {
     let mut r = Random::new(seed);
     let (size, longest) = (r.input_size(300_000), r.size(50_000) + 1);
     let mut input: Vec<u8> = Vec::new();
@@ -426,13 +471,15 @@ fn small_distances_and_lengths() {
     });
 }
 
-/// What a compressor has done before doesn't change its output, and it needs no more room than it uses.
+/// What a compressor has done before doesn't change its output, whatever is left of it in memory, and it needs no more room than
+/// it uses.
 #[test]
 fn random_inputs() {
     for_all_levels(|level, mut c| {
         for seed in seeds(level) {
             let input = if seed % 2 == 0 { random_case(seed / 2).input } else { mixed_input(seed) };
             let what = format!("level {level}, seed {seed}");
+            c.spoil(&mut junk(&mut Random::new(seed), &input));
             let packed = c.compress_to_vec(Format::Raw, &input);
             assert!(!packed.is_empty() && packed.len() <= compress_bound(Format::Raw, input.len()), "{what}");
             check(&packed, &input, &what);
@@ -494,6 +541,7 @@ fn segments() {
             let forget: Vec<usize> = ends.iter().copied().filter(|_| forget && r.below(4) == 0).collect();
             let packed = in_segments(&mut c, &input, &ends, &forget, &mut r);
             check(&packed, &input, &format!("level {level}, seed {seed}"));
+            c.spoil(&mut junk(&mut Random::new(seed), &input));
             let again = in_segments(&mut c, &input, &ends, &forget, &mut r);
             assert!(packed == again, "level {level}, seed {seed}: it makes a difference what is around the segments");
         }
@@ -620,6 +668,7 @@ fn streams() {
             packed.extend([at as u16, !(at as u16)].iter().flat_map(|n| n.to_le_bytes()));
             packed.extend(&input[..at]);
             let mut new = StreamCompressor::new(level, Format::Raw).unwrap();
+            used.spoil(&mut junk(&mut Random::new(seed), &input));
             for c in [&mut used, &mut new] {
                 c.reset_with_dictionary(Format::Raw, &input[..at]);
             }

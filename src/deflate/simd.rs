@@ -67,13 +67,28 @@ fn used_neon(counts: &[u32; 32]) -> u32 {
 /// Makes a word out of each byte, which gets into its bits from 16 on.
 #[inline(always)]
 pub(super) fn spread(bytes: &[u8; 8], to: &mut [[u8; 4]; 8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    return spread_sse2(Sse2::get(), bytes, to);
     #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     return spread_neon(Neon::get(), bytes, to);
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")
+    )))]
     for i in 0..8 {
         to[i] = ((bytes[i] as u32) << 16).to_le_bytes();
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+simd_fn! { Sse2 = "sse2";
+fn spread_sse2(bytes: &[u8; 8], to: &mut [[u8; 4]; 8]) {
+    let ([low, high], []) = to.as_flattened_mut().as_chunks_mut::<16>() else { unreachable!() };
+    let zero = _mm_setzero_si128();
+    let words = _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_le_bytes(*bytes)), zero);
+    store128(low, _mm_unpacklo_epi16(zero, words));
+    store128(high, _mm_unpackhi_epi16(zero, words));
+}}
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
 simd_fn! { Neon = "neon";

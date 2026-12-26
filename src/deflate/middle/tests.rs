@@ -4,10 +4,21 @@ use super::super::tests::Random;
 use super::find::*;
 use super::simd::*;
 use super::*;
+use crate::mem::{Junk, spoil};
 use crate::{Compressor, Decompressor, Flush, Format, MAX_LEVEL, StreamCompressor};
 use std::format;
 use std::vec;
 use std::vec::Vec;
+
+impl Middle {
+    /// Puts junk into all that an earlier stream may have changed. The last position of a whole chunk gets compared with the
+    /// entry behind it, where there always is a 0.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        assert!(self.found.offset[CHUNK..].iter().all(|&offset| offset == 0));
+        spoil(self, junk);
+        self.found.offset[CHUNK..].fill(0);
+    }
+}
 
 /// The middle levels. In Miri, one of them has to be enough.
 fn levels() -> core::ops::RangeInclusive<u32> {
@@ -175,6 +186,29 @@ fn matches_end_at_chunks() {
                 assert!(back == input, "level {level}, up to {to}");
             }
         }
+    }
+}
+
+/// A match goes back to the beginning of the stream at most, even if the window still has the same bytes in front of that, from
+/// another stream. Steps for them would be missing for other matches of the chunk.
+#[test]
+#[cfg_attr(miri, ignore)] // There's nothing in here that other tests don't have, except for the output.
+fn matches_begin_in_the_stream() {
+    let mut r = Random::new(5);
+    let noise: Vec<u8> = (0..32 * long::STEPS + 500).map(|_| r.next() as u8).collect();
+    let mut input = [&noise, &noise[..100]].concat();
+    while input.len() < 8000 {
+        input.extend(&noise[100 + r.below(4000)..][..200]);
+        input.push(r.next() as u8);
+    }
+    // It ends where the window does, with what is in front of the second copy of the beginning.
+    let mut other: Vec<u8> = (0..WINDOW).map(|_| r.next() as u8).collect();
+    other[WINDOW - noise.len()..].copy_from_slice(&noise);
+    for level in levels() {
+        let mut c = Compressor::new(level).unwrap();
+        let packed = c.compress_to_vec(Format::Raw, &input);
+        c.compress_to_vec(Format::Raw, &other);
+        assert!(c.compress_to_vec(Format::Raw, &input) == packed, "level {level}: another stream makes a difference");
     }
 }
 

@@ -3,10 +3,20 @@ use super::super::tests::{Random, check, random_case};
 use super::super::{Compressor, MAX_LEVEL, PLAIN, compress_bound};
 use super::*;
 use crate::Format;
+use crate::mem::{Junk, spoil};
 use alloc::vec;
 use alloc::vec::Vec;
 use std::format;
 use std::string::String;
+
+impl FastPlain {
+    /// Puts junk into all that an earlier stream may have changed.
+    pub(crate) fn spoil(&mut self, junk: &mut Junk) {
+        let FastPlain { tables, space } = self;
+        spoil(tables, junk);
+        space.spoil(junk);
+    }
+}
 
 /// How often to do something, and how often in Miri
 fn times(all: usize, miri: usize) -> usize {
@@ -135,7 +145,7 @@ fn borders() {
     let mut r = Random(8);
     let mut t = Tester::new();
     for round in 0..times(300, 1) {
-        let mut input = noise(&mut r, times(140_000, BATCH + 1000));
+        let mut input = noise(&mut r, times(140_000, 4000));
         let borders = [batches::FRONT, ALONE, batches::FRONT + BATCH, WINDOW_SIZE, PLACES, 2 * PLACES, input.len()];
         for _ in 0..6 {
             let len = 3 + r.size(600);
