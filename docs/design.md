@@ -125,7 +125,7 @@ CRC-32 has a different limit: the carry-less multiplier. Every fast library reac
 
 Lanes start at guessed bit positions in one block. A DEFLATE decoder that starts in the wrong place falls into step with the right one after 8 to 15 symbols on average (99% within 66, or 117 on `samba`). Each lane only finds symbols and records them. The lanes are then joined where they meet, and the records are replayed to write the output.
 
-libdeflate + PRs also works with lanes on some CPUs, in short rounds, with 5 of them on x86 and 6 on the M4. zmash gives every lane one long stretch of the block, so that less work is done twice where lanes meet, and more lanes pay off. There are ten, on 64-bit ARM and on x86-64 CPUs with AVX2.
+libdeflate + PRs also works with lanes on some CPUs, in short rounds, with 5 of them on x86 and 6 on the M4. zmash gives every lane one long stretch of the block, so that less work is done twice where lanes meet, and more lanes pay off. There are ten, on x86-64 CPUs with AVX2 and on 64-bit ARM. Small ARM cores such as the Cortex-A72 decode without lanes: their first-level cache has 32 KB, and the tables and records of ten lanes take several times as much. They are told from others by missing dot product instructions.
 
 **Block ends.** The code for the end comes up once in a block, so if it has n bits, there are about 2ⁿ symbols. That, and how many the last two blocks had, tells the lanes how far to go. The first one that comes to the end stops those behind it.
 

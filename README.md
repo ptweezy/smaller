@@ -16,7 +16,7 @@ A DEFLATE, zlib and gzip library in Rust.
 
 | Part | State |
 |---|---|
-| Decompression | Works for whole buffers. On 64-bit ARM and on x86-64 CPUs with AVX2, blocks of more than a few KB are decoded in ten places at once. Streams that arrive in pieces come next |
+| Decompression | Works for whole buffers. On x86-64 CPUs with AVX2 and on 64-bit ARM, blocks of more than a few KB are decoded in ten places at once, except on small ARM cores like those of a Raspberry Pi 4. Streams that arrive in pieces come next |
 | Compression | Works for whole buffers and for streams in pieces, with flushes and preset dictionaries. There are levels 0 to 8. Level 0 stores the data, 1 to 3 are the fast ones, and 4 to 8 look at every position for smaller output. Levels for the smallest output come next |
 | CRC-32 and Adler-32 | Work, with SIMD on x86-64 and 64-bit ARM, and with plain code on other CPUs |
 | Binary size | The library has 76 KB of code and tables on x86-64 and 57 KB on 64-bit ARM. With everything that is still to come, it has to stay below 78 KB and 61 KB, which is what libdeflate has ([details](docs/design.md#the-library)). So all parts are being made smaller |

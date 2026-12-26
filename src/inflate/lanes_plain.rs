@@ -9,6 +9,8 @@ use super::step_bits::STEP_MAX;
 use super::store::{BATCH, PARTS, STRIDE, Store};
 use super::tables::*;
 use crate::common::no_unrolling;
+#[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+use crate::cpu::{DOTPROD, has};
 use core::hint::black_box;
 
 /// Any 16-bit number is a valid place to load 8 bytes from, without a check.
@@ -42,7 +44,13 @@ impl<'a> Loop<'a> {
     pub(super) const WORKS: bool =
         cfg!(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"));
 
+    /// Something that only exists if lanes pay off on this CPU. Except for Apple's, the cores without dot product instructions have
+    /// about 32 KB of first-level cache, and the tables and records of ten lanes are many times as large.
     pub(super) fn cpu() -> Option<Cpu> {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
+        if !cfg!(target_vendor = "apple") && !has(DOTPROD) {
+            return None;
+        }
         Some(Cpu::get())
     }
 
